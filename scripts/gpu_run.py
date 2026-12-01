@@ -3,7 +3,7 @@
     python scripts/gpu_run.py --purpose "ASR probe 137" -- python probe.py arg ...
 
 Waits for the lease (another agent's probe or a real LSS run), shows who holds it, runs the command, and
-releases the lease when the command ends. The lease is a named OS mutex (`lss.core.gpu_lease`): if the holder
+releases the lease when the command ends. The lease is a named OS mutex (`WindowsMutexLease`): if the holder
 crashes the OS releases it, so there is no lock file to forget or clean up.
 
 The command runs at idle CPU priority and without a console window, so development jobs never compete with the
@@ -339,7 +339,7 @@ def main(argv=None) -> int:
 
 
 def _run_reserved(args, command, environment) -> int:
-    from lss.core import gpu_lease
+    from workers.separation.an_separation.gpu_lease import WindowsMutexLease
 
     waited = []
 
@@ -347,7 +347,7 @@ def _run_reserved(args, command, environment) -> int:
         if not waited:
             print(f"[gpu_run] waiting for the GPU: held by {_holder()}", flush=True)
         waited.append(1)
-    with gpu_lease.acquire(on_wait=on_wait):
+    with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
         wait_for_memory(args.purpose, log=lambda line: print(line, flush=True))
         HOLDER.parent.mkdir(parents=True, exist_ok=True)
         holder = {"purpose": args.purpose, "pid": os.getpid(), "command": command,

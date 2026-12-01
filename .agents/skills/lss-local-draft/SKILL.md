@@ -5,7 +5,7 @@ description: 'Default first drafter for implementation and test code that a comm
 
 # Local drafting through Strata
 
-The allocation order between local AI, Codex and Claude is decided in the Delegation section of `../lss-dev-loop/SKILL.md`; this skill covers the local-AI route.
+The allocation order between local AI, Codex and Claude is decided in the Delegation section of `../dev-loop/SKILL.md`; this skill covers the local-AI route.
 
 Strata is the local coder model (`strata_dev.py`, engine/model under `%LSS_WORK_ROOT%\local-ai-*`). It pays only when the cloud model would otherwise have written the code itself **and** a command can judge the result. A draft the cloud must repair costs more than writing it, so the ledger below closes a kind that stops paying.
 
@@ -15,7 +15,7 @@ Paths are relative to the checkout root; use its `.venv/Scripts/python.exe`.
 
 Delegation is the default for code and tests; the cloud model keeps design, Product decisions, review of every kept diff and anything no command can judge.
 
-The Product capability is selected through `../lss-dev-loop/SKILL.md` before drafting tasks. A small function or test is a delegation unit, not the Product objective: keep the full chosen outcome, split its implementation as needed, and integrate the pieces through the actual Product route. Judge availability and draft size do not select the development goal. Model setup remains proportionate to that goal and coordinated with its owner; local drafting does not become a separate setup objective.
+The Product capability is selected through `../dev-loop/SKILL.md` before drafting tasks. A small function or test is a delegation unit, not the Product objective: keep the full chosen outcome, split its implementation as needed, and integrate the pieces through the actual Product route. Judge availability and draft size do not select the development goal. Model setup remains proportionate to that goal and coordinated with its owner; local drafting does not become a separate setup objective.
 
 1. **Can a command judge it?** An existing test, a test written first (itself a `test` job), or a script that exits 0 only when the result is right. With a judge, hand the first draft to Strata: one function or test (`code`/`test`, `strata_task.py`), or a change that needs a few read/edit/run steps or several functions or files in one workspace (`harness`, below). Without a judge, write the judge first, then delegate; an edit so small that the spec is as long as the code (a few lines) is written directly.
 2. **Is the kind open?** `python scripts/strata_ledger.py gate code` (or `test`, `harness`). Exit 1 = the last window of that kind did not pay: write it yourself. Exit 0 = hand it over. A kind on probation (fewer than six records) is open and is used, not avoided: the ledger learns only from real jobs. `python scripts/strata_ledger.py report` shows the numbers.

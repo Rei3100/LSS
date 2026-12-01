@@ -4,3 +4,5 @@ description: 'Default first drafter for implementation and test code that a comm
 ---
 
 Read and follow `.agents/skills/lss-local-draft/SKILL.md` relative to the current LSS checkout root. That file is the shared Claude/Codex procedure; maintain the procedure there.
+
+Use the audio-next verification commands in `docs/dev/CI.md` and the isolated acceptance harness when its result changes the decision.

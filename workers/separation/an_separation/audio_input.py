@@ -1,0 +1,129 @@
+"""Read an input in place or decode the selected mix in job scratch."""
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+import unicodedata
+
+import soundfile as sf
+
+
+class InvalidInput(ValueError):
+    pass
+
+
+class InputHeld(Exception):
+    pass
+
+
+ALTERNATE_DISPOSITIONS = ("comment", "descriptions", "visual_impaired", "hearing_impaired", "karaoke", "clean_effects")
+ALTERNATE_TITLE = re.compile(
+    r"(?<![a-z0-9])(?:m\s*(?:[&+/]|and)\s*e|(?:music|m)\s*(?:and|&|\+)\s*(?:sound\s+)?(?:effects|s?fx)|"
+    r"commentary|(?:audio|video|descriptive)\s+descriptions?|descriptive audio|karaoke|"
+    r"clean effects|isolated (?:score|music)|(?:minus|no|without)\s+(?:dialog(?:ue)?|vocals?|voices?)|"
+    r"dialog(?:ue)?[\s-]*free|(?:music|effects|score|dialog(?:ue)?)\s+only|instrumental|stems?)(?![a-z0-9])|"
+    r"解説|副音声|コメンタリー|カラオケ|台詞なし|セリフなし|音楽のみ|効果音のみ",
+    re.IGNORECASE,
+)
+
+
+def _probe_streams(source: Path, checkpoint) -> list[dict]:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        raise InvalidInput("Input requires FFprobe on PATH")
+    checkpoint()
+    try:
+        probe = subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-of", "json", "-i", str(source)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        streams = json.loads(probe.stdout)["streams"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        raise InvalidInput("FFprobe could not inspect the input streams") from exc
+    checkpoint()
+    return streams
+
+
+def _title_text(value: str) -> str:
+    """Normalize width and treat hyphens and underscores between words as spaces."""
+    return re.sub(r"[-_‐-―]+", " ", unicodedata.normalize("NFKC", value))
+
+
+# The whole title must name the finished mix; only a channel or language note may follow.
+FINISHED_MIX_TITLE = re.compile(
+    r"\s*(?:(?:final|main|full|complete|original|broadcast)\s+(?:stereo\s+)?mix|主音声|本編|完成版)"
+    r"(?:\s*[(\[]?\s*(?:stereo|2\.0|2ch|en|eng|english|ja|jp|jpn|japanese|日本語|英語)\s*[)\]]?)?\s*",
+    re.IGNORECASE,
+)
+
+
+def _names_finished_mix(stream: dict) -> bool:
+    return any(FINISHED_MIX_TITLE.fullmatch(_title_text(value))
+               for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
+
+
+def _select_audio_stream(streams: list[dict]) -> int:
+    audio = [stream for stream in streams if stream["codec_type"] == "audio"]
+    video = any(stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")
+                for stream in streams)
+    channels = (1, 2) if not video and len(audio) == 1 else (2,)
+    candidates = []
+    for index, stream in enumerate(audio):
+        disposition = stream.get("disposition", {})
+        titles = (value for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
+        if (stream.get("channels") not in channels
+                or any(disposition.get(flag) for flag in ALTERNATE_DISPOSITIONS)
+                or any(ALTERNATE_TITLE.search(_title_text(title)) for title in titles)):
+            continue
+        candidates.append(index)
+    if len(candidates) == 1:
+        return candidates[0]
+    # A title naming the finished mix outranks the player's default flag.
+    named = [index for index in candidates if _names_finished_mix(audio[index])]
+    if len(named) == 1:
+        return named[0]
+    # The default flag is a playback preference, not evidence of the finished mix.
+    raise InputHeld("ambiguous_stereo_mix" if candidates else "no_eligible_stereo_mix")
+
+
+def prepare_input(source: Path, scratch: Path, checkpoint) -> tuple[Path, str, int | None]:
+    try:
+        info = sf.info(source)
+    except sf.LibsndfileError:
+        info = None
+    else:
+        if info.format != "OGG":
+            return source, "libsndfile", None
+
+    # Ogg can contain video or alternate mixes even when libsndfile opens it.
+    streams = _probe_streams(source, checkpoint)
+    stream = _select_audio_stream(streams)
+    if info is not None and len(streams) == 1:
+        return source, "libsndfile", stream
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise InvalidInput("Input requires FFmpeg on PATH")
+    decoded = scratch / "decoded.wav"
+    with (scratch / "ffmpeg.log").open("w+b") as log:
+        command = [ffmpeg, "-nostdin", "-v", "error", "-i", str(source), "-map", f"0:a:{stream}",
+                   "-c:a", "pcm_f32le", "-f", "wav", "-n", str(decoded)]
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+            try:
+                deadline = time.monotonic() + 600
+                while process.poll() is None:
+                    checkpoint()
+                    if time.monotonic() >= deadline:
+                        raise InvalidInput("FFmpeg input decoding timed out")
+                    time.sleep(0.1)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            if process.returncode != 0:
+                log.seek(0)
+                detail = log.read(4096).decode("utf-8", errors="replace").strip()
+                raise InvalidInput(f"FFmpeg could not decode audio stream {stream}: {detail}")
+    return decoded, "ffmpeg_selected_audio_stream", stream

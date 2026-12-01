@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "an-separation"
+version = "0.1.0"
+description = "Offline wanted-sound extraction worker for audio-next"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "numpy==2.4.6",
+    "scipy==1.17.1",
+    "soundfile==0.14.0",
+    "PyYAML==6.0.3",
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.2.0"]
+inference = [
+    "librosa==0.11.0",
+    "ml_collections==1.1.0",
+    "omegaconf==2.4.0",
+    "tqdm==4.70.1",
+    "matplotlib==3.11.2",
+    "beartype==0.18.5",
+    "einops==0.8.2",
+    "rotary-embedding-torch==0.6.5",
+    "packaging==26.3",
+    "spafe==0.3.3",
+]
+
+[project.scripts]
+an-separation = "an_separation.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["an_separation*", "vendor.msst*", "vendor.sam_audio*", "vendor.sfc_locoformer*"]
+
+[tool.setuptools.package-data]
+an_separation = ["models.toml"]
+"vendor.msst" = ["LICENSE"]
+"vendor.sam_audio" = ["LICENSE-*"]
+"vendor.sfc_locoformer" = ["LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

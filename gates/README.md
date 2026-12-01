@@ -10,7 +10,6 @@ starting with `#` are ignored. Never display the private list's contents.
 python -I -B gates/public_guard.py --repo .
 python -I -B gates/public_guard.py --repo . --staged
 python -I -B gates/public_guard.py --repo . --tree-ish <full-commit-oid>
-python -I -B gates/migrate_to_public.py --repo . --source-repo <source-checkout> --source-commit <full-commit-oid>
 python -B -m unittest discover -s tests/gates -v
 git config --local core.hooksPath .githooks
 ```

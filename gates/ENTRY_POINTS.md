@@ -104,6 +104,8 @@ this implementation performs a real GitHub write or network request.
 
 ## Deployment evidence contract
 
+The receipt schema below applies to legacy LSS artifacts. The gate refuses to launch from checkouts without the legacy launcher. For audio-next release preparation, see `docs/dev/DATA_LIFECYCLE.md`.
+
 `deploy-gated.cmd --check-only` evaluates without launching anything and prints
 one JSON verdict with `conditions` and named `failures`. Exit 0 means PASS and
 exit 1 means BLOCK. Without `--check-only`, a full pass allows one launch

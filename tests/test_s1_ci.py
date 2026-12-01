@@ -115,12 +115,12 @@ def test_result_requires_success_for_each_needed_job(kind, event, tmp_path):
 
 def test_policy_strictest_default_and_overlaps(tmp_path):
     policy = change_class.load_policy((ROOT / change_class.POLICY).read_bytes())
-    paths = ["docs/dev/notes.md", "lss/a.py", "docs/product/a.md", "unknown", "tests/local_tests.py",
+    paths = ["docs/dev/notes.md", "crates/a/src/lib.rs", "docs/PRODUCT.md", "unknown", "tests/local_tests.py",
              "scripts/hooks/a.py", change_class.POLICY]
     result = change_class.classify(paths, policy)
     assert list(result["files"].values()).count("C") == 5
     assert result["files"]["docs/dev/notes.md"] == "A"
-    assert result["files"]["lss/a.py"] == "B"
+    assert result["files"]["crates/a/src/lib.rs"] == "B"
     assert result == change_class.classify(paths[::-1] + paths, policy)
     assert change_class.classify_path("../escape", policy) == "C"
 
@@ -136,13 +136,13 @@ def test_git_diff_uses_base_policy_and_digest_excludes_a(tmp_path):
     (tmp_path / ".github").mkdir()
     policy_path = tmp_path / change_class.POLICY
     policy_path.write_bytes((ROOT / change_class.POLICY).read_bytes())
-    (tmp_path / "lss").mkdir()
-    (tmp_path / "lss/a.py").write_text("old\n")
+    (tmp_path / "crates").mkdir()
+    (tmp_path / "crates/example.rs").write_text("old\n")
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
     policy = change_class.load_policy(change_class.git(tmp_path, "show", base + ":" + change_class.POLICY))
-    (tmp_path / "lss/a.py").write_text("new\n")
+    (tmp_path / "crates/example.rs").write_text("new\n")
     git("add", ".")
     git("commit", "-qm", "product")
     before = change_class.diff_state(tmp_path, base, "HEAD", policy)
@@ -331,7 +331,7 @@ def test_pr_deciding_scripts_use_trusted_checkout():
     for job in workflow["jobs"].values():
         for step in job["steps"]:
             run = step.get("run", "")
-            if re.search(r"(?:ci|change_class|review_gate)\.py", run):
+            if re.search(r"\bscripts/(?:ci|change_class|review_gate)\.py\b", run):
                 count += 1
                 assert step.get("working-directory") == "_trusted"
                 checkouts = [s for s in job["steps"] if s.get("with", {}).get("path") == "_trusted"]
@@ -367,28 +367,16 @@ def test_workflow_contract():
     jobs = workflow["jobs"]
     assert jobs["result"]["if"] == "always()"
     assert set(jobs["result"]["needs"]) == set(jobs) - {"result"}
-    runs = {job: [s.get("run") for s in jobs[job]["steps"]] for job in ("test-linux", "test-windows")}
-    assert 'python scripts/dev.py test --ci -j 4 -m "not local"' in runs["test-windows"]
-    assert {"python scripts/fetch_ffmpeg.py", "python scripts/fetch_msst_models.py"} <= set(runs["test-windows"])
-    assert "python -B -m pytest -q -p no:cacheprovider --noconftest tests/gates" in runs["test-linux"]
+    runs = {job: [step.get("run") for step in jobs[job]["steps"]]
+            for job in ("test-linux", "test-windows", "test-worker")}
+    assert {"npm ci", "npm test", "npm run build", "cargo test --workspace --locked --no-fail-fast",
+            "cargo clippy --workspace --all-targets --locked -- -D warnings"} <= set(runs["test-windows"])
+    assert 'python -m pip install ".[test]"' in runs["test-worker"]
+    assert "python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py" in runs["test-linux"]
     raw = (ROOT / ".github/workflows/ci.yml").read_text()
     assert "secrets." not in raw and "pull_request_target" not in raw
     assert "persist-credentials: true" not in raw
 
-
-def test_dev_ci_entry_reuses_runner_and_requires_nonlocal(monkeypatch, tmp_path):
-    from scripts import dev
-    captured = {}
-    def runner(args, paths, selection, directory, reservation):
-        captured.update(paths=paths, markers=args.markers, child_env=reservation.child_env())
-        return 0
-    monkeypatch.setattr(dev, "_run_tests_reserved", runner)
-    assert dev.main(["test", "--ci", "-m", "not local"]) == 0
-    assert "tests/gates/test_public_guard.py" in captured["paths"]
-    assert captured["markers"] == "not local"
-    assert captured["child_env"] == {}
-    with pytest.raises(SystemExit):
-        dev.main(["test", "--ci", "-m", "local"])
 
 
 def test_rest_pagination_and_thread_truncation_fail_closed():
@@ -490,44 +478,3 @@ def test_whatsnext_runs_as_an_isolated_script(tmp_path):
                           cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert proc.returncode in (0, 1), proc.stderr
     assert "Traceback" not in proc.stderr
-
-
-# Hashes identify retired fixture strings without republishing their contents.
-@pytest.mark.parametrize("filename,retired",
-[('test_bgm_scene_name_spellings.py',
-  [(4, 'd8996ca2aee833d98588c40d7dde25ff029ee70737e2cb514be4b291f0abe5fc'),
-   (4, '7fccd1bd5f570b6082334129dd266c689af3ac14678ed4d98216f699017abf3e'),
-   (2, 'fbc0af51e769bfc77a07069624a5f7296b3837e0aa67ca11310ed06d96fd5ea7'),
-   (2, '484f767b0d09e8d0d07e45d55b984eaadcd2edb79ddb6997f1d6c6f1e107ef1d')]),
- ('test_bgm_scene_names.py',
-  [(4, '6f4ef3da4ed14d7be53f76b4bad2d4b803a2a2e038535437670662b0713cbeae')]),
- ('test_bgm_work_credits.py',
-  [(4, '83138968c1e265ca746a44393d86f9b584a29da40892d65407a98df32afad133'),
-   (4, '066367da5daadf0a14b576ce56eb9d50822a8053dfbbd6e5f2d94325cd740f4c')]),
- ('test_metadata_musicbrainz.py',
-  [(3, '8461cc8db59d671094ec02b30648f809c9d8702095220ffa9d497e6568420df6')]),
- ('test_metadata_resolve.py',
-  [(5, '2518f2e59c90cb071b254e1e0b25c22fc8d35e57050c788d4e90468b26d6cc8b'),
-   (21, '177fa5acd264631b10c22ae35ad0ca8e95d5871deddc7ac4feefe05795dc710e'),
-   (13, 'de3e6dcc0462b2e3c49cea10cc6384a6236db83309d0641a6784f65ca77483c6'),
-   (13, 'c36338afb2c0b6864f8f450882adae32d56a2a3334befca18586849f0434fb05')]),
- ('test_metadata_series_album.py',
-  [(10, '2b50bde5d6bb9db2975e89bb8e70ba9884483c1253587d51cda25ec9eac52ddb'),
-   (7, 'a99252febc5d1aeba6fdf27705416b2bbaee1f64a3036ac35cc10d4131a40e4f')])])
-def test_public_fixtures_retire_reviewed_identifiers(filename, retired):
-    import hashlib
-    text = (ROOT / "tests" / filename).read_text(encoding="utf-8").casefold()
-    for length, digest in retired:
-        assert not any(hashlib.sha256(text[i:i + length].encode()).hexdigest() == digest
-                       for i in range(len(text) - length + 1)), filename
-
-
-def test_fingerprint_fixture_keeps_near_minimum_positive():
-    import ast
-    tree = ast.parse((ROOT / "tests/test_reference_discovery.py").read_text(encoding="utf-8"))
-    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
-                    and n.name == "test_fingerprint_only_verification_needs_votes_windows_and_a_steady_alignment")
-    positives = [n.test.args[0].args[0].value for n in function.body
-                 if isinstance(n, ast.Assert) and isinstance(n.test, ast.Call)
-                 and isinstance(n.test.args[0], ast.Call)]
-    assert any(40 <= votes <= 47 for votes in positives)

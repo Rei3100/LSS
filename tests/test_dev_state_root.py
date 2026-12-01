@@ -6,6 +6,18 @@ import pytest
 from scripts import dev_state
 
 
+@pytest.fixture(autouse=True)
+def isolate_test_state(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(dev_state.CHECKOUT_ROOT / "scripts"))
+    state = tmp_path / "isolated-state"
+    state.mkdir()
+    monkeypatch.setenv("LSS_TEST_MODE", "1")
+    monkeypatch.setenv("LSS_STATE_DIR", str(state))
+    monkeypatch.setenv("AN_STATE_DIR", str(state))
+    monkeypatch.setenv("LSS_PROTECTED_STATE_ROOTS", str(tmp_path / "protected-state"))
+    monkeypatch.delenv("LSS_DEV_STATE", raising=False)
+
+
 def test_explicit_directory_wins_over_checkout_and_product_state(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
@@ -115,24 +127,6 @@ def test_external_state_preserves_git_tracked_file_protection(tmp_path, monkeypa
         checkout / ".state/validation/local.json", state / "validation/shared.json",
     ]
     assert calls[1] == ["git", "-C", str(state), "ls-files", "validation"]
-
-
-def test_explicit_release_state_never_falls_back_to_another_checkout(tmp_path, monkeypatch):
-    from scripts import state_installed, state_status
-
-    state = tmp_path / "development"
-    state.mkdir()
-    checkout = tmp_path / "checkout"
-    monkeypatch.setenv("LSS_DEV_STATE", str(state))
-    monkeypatch.setattr(state_installed, "ROOT", checkout)
-
-    def refuse_git(*args, **kwargs):
-        raise AssertionError("Explicit development state must not discover another checkout")
-
-    monkeypatch.setattr(state_installed.subprocess, "run", refuse_git)
-    expected = state / "releases/current-product.json"
-    assert state_installed._release_file() == expected
-    assert state_status.release_file(checkout) == expected
 
 
 def test_deletion_is_refused_when_the_state_belongs_to_another_checkout(tmp_path, monkeypatch):
@@ -422,7 +416,7 @@ def test_evidence_writes_are_allowed_outside_test_mode(tmp_path, monkeypatch, mo
 
 
 def test_receipt_writer_preserves_real_evidence_and_allows_temporary_output(tmp_path, monkeypatch):
-    from scripts import acquire_audio_probe
+    from scripts import strata_trials
 
     state = tmp_path / "evidence-home" / ".state"
     state.mkdir(parents=True)
@@ -432,9 +426,9 @@ def test_receipt_writer_preserves_real_evidence_and_allows_temporary_output(tmp_
     monkeypatch.setenv("LSS_DEV_STATE", str(state))
     monkeypatch.setenv("LSS_TEST_MODE", "1")
     with pytest.raises(PermissionError):
-        acquire_audio_probe.save(receipt, {"status": "changed"})
+        strata_trials.atomic(receipt, {"status": "changed"})
     assert receipt.read_text(encoding="utf-8") == "historical receipt"
     assert list(receipt.parent.iterdir()) == [receipt]
     temporary = tmp_path / "temporary.json"
-    acquire_audio_probe.save(temporary, {"status": "fixture"})
+    strata_trials.atomic(temporary, {"status": "fixture"})
     assert '"fixture"' in temporary.read_text(encoding="utf-8")

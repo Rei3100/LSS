@@ -2,8 +2,43 @@
   "version": 1,
   "default": "C",
   "classes": {
-    "A": ["docs/*", "tests/test_*.py", "tests/gates/test_*.py", "README.md"],
-    "B": ["lss/*", "scripts/*", "assets/*", "vendor/*"],
-    "C": [".github/*", ".claude/*", ".codex/*", ".agents/*", ".githooks/*", "AGENTS.md", "conftest.py", "pytest.ini", "tests/local_tests.py", "scripts/hooks/*", "scripts/dev.py", "scripts/ci.py", "scripts/change_class.py", "scripts/env_check.py", "scripts/whatsnext.py", "gates/*", "docs/product/*", ".publish-allow.json"]
+    "A": [
+      "docs/*",
+      "README.md",
+      "THIRD_PARTY_NOTICES.md"
+    ],
+    "B": [
+      "crates/*",
+      "apps/*",
+      "workers/*",
+      "tests/acceptance/*",
+      "scripts/*",
+      "Cargo.*"
+    ],
+    "C": [
+      ".github/*",
+      ".codex/*",
+      ".claude/*",
+      ".agents/*",
+      ".githooks/*",
+      ".gitignore",
+      ".gitattributes",
+      ".publish-allow.json",
+      "AGENTS.md",
+      "ARCHITECTURE.md",
+      "docs/PRODUCT.md",
+      "docs/DOCS_MANIFEST.json",
+      "scripts/deploy_local.ps1",
+      "scripts/env_check.py",
+      "scripts/whatsnext.py",
+      "docs/scripts/*",
+      "gates/*",
+      "tests/gates/*",
+      "scripts/hooks/*",
+      "scripts/githooks/*",
+      "scripts/ci.py",
+      "scripts/change_class.py",
+      "product.json"
+    ]
   }
 }

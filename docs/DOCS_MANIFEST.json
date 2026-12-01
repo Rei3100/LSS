@@ -1,110 +1,57 @@
 {
-    "schema_version": 2,
-    "generation": "2026-10-16-intent-alignment",
-    "basis": "2026-10-08 redesigned owner tree, corrected 2026-10-10 against the live repo, installed EXE and Evidence (current/validation snapshots, release runbook, relocation procedure, checker root); 2026-10-16: aligned with the user's design philosophy (scene-based naming, 2ch input, identity/knowledge layers, intent self-check)",
-    "authority": "repo docs are intent contracts, not live executable proof",
-    "owner_count": 22,
-    "owners": [
-        {"path":"docs/dev/CI.md","class":"development","sha256":"b750f3178484089b7b560ad6fc39e76965f4b047d8ae998e11a0b79aed6aff10"},
-        {
-            "path": "AGENTS.md",
-            "class": "entrypoint",
-            "sha256": "6c842677b9f8459a8819ec90acc0fcec6c75820c0ad10360d5086dace119af0d"
-        },
-        {
-            "path": "ARCHITECTURE.md",
-            "class": "architecture",
-            "sha256": "7af8c2b115acdf51c07580bb56648da489383e0dce030e2456316adec1cb5a73"
-        },
-        {
-            "path": "docs/dev/AGENT_PLAYBOOK.md",
-            "class": "development_support",
-            "sha256": "7b01c24392790f96cd9c356404cf7962106d9a19d1ff7b03b0c67cea9ca67e4c"
-        },
-        {
-            "path": "docs/dev/CORPUS_AND_EVIDENCE.md",
-            "class": "development_support",
-            "sha256": "e3b05eb654b8e63bd68d51bceccabe1ca83e700e1f19ec0f0f720bc923dc7c85"
-        },
-        {
-            "path": "docs/dev/DATA_LIFECYCLE.md",
-            "class": "development_support",
-            "sha256": "273afbff098430b44279763da5e0939802b131841864632669eedab6e6bb7870"
-        },
-        {
-            "path": "docs/engine/LISTENING_AND_PRESENTATION.md",
-            "class": "engineering_contract",
-            "sha256": "5fbbc961fb68c659730fc889ff0509e2c150d40ee1fbdcc1e70fba0e56241163"
-        },
-        {
-            "path": "docs/engine/LOCAL_RUNTIME.md",
-            "class": "engineering_contract",
-            "sha256": "84971018e3f734075a9d4212c0e29ce9706a10626e30462483be4505a506e1cd"
-        },
-        {
-            "path": "docs/engine/QUALITY_AND_DECISIONS.md",
-            "class": "engineering_contract",
-            "sha256": "42cffe126dd26bf3b08693adf4b2687d3bfad32c8d0a5220d9499e3be0f8bb41"
-        },
-        {
-            "path": "docs/engine/RECOVERY_AND_REFERENCES.md",
-            "class": "engineering_contract",
-            "sha256": "ec2031947090909018939e283a742d08dcf416a46abcbc8a3f28910bfc7847a0"
-        },
-        {
-            "path": "docs/engine/SOURCE_TO_ASSET.md",
-            "class": "engineering_contract",
-            "sha256": "4ecf73953296cbbc92008ac712eac0c1d23b1f2d242d1e232de839332c1ca974"
-        },
-        {
-            "path": "docs/engine/WANTED_SOUND.md",
-            "class": "engineering_contract",
-            "sha256": "f2e516e7ecadb6f3b7bc7aa2f6cee7cd42189e56d0793abc73b4c5bf7089ed48"
-        },
-        {
-            "path": "docs/product/BGM_AND_AVAILABILITY.md",
-            "class": "product_contract",
-            "sha256": "511ba6ea4e2860410ed46b0e4daeaa1192c4f051ce5da27078aef56b49b73f2b"
-        },
-        {
-            "path": "docs/product/IDENTITY_AND_CURRENTBEST.md",
-            "class": "product_contract",
-            "sha256": "1f04f5e912e6b220759d02c1d749f619882277a7ec39a1f3e1e187ed24d8031b"
-        },
-        {
-            "path": "docs/product/PRODUCT_INTENT.md",
-            "class": "product_contract",
-            "sha256": "a743d01e8399f7ce0863053c6ddc987f0af7a6d4466e2534d70f9d4b1ad96e7b"
-        },
-        {
-            "path": "docs/product/USER_JOURNEYS.md",
-            "class": "product_contract",
-            "sha256": "d53c4f8abd74ee3fe474a777135b4c8cdbab2d4d9e9a64df03f30cab0fc2ad06"
-        },
-        {
-            "path": "docs/research/FRONTIER.md",
-            "class": "research",
-            "sha256": "844ab9833faa870702e60510d9d79cc3b14811aa792b80a7e528df1e07a1e53c"
-        },
-        {
-            "path": "docs/scripts/check_docs.ps1",
-            "class": "tool",
-            "sha256": "af352bbc7384ab5adaa7be4f97cb53f3d48c66bac1e9321b44bfca1fdc33fba5"
-        },
-        {
-            "path": "docs/research/TECHNOLOGY.md",
-            "class": "research",
-            "sha256": "7f7ef1a8d7fc302a428e41496a1c94b3071a2f28121c845d79ba847819561c9b"
-        },
-        {
-            "path": "docs/research/technology_ledger.json",
-            "class": "research",
-            "sha256": "1d1d46d1d62aaff820c23138fb53bc9f14c582310a1f13e111b476241cb690c4"
-        },
-        {
-            "path": "docs/dev/RESEARCH_TESTS.md",
-            "class": "development_support",
-            "sha256": "0a557925c5d2d7f73f886e84982ac2e19366d8605fc55ac097eda3c8c4a1fc02"
-        }
-    ]
+  "schema_version": 2,
+  "generation": "audio-next-migration",
+  "owner_count": 11,
+  "owners": [
+    {
+      "path": "AGENTS.md",
+      "class": "entrypoint",
+      "sha256": "dff75db37db77f5089a8a3af28e148fdf16a86af7bc4447b9c341ff4ccc6a692"
+    },
+    {
+      "path": "ARCHITECTURE.md",
+      "class": "architecture",
+      "sha256": "f354cd803eaed4943b30fef6c8dcb6f347a4a3844a6f4edb7e527013cac3c205"
+    },
+    {
+      "path": "docs/PRODUCT.md",
+      "class": "product_contract",
+      "sha256": "0cb3c4de77234d55479f438955053c24a6b828e9dd9fc814e42751bff27cd44f"
+    },
+    {
+      "path": "docs/scripts/check_docs.ps1",
+      "class": "tool",
+      "sha256": "cab9e037c3a46ae0b4d12a42aa9a1dc3da6689a140d1ea6ea074fb4c7ec49c99"
+    },
+    {
+      "path": "docs/dev/AGENT_PLAYBOOK.md",
+      "class": "development",
+      "sha256": "785b690afdf7444fbf29a0ba22db2fd511a1425a17f08b53df754cff73130d13"
+    },
+    {
+      "path": "docs/dev/CI.md",
+      "class": "development",
+      "sha256": "694d9d79be0b755c96cecab5d0598c5d2e23fc22dd505f1777f48aebc1998e9a"
+    },
+    {
+      "path": "docs/dev/CORPUS_AND_EVIDENCE.md",
+      "class": "development",
+      "sha256": "214739d40cbd17bebf2fdbcff6cbe03f7db485f9ad1e177ef0f6bd43a0115e89"
+    },
+    {
+      "path": "docs/dev/DATA_LIFECYCLE.md",
+      "class": "development",
+      "sha256": "467770b91c085d1e186d2208bbf823fc49d297055c93b4b4faa9f98c087ac2b9"
+    },
+    {
+      "path": "docs/dev/RENAMING.md",
+      "class": "development",
+      "sha256": "d43eed4ddc53c4b75328781759d5fa1dc68573dfe9dc18d332125b044116ed43"
+    },
+    {
+      "path": "docs/dev/RESEARCH_TESTS.md",
+      "class": "development",
+      "sha256": "83c570da4c5a952795fc405e1c77f3dc0fbba1cb01c52befebfc7367d61a8b56"
+    }
+  ]
 }

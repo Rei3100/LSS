@@ -18,9 +18,9 @@ class PublicGuardTests(RepoTest):
         self.assertEqual(result["findings"], [])
 
     def test_delivered_sources_need_no_content_exceptions(self):
-        paths = ["gates/public_guard.py", "gates/migrate_to_public.py", "gates/README.md",
+        paths = ["gates/public_guard.py", "gates/README.md",
                  ".githooks/pre-commit", ".githooks/pre-push", "tests/gates/gate_support.py",
-                 "tests/gates/test_public_guard.py", "tests/gates/test_migrate_to_public.py"]
+                 "tests/gates/test_public_guard.py"]
         self.policy["include"] = ["*"]
         self.policy["max_blob_bytes"] = 1024 * 1024
         for path in paths:

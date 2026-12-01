@@ -19,7 +19,7 @@ What one serve does, in order:
   refuses (exit 3) or, with `--wait`, polls. Qwen3.6-35B-A3B once drove free RAM to 63 MB on this 32 GB PC.
 - Staging: already-hot weights pass through unchanged. `local_ai_storage.py pin` retains an existing
   verified SSD stage as permanent hot weights without another large copy; missing SSD bytes refuse.
-- GPU lease: `lss.core.gpu_lease.acquire()` in this process, the same named mutex `gpu_run` and the LSS worker use.
+- GPU lease: `WindowsMutexLease` in this process, the same named mutex `gpu_run` and the LSS worker use.
   The server child never takes it. Never run this script under `gpu_run` (the parent would hold the lease this
   process waits for; that is detected and refused). The holder file `gpu_run` shows is written too.
 - The server: hidden (no console), 127.0.0.1 on a free port, `-np 1 --jinja --no-webui --metrics`, f16 K/V cache (q8_0 K
@@ -60,7 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gpu_run  # noqa: E402  (memory admission helpers, holder file)
-from lss.core import gpu_lease  # noqa: E402
+from workers.separation.an_separation.gpu_lease import WindowsMutexLease  # noqa: E402
 from stage import stage_path  # noqa: E402
 from machine_config import load_config  # noqa: E402
 
@@ -566,7 +566,7 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
                     log(f"waiting for the GPU: held by {gpu_run._holder()}")
                 waited.append(1)
             t0 = time.time()
-            lease = gpu_lease.acquire(on_wait=on_wait)
+            lease = WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None)
             row["lease_wait_s"] = round(time.time() - t0, 2)
             holder.parent.mkdir(parents=True, exist_ok=True)
             holder.write_text(json.dumps({"purpose": f"local LLM {name}: {purpose}", "pid": os.getpid(),
