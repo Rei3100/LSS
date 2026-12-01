@@ -186,10 +186,10 @@ def test_env_check_missing_optional_and_no_values(tmp_path):
     assert env_check.check(tmp_path, {})["status"] == "FAIL"
 
 
-def copy_rules(tmp_path):
-    rules = tmp_path / ".codex/rules/lss.rules"
+def copy_rules(tmp_path, name="dev-gates.rules"):
+    rules = tmp_path / ".codex/rules" / name
     rules.parent.mkdir(parents=True, exist_ok=True)
-    rules.write_bytes((ROOT / ".codex/rules/lss.rules").read_bytes())
+    rules.write_bytes((ROOT / ".codex/rules/dev-gates.rules").read_bytes())
     return rules
 
 
@@ -207,12 +207,19 @@ def test_a_missing_claude_administrative_denial_fails(tmp_path, monkeypatch, ent
     assert env_check.check(tmp_path, {})["checks"]["administrative_deny"] == "FAIL"
 
 
-@pytest.mark.parametrize("codex, expected", [(True, "PASS"), (False, "FAIL"), (None, "UNKNOWN")])
-def test_codex_verdict_and_missing_files_decide_the_administrative_check(tmp_path, monkeypatch, codex, expected):
+@pytest.mark.parametrize("codex, expected, rules_name", [
+    (True, "PASS", "dev-gates.rules"),
+    (False, "FAIL", "dev-gates.rules"),
+    (None, "UNKNOWN", "dev-gates.rules"),
+    (True, "PASS", "lss.rules"),
+])
+def test_codex_verdict_and_missing_files_decide_the_administrative_check(
+    tmp_path, monkeypatch, codex, expected, rules_name
+):
     monkeypatch.setattr(env_check, "codex_refuses_gh", lambda rules: codex)
     write_settings(tmp_path)
     assert env_check.check(tmp_path, {})["checks"]["administrative_deny"] == "UNKNOWN"   # no rules file
-    copy_rules(tmp_path)
+    copy_rules(tmp_path, rules_name)
     assert env_check.check(tmp_path, {})["checks"]["administrative_deny"] == expected
     (tmp_path / ".claude/settings.json").write_text('{"permissions": {"deny": [[', encoding="utf-8")
     assert env_check.check(tmp_path, {})["checks"]["administrative_deny"] == "FAIL"
@@ -252,7 +259,8 @@ def test_gate_copy_manifest_detects_drift(tmp_path):
     assert env_check.check(tmp_path, env)["checks"]["gate_manifest"] == "FAIL"
 
 
-def test_installed_manifest_checks_all_files_and_substituted_cmd(tmp_path, monkeypatch):
+@pytest.mark.parametrize("schema_version", [1, 2])
+def test_installed_manifest_checks_all_files_and_substituted_cmd(tmp_path, monkeypatch, schema_version):
     import hashlib
     folder = tmp_path / "bin"
     folder.mkdir()
@@ -266,7 +274,7 @@ def test_installed_manifest_checks_all_files_and_substituted_cmd(tmp_path, monke
             b"__DEVENV_GATE_PYTHON__", python.encode())
         (folder / name).write_bytes(installed)
         files.append({"path": name, "source_blob": "a" * 40, "sha256": hashlib.sha256(installed).hexdigest()})
-    manifest = {"schema_version": 2, "source_commit": "b" * 40, "python": python, "files": files}
+    manifest = {"schema_version": schema_version, "source_commit": "b" * 40, "python": python, "files": files}
     (folder / "gates-manifest.json").write_text(json.dumps(manifest), encoding="utf-8-sig")
     def runner(args, **kwargs):
         name = args[-1].removeprefix("origin/main:gates/")

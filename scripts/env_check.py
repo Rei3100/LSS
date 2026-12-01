@@ -125,7 +125,7 @@ def check(root: Path = ROOT, environ=None) -> dict:
             manifest = json.loads((folder / "gates-manifest.json").read_text(encoding="utf-8-sig"))
             files = manifest["files"]
             if manifest.get("schema_version") not in (1, 2) or not isinstance(files, list) or not files:
-                raise ValueError("Empty gate manifest")
+                raise ValueError("Invalid gate manifest")
             ok = True
             seen = set()
             for item in files:
@@ -166,7 +166,9 @@ def check(root: Path = ROOT, environ=None) -> dict:
                  "external_creation_restrictions", "automatic_reviews", "secret_read_denies",
                  "runtime_hook_execution", "state_guard_runtime"):
         checks[name] = "UNKNOWN"
-    rules = root / ".codex/rules/lss.rules"
+    rules = root / ".codex/rules/dev-gates.rules"
+    if not rules.is_file():
+        rules = root / ".codex/rules/lss.rules"
     checks["codex_send_rules"] = "UNKNOWN"
     if rules.is_file():
         checks["codex_send_rules"] = "PASS" if 'decision = "forbidden"' in rules.read_text(encoding="utf-8") else "FAIL"
