@@ -1,3 +1,4 @@
+import { TesterTools } from './TesterTools'
 import product from '../../../product.json'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
@@ -343,6 +344,7 @@ export function App() {
       volume={value => void desktop.volume(value).catch(error => setPlayError(String(error)))}
       remove={id => runPlayer(() => desktop.remove(id))}
     />}
+    <TesterTools />
     {dragOver && <div className="drop-overlay">ドロップして取り込み</div>}
   </div>
 }

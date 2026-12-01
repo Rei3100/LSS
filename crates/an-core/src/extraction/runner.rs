@@ -32,6 +32,14 @@ pub struct ExtractionRunner {
 
 impl ExtractionRunner {
     pub fn start(database: &Path, root: &Path) -> Result<Self> {
+        Self::start_with_observer(database, root, |_, _| {})
+    }
+
+    pub fn start_with_observer(
+        database: &Path,
+        root: &Path,
+        observe: impl Fn(&str, &str) + Send + 'static,
+    ) -> Result<Self> {
         let root = std::path::absolute(root)?;
         let mut catalogue = Catalogue::open(database)?;
         let staging = root.join("extraction-staging");
@@ -52,7 +60,7 @@ impl ExtractionRunner {
             .name("extraction-runner".into())
             .spawn(move || {
                 let _lock = lock;
-                run_queue(&mut catalogue, &staging, &shared);
+                run_queue(&mut catalogue, &staging, &shared, observe);
             })?;
         Ok(Self {
             root,
@@ -138,7 +146,12 @@ fn remove_orphan(path: &Path) {
     }
 }
 
-fn run_queue(catalogue: &mut Catalogue, staging: &Path, shared: &(Mutex<Control>, Condvar)) {
+fn run_queue(
+    catalogue: &mut Catalogue,
+    staging: &Path,
+    shared: &(Mutex<Control>, Condvar),
+    observe: impl Fn(&str, &str),
+) {
     loop {
         let control = shared.0.lock().unwrap();
         if control.closing {
@@ -154,6 +167,10 @@ fn run_queue(catalogue: &mut Catalogue, staging: &Path, shared: &(Mutex<Control>
         };
         let Ok(Some(id)) = id else {
             if let Err(error) = id {
+                observe(
+                    "extraction_error",
+                    &format!("Could not claim extraction job: {error}"),
+                );
                 eprintln!("Could not claim extraction job: {error}");
             }
             drop(shared.1.wait_timeout(control, POLL).unwrap());
@@ -161,9 +178,13 @@ fn run_queue(catalogue: &mut Catalogue, staging: &Path, shared: &(Mutex<Control>
         };
         drop(control);
 
+        observe("extraction_started", &format!("job={id}"));
         let outcome = run_job(catalogue, staging, id, &shared.0);
         let status = match &outcome {
-            Ok(Finish::Completed) => continue,
+            Ok(Finish::Completed) => {
+                observe("extraction_finished", &format!("job={id} state=completed"));
+                continue;
+            }
             Ok(Finish::Stopped) => ("stopped", None),
             Ok(Finish::Interrupted) => (
                 "resumable",
@@ -174,7 +195,16 @@ fn run_queue(catalogue: &mut Catalogue, staging: &Path, shared: &(Mutex<Control>
         if let Err(error) = catalogue.conn.execute(
             "UPDATE extraction_job SET state = ?2, reason = ?3, finished_at = unixepoch() WHERE id = ?1",
             params![id, status.0, status.1]) {
+            observe("extraction_error", &format!("Could not finish extraction job {id}: {error}"));
             eprintln!("Could not finish extraction job {id}: {error}");
+        }
+        if let Err(error) = outcome {
+            observe("extraction_failed", &format!("job={id}: {error}"));
+        } else {
+            observe(
+                "extraction_finished",
+                &format!("job={id} state={}", status.0),
+            );
         }
     }
 }

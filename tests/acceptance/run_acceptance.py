@@ -586,6 +586,32 @@ def check_extraction(page, track, details, playing_id=None):
     return job_id
 
 
+def check_tester_report(page, directory):
+    from cdp import wait_for
+
+    page.key("B", "KeyB", 66, modifiers=10)  # Ctrl + Shift
+    wait_for(lambda: page.eval("document.querySelector('.report-dialog')?.open"),
+             "The report keyboard shortcut did not open the dialog")
+    page.eval(f"document.querySelector({json.dumps(testid('report-note'))}).focus()")
+    page.call("Input.insertText", text="Acceptance report")
+    page.click(testid("save-report"))
+
+    def saved():
+        if directory.is_dir():
+            return next((path for path in directory.iterdir()
+                         if not path.name.startswith(".") and path.is_dir()), None)
+        return None
+
+    folder = wait_for(saved, "No report folder in AN_REPORTS_DIR")
+    require((folder / "note.txt").read_text(encoding="utf-8") == "Acceptance report",
+            "The saved note differs")
+    require((folder / "metadata.json").is_file() and (folder / "logs.jsonl").is_file(),
+            "The report metadata or log snapshot is missing")
+    require(any((folder / name).is_file() for name in ("window.png", "screenshot-error.txt")),
+            "The report has neither a screenshot nor a failure reason")
+    return folder.name
+
+
 def fixture_hashes(music, archive):
     paths = [path for path in music.rglob("*") if path.is_file()] + [archive]
     return {str(path.relative_to(archive.parent)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -606,6 +632,7 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
         nonlocal page, process
         port = free_port()
         environment = dict(os.environ, AN_STATE_DIR=str(root / "state"),
+                           AN_REPORTS_DIR=str(root / "reports"), AN_DIAGNOSTIC="1",
                            WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"),
                            WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
                                f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"))
@@ -668,6 +695,30 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
             launch(root)
             wait_for(lambda: library_count(page) == 0, "Empty library did not render")
             details["libraryReadySeconds"] = round(time.monotonic() - started, 3)
+        with report.stage("build_version", "Displayed the product name and build revision") as details:
+            connected()
+            build = page.invoke("build_info")
+            product = json.loads((ROOT / "product.json").read_text(encoding="utf-8"))
+            revision = build["revision"]
+            require(build["displayName"] == product["displayName"], "The product name differs")
+            require(7 <= len(revision) <= 40 and all(c in "0123456789abcdef" for c in revision),
+                    "The packaged version is not a short commit")
+            if deployed_worker:
+                require(executable.parent.name == revision, "The packaged revision differs from the deployment folder")
+            label = f"{build['displayName']} {revision}"
+            wait_for(lambda: page.eval("document.querySelector('[data-testid=build-version]')?.textContent") == label,
+                     "The build label never displayed the packaged version")
+            details["revision"] = revision
+        with report.stage("app_logs", "Created a JSONL startup record in isolated state") as details:
+            connected()
+            log = root / "state" / "logs" / "app-0.jsonl"
+            wait_for(log.is_file, "The application log was not created")
+            events = [json.loads(line)["event"] for line in log.read_text(encoding="utf-8").splitlines()]
+            require("startup" in events, "The application log has no startup record")
+            details["startupLogged"] = True
+        with report.stage("tester_report", "Saved a local report in the configured reports directory") as details:
+            connected()
+            details["folder"] = check_tester_report(page, root / "reports")
         with report.stage("volume", "Set and observed zero volume before playback"):
             connected()
             page.invoke("set_volume", volume=0)
@@ -786,6 +837,7 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
                         return True
 
                     wait_for(remove, "Temporary directory remained after process cleanup")
+                    require(not Path(temporary.name).exists(), "Temporary directory still exists")
         report.write(evidence / "result.json")
     return report.exit_code()
 

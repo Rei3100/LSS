@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod diagnostics;
 mod player;
 
 use std::{env, error::Error, path::PathBuf, sync::Arc};
@@ -8,7 +9,10 @@ use std::{env, error::Error, path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 
 fn main() {
-    run().expect("could not run audio-next");
+    if let Err(error) = run() {
+        diagnostics::record("startup_error", &error.to_string());
+        panic!("could not run audio-next: {error}");
+    }
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -18,6 +22,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(path) => PathBuf::from(path),
         None => app.path().app_data_dir()?,
     };
+    let diagnostic = diagnostics::enabled();
+    diagnostics::init(&state_dir, diagnostic);
     // The forwarding thread must not keep the app and its managed engine alive.
     let handle = Arc::new(app.handle().clone());
     let emitter = Arc::downgrade(&handle);
@@ -31,6 +37,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         },
     );
     app.manage(commands::Desktop::open(&state_dir, player)?);
+    let window = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or("The main window is missing from the app configuration")?;
+    tauri::WebviewWindowBuilder::from_config(&app, window)?
+        .devtools(diagnostic)
+        .build()?;
     app.run(|_, _| {});
     drop(handle);
     Ok(())

@@ -1115,7 +1115,14 @@
     "workers/separation/scripts/fetch_vendor.py",
     "workers/separation/tests/fake_worker.py",
     "workers/separation/tests/test_infer.py",
-    "workers/separation/tests/test_worker.py"
+    "workers/separation/tests/test_worker.py",
+    "apps/desktop/src-tauri/src/diagnostics.rs",
+    "apps/desktop/src-tauri/src/diagnostics_windows.rs",
+    "apps/desktop/src/TesterTools.tsx",
+    "apps/desktop/src/testerTools.test.ts",
+    "scripts/deploy_retention.ps1",
+    "scripts/storage_sweep.py",
+    "tests/test_tester_storage.py"
   ],
   "approved_paths": {
     "assets/app.ico": {
@@ -1567,7 +1574,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "ce9a5032fdc6e6807d7cad69e30113d8bf297784",
+      "blob_oid": "466f29d51bcae45a2f1096f01222a1571cd6ae2b",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

@@ -10,3 +10,15 @@
 Build the exact integrated revision with the Tauri command from the desktop package. Prepare its worker runtime with `scripts/build_worker_runtime.ps1`. Record the executable and runtime hashes, required model identities, independent acceptance results and the rollback version. Run `tests/acceptance/run_acceptance.py` on the exact candidate with private evidence output and isolated product state. Use its help for the supported inputs.
 
 The live release is switched only through the gated deployment, which checks that the candidate was built from an integrated revision and that its independent acceptance record matches the candidate. The gate in this revision refuses the new candidate layout, so the procedure ends at preparing and recording the candidate; `scripts/deploy_local.ps1` is not run on its own.
+
+When the gate switches a release, `scripts/deploy_local.ps1` retains the current and previous releases by default. `-KeepReleases` changes the retention count and `-Rollback <version>` selects a retained release. Cleanup preserves running releases, their recorded worker runtimes, the runtime pointer and shared models.
+
+## Tester reports
+
+The application rotates four 256 KiB JSONL files under `logs` in the state directory. The version label opens the report menu, and Ctrl+Shift+B opens the same form. Reports remain under `%LOCALAPPDATA%\audio-next\reports` or `AN_REPORTS_DIR`; each includes the note, build and OS information, up to 300 recent events, and a window image or capture failure reason. `AN_DIAGNOSTIC=1` and the diagnostic Start menu shortcut enable detailed events and WebView2 developer tools. Run `python scripts/whatsnext.py` to see unread report folders and pass `--mark-report-read <folder>` after reading one.
+
+## Schedule development storage cleanup
+
+Run `python -B scripts/storage_sweep.py` first to review the candidates. The locations, free-space limits and age rules are under `development_sweep` in `scripts/storage_policy.json`. The sweep reports worktrees in place. Once a worktree is integrated and deregistered, put only its verified regenerable remnants under the configured `env-build/retired-worktrees/wt-*` directory if they should expire after 30 days. Any folder with `.git` or a link is retained.
+
+In Windows Task Scheduler, create a task with a daily trigger during an idle period. Set the action to your Python executable, arguments `-B "<checkout>\scripts\storage_sweep.py" --apply`, and **Start in** to the checkout directory. Run it under the account that owns the development directories.
