@@ -73,7 +73,7 @@ def test_sweep_only_deletes_expired_owned_output(tmp_path, monkeypatch):
         assert folder.is_dir()
 
 
-@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("swap", [None, "restore", "occupied"])
 def test_sweep_checks_renamed_identity_before_deleting(tmp_path, monkeypatch, swap):
     monkeypatch.setattr(storage_sweep, "registered_worktrees", set)
     original = make_output(tmp_path, "temp/pytest-owned-example", owned=True)
@@ -86,6 +86,9 @@ def test_sweep_checks_renamed_identity_before_deleting(tmp_path, monkeypatch, sw
     renamed_paths, deleted = [], []
 
     def rename_candidate(source, destination):
+        if source in renamed_paths:
+            assert destination == original
+            return rename(source, destination)
         assert source == original
         assert destination.parent == original.parent and destination != original
         with storage_sweep.storage_lock(original.parent) as acquired:
@@ -94,7 +97,11 @@ def test_sweep_checks_renamed_identity_before_deleting(tmp_path, monkeypatch, sw
             rename(original, tmp_path / "original")
             rename(replacement, original)
         renamed_paths.append(destination)
-        return rename(source, destination)
+        result = rename(source, destination)
+        if swap == "occupied":
+            original.mkdir()
+            (original / "new").touch()
+        return result
 
     def delete_candidate(path):
         assert renamed_paths == [path]
@@ -110,10 +117,18 @@ def test_sweep_checks_renamed_identity_before_deleting(tmp_path, monkeypatch, sw
     row = sweep_rows(tmp_path, apply=True)[str(original)]
     renamed, = renamed_paths
     if swap:
-        assert row["status"] == "error" and row["renamed_path"] == str(renamed)
+        assert row["status"] == "error"
         assert not deleted
-        assert (renamed / "data").is_file()
         assert (tmp_path / "original" / "data").is_file()
+        if swap == "occupied":
+            assert row["renamed_path"] == str(renamed)
+            assert (renamed / "data").is_file()
+            assert (original / "new").is_file()
+        else:
+            assert "renamed_path" not in row
+            assert "restored" in row["error"]
+            assert (original / "data").is_file()
+            assert not renamed.exists()
     else:
         assert row["status"] == "deleted" and deleted == [renamed]
         assert not renamed.exists()

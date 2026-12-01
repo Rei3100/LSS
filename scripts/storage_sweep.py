@@ -213,13 +213,26 @@ def delete_owned(parent, path, snapshot):
         path.rename(renamed)
         try:
             info = renamed.lstat()
-            if (linked(info) or not stat.S_ISDIR(info.st_mode)
-                    or ownership_identity(info) != record or measure(renamed) != snapshot):
-                return {"status": "error", "error": "Renamed output changed",
+            verified = (not linked(info) and stat.S_ISDIR(info.st_mode)
+                        and ownership_identity(info) == record and measure(renamed) == snapshot)
+        except OSError:
+            verified = False
+        if not verified:
+            try:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    renamed.rename(path)
+                else:
+                    raise FileExistsError(path)
+            except OSError:
+                return {"status": "error", "error": "Could not verify or restore renamed output",
                         "renamed_path": str(renamed)}
+            return {"status": "error", "error": "Renamed output could not be verified and was restored"}
+        try:
             shutil.rmtree(renamed)
         except OSError:
-            return {"status": "error", "error": "Could not verify or remove renamed output",
+            return {"status": "error", "error": "Could not remove renamed output",
                     "renamed_path": str(renamed)}
         return {"status": "deleted"}
 

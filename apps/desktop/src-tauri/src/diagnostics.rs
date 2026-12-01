@@ -162,21 +162,63 @@ pub fn record(event: Event, number: Option<i64>) {
 
 pub fn record_startup_error() {
     let local_app_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    if write_startup_error(LOG.get(), local_app_data.as_deref()).is_err() {
+    if write_startup_error(local_app_data.as_deref()).is_err() {
         eprintln!("startup_error");
     }
 }
 
-fn write_startup_error(log: Option<&Log>, local_app_data: Option<&Path>) -> io::Result<()> {
-    if log.is_some_and(|log| log.write(Event::StartupError, None).is_ok()) {
-        return Ok(());
-    }
+fn write_startup_error(local_app_data: Option<&Path>) -> io::Result<()> {
     let root = local_app_data
         .filter(|path| path.is_absolute())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
     let directory = root.join("audio-next");
+    #[cfg(windows)]
+    let _directories = platform::pin_local_directory(&directory)?;
+    #[cfg(not(windows))]
     fs::create_dir_all(&directory)?;
-    fs::write(directory.join("startup-error.txt"), b"startup_error\n")
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let pid = std::process::id();
+    for index in 0..1000 {
+        let name = format!("startup-error-{timestamp:039}-{pid:010}-{index:03}.txt");
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(name))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        file.write_all(b"startup_error\n")?;
+        drop(file);
+        return prune_startup_errors(&directory);
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "Too many startup error files for one timestamp"))
+}
+
+fn prune_startup_errors(directory: &Path) -> io::Result<()> {
+    let mut records = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str()
+            .and_then(|name| name.strip_prefix("startup-error-"))
+            .and_then(|name| name.strip_suffix(".txt"))
+        else {
+            continue;
+        };
+        let mut parts = key.split('-');
+        if [39, 10, 3].into_iter().all(|width| {
+            parts.next().is_some_and(|part| part.len() == width && part.bytes().all(|b| b.is_ascii_digit()))
+        }) && parts.next().is_none() && entry.file_type()?.is_file() {
+            records.push(entry.path());
+        }
+    }
+    records.sort_unstable();
+    for path in records.iter().rev().skip(FILES) {
+        remove_if_present(path)?;
+    }
+    Ok(())
 }
 
 pub fn trace(event: Event, number: Option<i64>) {
@@ -357,17 +399,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_error_falls_back_before_initialization_and_when_state_is_unusable() {
+    fn startup_error_creates_new_records_and_keeps_the_newest_four() {
         let temp = tempfile::tempdir().unwrap();
-        let state = temp.path().join("state");
-        fs::write(&state, b"not a directory").unwrap();
-        let log = Log { dir: state.join("logs"), diagnostic: false };
-        let event = temp.path().join("audio-next/startup-error.txt");
-        for unavailable in [None, Some(&log)] {
-            write_startup_error(unavailable, Some(temp.path())).unwrap();
-            assert_eq!(fs::read(&event).unwrap(), b"startup_error\n");
-            fs::remove_file(&event).unwrap();
+        let directory = temp.path().join("audio-next");
+        fs::create_dir(&directory).unwrap();
+        let legacy = directory.join("startup-error.txt");
+        fs::write(&legacy, b"legacy record").unwrap();
+        let old: Vec<_> = (0..FILES).map(|index| {
+            let path = directory.join(format!("startup-error-{:039}-0000000000-000.txt", index));
+            fs::write(&path, b"old record").unwrap();
+            path
+        }).collect();
+        for _ in 0..2 {
+            write_startup_error(Some(temp.path())).unwrap();
         }
+        assert_eq!(fs::read(&legacy).unwrap(), b"legacy record");
+        assert!(old[..2].iter().all(|path| !path.exists()));
+        assert!(old[2..].iter().all(|path| fs::read(path).unwrap() == b"old record"));
+        let new: Vec<_> = fs::read_dir(&directory).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| *path != legacy && !old.contains(path))
+            .collect();
+        assert_eq!(new.len(), 2);
+        assert!(new.iter().all(|path| fs::read(path).unwrap() == b"startup_error\n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_error_rejects_reparse_point_parents() {
+        use std::os::windows::process::CommandExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let junction = temp.path().join("audio-next");
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(write_startup_error(Some(temp.path())).is_err());
+        assert!(write_startup_error(Some(&junction)).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[test]
