@@ -16,7 +16,7 @@ def freeze(repo, root, commit, worker, rollback):
     trusted_main = gate.git(repo, "rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
     gate.integrated_commit(repo, commit, trusted_main)
     layout_blob = gate.source_layout_blob(repo, commit)
-    layout = gate.parse_layout(gate.git(repo, "cat-file", "blob", layout_blob))
+    layout = gate.layout_at(repo, layout_blob)
     runtime = layout["runtime"]
     gate.require(re.fullmatch(re.escape(runtime["prefix"]) + "[0-9a-f]{12}", worker), "Invalid worker name")
     gate.require(rollback is None or re.fullmatch("[0-9a-f]{64}", rollback),
@@ -43,7 +43,7 @@ def freeze(repo, root, commit, worker, rollback):
 def frozen_layout(repo, manifest):
     layout_blob = gate.source_layout_blob(repo, manifest["source_commit"])
     gate.check_layout_blob(manifest, layout_blob)
-    return gate.parse_layout(gate.git(repo, "cat-file", "blob", layout_blob))
+    return gate.layout_at(repo, layout_blob)
 
 
 def record_acceptance(repo, root):

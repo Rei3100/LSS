@@ -33,10 +33,23 @@ UNVERIFIABLE_STAGES = frozenset({"drop"})
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
 
 
+def git_blob_id(contents):
+    return hashlib.sha1(b"blob %d\0" % len(contents) + contents).hexdigest()
+
+
 def load_layout(path=None):
+    """Read the installed gate's release layout; its Git blob ID is kept as layout["blob"].
+
+    Every release the gate selects or launches must have been frozen with this
+    same layout, so the product's names and its required acceptance stages
+    change only by installing the gate from a reviewed main commit.
+    """
     if path is None:
         path = Path(__file__).with_name("deploy-layout.json")
-    return parse_layout(path.read_bytes())
+    contents = path.read_bytes()
+    layout = parse_layout(contents)
+    layout["blob"] = git_blob_id(contents)
+    return layout
 
 
 def parse_layout(contents):
@@ -171,6 +184,12 @@ def source_layout_blob(repo, commit):
     return match[1]
 
 
+def layout_at(repo, blob):
+    layout = parse_layout(git(repo, "cat-file", "blob", blob))
+    layout["blob"] = blob
+    return layout
+
+
 def check_layout_blob(manifest, expected):
     require(manifest.get("deploy_layout_blob") == expected,
             "Deployment layout blob differs from the source commit")
@@ -226,11 +245,7 @@ def verify_worker(root, runtime, sizes=None):
 
 
 def bundle(manifest):
-    identity = {key: manifest[key] for key in ("source_commit", "exe_sha256", "worker", "models")}
-    # Keep the identity of retained releases created before the layout was recorded.
-    if "deploy_layout_blob" in manifest:
-        identity["deploy_layout_blob"] = manifest["deploy_layout_blob"]
-    return identity
+    return {key: manifest[key] for key in ("source_commit", "deploy_layout_blob", "exe_sha256", "worker", "models")}
 
 
 def bundle_id(manifest):
@@ -300,19 +315,19 @@ def read_bundle(release, identity):
     return marker
 
 
-def verify_release(root, identity, source_commit=None, *, layout=None, layout_blob=None, full=True):
+def verify_release(root, identity, source_commit=None, *, layout=None, full=True):
     if layout is None:
         layout = load_layout()
     return verify_bundle_directory(release_directory(root, identity), identity, source_commit,
-                                   root, layout, layout_blob=layout_blob, full=full)
+                                   root, layout, full=full)
 
 
-def verify_bundle_directory(release, identity, source_commit, root, layout, *, layout_blob=None, full=True):
+def verify_bundle_directory(release, identity, source_commit, root, layout, *, full=True):
     marker = read_bundle(release, identity)
     require(source_commit is None or marker["source_commit"] == source_commit,
             "Retained release source differs from the protected approval")
-    if layout_blob is not None:
-        check_layout_blob(marker, layout_blob)
+    # A release frozen with another layout is refused, including releases from before the layout was recorded.
+    check_layout_blob(marker, layout["blob"])
     deployment = marker.get("deployment")
     require(full or deployment is not None, "Release needs a verified deployment record before launch")
     exe, runtime = verify_executable_and_worker(release, marker, layout,
@@ -362,10 +377,10 @@ def preflight(repo, root, deploy_root, installation, layout):
     require(type(manifest["schema"]) is int and manifest["schema"] == 2, "Unsupported candidate schema")
     commit = manifest["source_commit"]
     integrated_commit(repo, commit, installed_source(repo, installation))
-    layout_blob = source_layout_blob(repo, commit)
-    check_layout_blob(manifest, layout_blob)
-    source_layout = parse_layout(git(repo, "cat-file", "blob", layout_blob))
-    require(manifest["models"] == required_models(repo, commit, source_layout),
+    check_layout_blob(manifest, source_layout_blob(repo, commit))
+    require(manifest["deploy_layout_blob"] == layout["blob"],
+            "Candidate was frozen with a release layout other than the installed gate's")
+    require(manifest["models"] == required_models(repo, commit, layout),
             "Candidate model list differs from the source catalog")
     verify_artifacts(root, manifest, layout)
     receipt = acceptance_record(root, manifest, layout)
@@ -729,7 +744,8 @@ def check_rollback(root, identity, installation, layout):
         if retained is not None:
             approval = approved(installation, retained)
             commit = approval["source_commit"]
-            verify_release(root, retained, commit, layout=layout, layout_blob=source_layout_blob(repo, commit))
+            check_layout_blob(read_bundle(release_directory(root, retained), retained), source_layout_blob(repo, commit))
+            verify_release(root, retained, commit, layout=layout)
     return previous
 
 

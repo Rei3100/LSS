@@ -646,26 +646,31 @@ def test_rollback_checks_layout_blob_against_approved_commit(candidate, tmp_path
     assert gate.current(root) == first
 
 
-def test_legacy_release_can_launch_but_cannot_be_selected_by_rollback(candidate, capsys):
+def test_a_release_without_the_installed_layout_cannot_launch_or_be_selected(candidate, capsys):
     assert run(candidate) == 0
     _, _, root, _ = candidate
     identity = gate.current(root)
     release = root / "releases" / identity
     marker = gate.load(release / gate.BUNDLE)
-    del marker["deploy_layout_blob"]
-    legacy = gate.bundle_id(marker)
+    marker["deploy_layout_blob"] = "0" * 40
     write_json(release / gate.BUNDLE, marker)
     (release / gate.BUNDLE_HASH).write_text(gate.sha(release / gate.BUNDLE), encoding="ascii")
-    release.rename(release.with_name(legacy))
-    gate.switch(root, legacy)
-    path = Path(gate.__file__).with_name("gates-manifest.json")
-    installation = gate.load(path)
-    installation["approved_receipts"][legacy] = installation["approved_receipts"].pop(identity)
-    write_json(path, installation)
-    assert gate.main(["--installed", "--launch", "--check-only"]) == 0
-    capsys.readouterr()
-    assert gate.main(["--installed", "--rollback", legacy, "--check-only"]) == 1
-    assert "Deployment layout blob differs" in json.loads(capsys.readouterr().out)["reason"]
+    for arguments in (["--launch", "--check-only"], ["--rollback", identity, "--check-only"]):
+        assert gate.main(["--installed", *arguments]) == 1
+        capsys.readouterr()
+    del marker["deploy_layout_blob"]
+    write_json(release / gate.BUNDLE, marker)
+    (release / gate.BUNDLE_HASH).write_text(gate.sha(release / gate.BUNDLE), encoding="ascii")
+    assert gate.main(["--installed", "--launch", "--check-only"]) == 1
+
+
+def test_a_candidate_frozen_with_another_layout_is_refused(candidate, capsys):
+    home = Path(gate.__file__).parent
+    layout = json.loads(LAYOUT_BYTES)
+    layout["executable"] = "renamed.exe"
+    (home / "deploy-layout.json").write_text(json.dumps(layout), encoding="utf-8")
+    assert run(candidate) == 1
+    assert "other than the installed gate" in json.loads(capsys.readouterr().out)["reason"]
 
 
 def test_candidate_cannot_replace_catalog_or_reference_external_acceptance(candidate, capsys):
@@ -744,9 +749,8 @@ def test_powershell_deploy_blocks_changed_bundle_and_rolls_back(candidate, tmp_p
     home = private / "bin"
     home.mkdir(parents=True)
     shutil.copyfile(ROOT / "gates/deploy_gated.py", home / "gate.py")
-    installed_layout = json.loads(LAYOUT_BYTES)
-    installed_layout["environment"]["request"] = "TEST_DEPLOY_REQUEST"
-    write_json(home / "deploy-layout.json", installed_layout)
+    # The request variable's name is read from the installed layout, which must be the candidate's.
+    (home / "deploy-layout.json").write_bytes(LAYOUT_BYTES)
     installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
     protected = home / "gates-manifest.json"
     write_json(protected, installation)
