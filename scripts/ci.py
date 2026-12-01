@@ -87,17 +87,45 @@ RECORD_TAGS = ("lss-review-record", "dev-review-record")
 RECEIPT_TAGS = ("lss-review-receipt", "dev-review-receipt")
 
 
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
 def embedded_records(body, tags):
-    # The old and new fence tags are read identically during the transition.
+    """Return the JSON objects of top-level fenced blocks whose info string is one of the tags.
+
+    A block counts only when it is itself a fence of the comment, not text
+    inside another fence, a quotation or an indented code block, so an example
+    shown in a comment is never read as a record. The old and new tags are
+    read identically during the transition.
+    """
     if isinstance(tags, str):
         tags = (tags,)
     records = []
-    pattern = r"```(?:" + "|".join(re.escape(t) for t in tags) + r")\s*\n(.*?)\n```"
-    for raw in re.findall(pattern, body, re.S):
-        row = json.loads(raw)
-        if not isinstance(row, dict):
-            raise ValueError("Invalid receipt")
-        records.append(row)
+    lines = body.replace("\r\n", "\n").split("\n")
+    index = 0
+    while index < len(lines):
+        opening = FENCE.fullmatch(lines[index])
+        index += 1
+        if not opening:
+            continue
+        marker, info = opening.group(1), opening.group(2).strip()
+        if marker[0] == "`" and "`" in info:
+            continue  # not a fence: an info string after backticks cannot hold a backtick
+        content = []
+        while index < len(lines):
+            closing = FENCE.fullmatch(lines[index])
+            index += 1
+            if (closing and closing.group(1)[0] == marker[0] and len(closing.group(1)) >= len(marker)
+                    and not closing.group(2).strip()):
+                break
+            content.append(lines[index - 1])
+        else:
+            break  # an unclosed fence is not a record
+        if info in tags:
+            row = json.loads("\n".join(content))
+            if not isinstance(row, dict):
+                raise ValueError("Invalid receipt")
+            records.append(row)
     return records
 
 

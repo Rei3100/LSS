@@ -533,3 +533,25 @@ def test_whatsnext_runs_as_an_isolated_script(tmp_path):
                           cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert proc.returncode in (0, 1), proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+@pytest.mark.parametrize("tag", ["lss-review-record", "dev-review-record", "lss-review-receipt", "dev-review-receipt"])
+@pytest.mark.parametrize("wrap", [
+    lambda block: "Example:\n````markdown\n" + block + "\n````",
+    lambda block: "\n".join("> " + line for line in block.split("\n")),
+    lambda block: "\n".join("    " + line for line in block.split("\n")),
+    lambda block: "~~~\n" + block + "\n~~~",
+])
+def test_examples_inside_other_blocks_are_not_records(tag, wrap):
+    block = _fence(tag, '{"a": 1}')
+    tags = ci.RECORD_TAGS if tag.endswith("record") else ci.RECEIPT_TAGS
+    assert ci.embedded_records(wrap(block), tags) == []
+    assert ci.embedded_records(wrap(block) + "\n\n" + block, tags) == [{"a": 1}]
+
+
+def test_an_unclosed_fence_is_not_a_record():
+    assert ci.embedded_records("```dev-review-record\n{\"a\": 1}", ci.RECORD_TAGS) == []
+
+
+def test_a_record_with_windows_line_ends_is_read():
+    assert ci.embedded_records("```dev-review-record\r\n{\"a\": 1}\r\n```", ci.RECORD_TAGS) == [{"a": 1}]
