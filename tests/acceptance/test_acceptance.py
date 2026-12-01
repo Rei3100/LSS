@@ -117,7 +117,7 @@ def test_restart_reuses_worker_mode_and_state_until_final_cleanup(tmp_path, monk
     for check in ("check_ime", "check_playback", "check_zip", "check_dpi", "check_tags",
                   "check_views", "check_listening", "check_now_playing"):
         monkeypatch.setattr(acceptance, check, Mock())
-    exe = tmp_path / "releases" / "v1" / "audio-next.exe"
+    exe = tmp_path / "releases" / "abcd123" / "audio-next.exe"
     exe.parent.mkdir(parents=True)
     exe.touch()
     evidence = tmp_path / "evidence"

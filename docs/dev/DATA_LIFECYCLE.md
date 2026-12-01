@@ -1,15 +1,46 @@
 # State and local deployment
 
 - `AN_STATE_DIR` selects application state. Keep the SQLite catalogue, derived files and WebView2 data on this machine. The application identifier is `local.audio-next`.
-- `AN_WORKER_PYTHON` and `AN_MODELS_DIR` select the worker interpreter and model assets. Runtime and model artifacts stay in local storage.
+- `AN_WORKER_PYTHON` and `AN_MODELS_DIR` select the worker interpreter and model assets for development and legacy installations. A bundled release uses its own runtime and models. Runtime and model artifacts stay in local storage.
 - `LSS_DEV_STATE` contains development records. `LSS_PRIVATE_ROOT` contains private operational notes and publication policy inputs. Use separate temporary application state and fixtures for tests. Keep acceptance records in `AN_EVIDENCE_DIR`.
 - Use `CARGO_TARGET_DIR` for external Cargo build output. Use Vite's outDir option for a frontend build intended for standalone verification.
 
 ## Prepare a local release
 
-Build the exact integrated revision with the Tauri command from the desktop package. Prepare its worker runtime with `scripts/build_worker_runtime.ps1`. Record the executable and runtime hashes, required model identities, independent acceptance results and the rollback version. Run `tests/acceptance/run_acceptance.py` on the exact candidate with private evidence output and isolated product state. Use its help for the supported inputs.
+1. Build from a clean checkout of the exact integrated commit with `npm run tauri -- build` from the desktop package. Set `CARGO_TARGET_DIR` outside the checkout. Build the worker with `scripts/build_worker_runtime.ps1 -OutputDirectory <temporary-directory>`. Keep the build record with the full commit and the bundle identity produced below. Place copies of `audio-next.exe`, `runtime/worker-<12-hex>/` and `models/` in a private candidate directory outside the checkout and deployment root. Copy every model asset pinned by that commit, including file-backed configs and auxiliary files.
+2. Freeze the candidate and prepare a separate, empty temporary directory for acceptance. This example works for a first deployment. For an update, add `--rollback $env:AN_RELEASE_ROLLBACK` to the freeze command and set the variable to the full bundle identity from the deployment root's `current.txt`.
 
-The live release is switched only through the gated deployment, which checks that the candidate was built from an integrated revision and that its independent acceptance record matches the candidate. The gate in this revision refuses the new candidate layout, so the procedure ends at preparing and recording the candidate; `scripts/deploy_local.ps1` is not run on its own.
+   ```powershell
+   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --commit $env:AN_RELEASE_COMMIT --worker $env:AN_RELEASE_WORKER
+   $acceptanceExe = python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --prepare-acceptance $env:AN_ACCEPT_COPY
+   python -B tests/acceptance/run_acceptance.py --exe $acceptanceExe --deployed-worker
+   ```
+
+   Set `AN_EVIDENCE_DIR` and supply an authorized local recording via `--real-input` or `AN_ACCEPT_REAL_INPUT`. Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
+
+   ```powershell
+   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance
+   ```
+
+3. Independently verify the clean integrated build and the acceptance evidence for the same bundle identity. An administrator verifies the main commit through a trusted channel and installs the gate from that commit with PowerShell 7. Supply `-TrustedMain`, `-Repository`, `-DeployRoot`, an administrator-controlled Python 3.11+ via `-Python`, and `-ApprovalFile`. The approval file maps each authorized bundle identity to an object containing the full `source_commit`, the `acceptance_sha256`, and `independent_review: true`. Add an entry only after verifying the build record, receipt and independent review together. Keep the selected and rollback approvals when rotating the installation. Install to a fresh directory under an administrator-controlled parent. To replace an existing installation, have the administrator publish the completed copy at the configured location while the gate is idle. Use a current trusted main commit when authorizing newer builds.
+
+4. Set `LSS_DEPLOY_GATE_HOME` to the installed gate directory when it differs from `$env:LSS_PRIVATE_ROOT/bin`. Check and apply from the candidate's repository. The same protected gate authorizes both deployment and rollback. The deploy root is fixed by the administrator's installation.
+
+   ```powershell
+   pwsh -NoProfile -File scripts/deploy_local.ps1 -Candidate $env:AN_RELEASE_CANDIDATE -CheckOnly
+   pwsh -NoProfile -File scripts/deploy_local.ps1 -Candidate $env:AN_RELEASE_CANDIDATE
+   pwsh -NoProfile -File scripts/deploy_local.ps1 -Rollback $env:AN_RELEASE_ROLLBACK
+   ```
+
+   The gate verifies the complete candidate and the installed files before replacing `current.txt`. Each installed release links to shared model files at `models/<sha256>` in the deployment root. Use a filesystem that supports hard links, such as NTFS. When a link cannot be created, deployment stops before selecting the candidate. Run the rollback command only after an update with a retained rollback bundle.
+
+   After switching versions, deployment and rollback keep the selected release and the previously selected release, then remove older bundle directories, unreferenced shared models and incomplete staging directories under the deployment lock. Close applications from older releases before switching if they still need their bundled files. If cleanup encounters a locked file or an unsafe path, the gate reports a retention warning and the selection remains in effect.
+
+   If the current release fails verification, add `-Recover` to the candidate check and apply commands (`--recover` when calling the installed gate directly). The candidate still needs full verification and protected approval. Recovery records the operation in `bundle.json` and keeps the release that was selected before it. If `current.txt` cannot be read, recovery stops so it can be retried; if it names no existing release, recovery removes no old release. For an EXE-only installation, use a fresh deployment root and the first-deployment commands. Immediately after that migration, rollback to the old EXE-only version is unavailable.
+
+5. Once per installation, point the normal and diagnostic Start menu shortcuts at the installed gate. For launch without a console window, target `pythonw.exe` from the same protected Python installation with arguments `-I -B "<installed-gate-directory>\deploy_gated.py" --installed --launch`. Append `--diagnostic` in the diagnostic shortcut. Both shortcuts then resolve the same pointer at every launch. Retarget any old shortcut that points directly at an EXE. Record the selected identity and rollback identity in release Evidence.
+
+The gate's code and approvals depend on the administrator-controlled directory, its parent directories and the pinned interpreter, including its libraries. Build provenance and independent review are administrator attestations. The gate checks approved identities and receipt hashes. The gate prevents deployment mistakes, and protection against writes by another process running as the same Windows user depends on an administrator restricting write access to the deployment root with Windows ACLs. Deployment and rollback verify all file hashes. Launch verifies the deployment record, the EXE, the worker interpreter and manifest, and worker files up to 1 MiB by hash, and checks the presence and sizes of the other worker files and models. Keep the deployment directory outside development cleanup roots.
 
 ## Tester reports
 

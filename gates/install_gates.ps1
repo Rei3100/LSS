@@ -1,20 +1,24 @@
 # Install the integrated gates, never the worktree's uncommitted gates.
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
-    [string]$Ref = 'origin/main',
-    [string]$Repository = (Split-Path $PSScriptRoot -Parent),
-    [string]$Target = $(if ($env:LSS_PRIVATE_ROOT) { Join-Path $env:LSS_PRIVATE_ROOT 'bin' }),
-    [string]$Python = (Join-Path $Repository '.venv\Scripts\python.exe'),
+    [string]$TrustedMain,
+    [string]$DeployRoot = $env:AN_DEPLOY_ROOT,
+    [string]$ApprovalFile,
+    [string]$Repository,
+    [string]$Target = $(if ($env:LSS_DEPLOY_GATE_HOME) { $env:LSS_DEPLOY_GATE_HOME }
+                       elseif ($env:LSS_PRIVATE_ROOT) { Join-Path $env:LSS_PRIVATE_ROOT 'bin' }),
+    [string]$Python,
     [string]$NormalUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Target) { throw 'LSS_PRIVATE_ROOT or -Target is required' }
+if (-not $Target) { throw 'Set LSS_DEPLOY_GATE_HOME, LSS_PRIVATE_ROOT or -Target' }
+if (-not $Repository) { $Repository = Split-Path -Parent $PSScriptRoot }
 $targetPath = [IO.Path]::GetFullPath($Target)
-$pythonPath = [IO.Path]::GetFullPath($Python)
-if ($pythonPath -match '["%\r\n]' -or $targetPath -eq [IO.Path]::GetPathRoot($targetPath)) {
+$pythonPath = if ($Python) { [IO.Path]::GetFullPath($Python) }
+if ($pythonPath -match '["%!\r\n]' -or $targetPath -eq [IO.Path]::GetPathRoot($targetPath)) {
     throw 'Unsafe target or Python path'
 }
-$plan = [ordered]@{ source_ref=$Ref; repository=$Repository; target=$targetPath;
+$plan = [ordered]@{ trusted_main=$TrustedMain; repository=$Repository; target=$targetPath;
     python=$pythonPath; source='gates/'; manifest='gates-manifest.json';
     acl='Administrators and SYSTEM: FullControl; normal user: ReadAndExecute';
     normal_user_sid=$NormalUserSid; elevation_required=$true; mutates=(-not $WhatIfPreference) }
@@ -24,7 +28,26 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Elevation required; no files were changed'
 }
 if (-not $PSCmdlet.ShouldProcess($targetPath, 'Install integrated gate copy and protect ACL')) { return }
-if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) { throw 'Pinned Python is missing' }
+if ($TrustedMain -cnotmatch '^[0-9a-f]{40}$' -or -not $DeployRoot -or -not $ApprovalFile) {
+    throw 'Supply -TrustedMain verified out of band, -DeployRoot and -ApprovalFile.'
+}
+$deployPath = [IO.Path]::GetFullPath($DeployRoot)
+if (-not (Test-Path -LiteralPath $deployPath -PathType Container)) { throw 'Deployment root must exist.' }
+$approvals = Get-Content -LiteralPath $ApprovalFile -Raw | ConvertFrom-Json -AsHashtable
+if ($approvals -isnot [System.Collections.IDictionary]) { throw 'Expected a bundle-to-receipt map.' }
+foreach ($approval in $approvals.GetEnumerator()) {
+    $record = $approval.Value
+    if ($approval.Key -cnotmatch '^[0-9a-f]{64}$' -or
+        $record -isnot [System.Collections.IDictionary] -or
+        $record.source_commit -cnotmatch '^[0-9a-f]{40}$' -or
+        $record.acceptance_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $record.independent_review -isnot [bool] -or -not $record.independent_review) {
+        throw 'Invalid approved bundle or acceptance receipt digest.'
+    }
+}
+if (-not $pythonPath -or -not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
+    throw 'Supply -Python with an administrator-controlled Python installation.'
+}
 # Reject links at the destination and every existing ancestor before any write.
 $cursor = $targetPath
 while ($cursor) {
@@ -37,9 +60,17 @@ while ($cursor) {
     if ($parent -eq $cursor) { break }
     $cursor = $parent
 }
-$commit = (& git -C $Repository rev-parse --verify --end-of-options "$Ref`^{commit}").Trim()
-if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { throw 'Cannot resolve ref' }
-$entries = @(& git -C $Repository ls-tree -r $commit -- gates/)
+$commit = (& git --no-replace-objects -C $Repository rev-parse --verify "$TrustedMain`^{commit}")
+if ($LASTEXITCODE -ne 0 -or $commit -cne $TrustedMain) { throw 'Trusted main commit is unavailable' }
+foreach ($record in $approvals.Values) {
+    & git --no-replace-objects -C $Repository merge-base --is-ancestor $record.source_commit $commit
+    if ($LASTEXITCODE -ne 0) { throw 'Approved build is outside the trusted main history' }
+}
+$repositoryGitDir = (& git -C $Repository rev-parse --path-format=absolute --git-common-dir).Trim()
+if ($LASTEXITCODE -ne 0 -or -not [IO.Path]::IsPathFullyQualified($repositoryGitDir)) {
+    throw 'Cannot locate the common Git directory'
+}
+$entries = @(& git --no-replace-objects -C $Repository ls-tree -r $commit -- gates/)
 if ($LASTEXITCODE -ne 0 -or $entries.Count -eq 0) { throw 'Missing gates tree' }
 $files = @()
 foreach ($entry in $entries) {
@@ -48,19 +79,10 @@ foreach ($entry in $entries) {
     if ($relative.Split('/') -contains '..') { throw 'Unsafe gate path' }
     $files += @{path=$relative; blob=$Matches[1]}
 }
-if (Test-Path -LiteralPath $targetPath) {
-    foreach ($item in Get-ChildItem -LiteralPath $targetPath -Recurse -Force) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Existing target has a reparse point' }
-        if (-not $item.PSIsContainer) {
-            $relative = [IO.Path]::GetRelativePath($targetPath, $item.FullName).Replace('\', '/')
-            if ($relative -ne 'gates-manifest.json' -and $relative -notin $files.path) {
-                throw 'Target contains a stale or unknown file; retain it for administrator review'
-            }
-        }
-    }
-} else { New-Item -ItemType Directory -Path $targetPath | Out-Null }
-# Protect the directory before adding content. Do not inherit write access.
-function Protect-GatePath([string]$Path, [bool]$Directory) {
+# An existing directory can contain a hard link to a file outside it.
+# Install a fresh copy beside it and publish only after every file is written.
+if (Test-Path -LiteralPath $targetPath) { throw 'Choose a fresh target directory for this gate installation.' }
+function New-GateAcl([bool]$Directory) {
     $acl = if ($Directory) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
     $acl.SetAccessRuleProtection($true, $false)
     $admin = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -72,19 +94,49 @@ function Protect-GatePath([string]$Path, [bool]$Directory) {
             $inherit, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)
         $acl.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    return $acl
 }
-Protect-GatePath $targetPath $true
-$manifest = [ordered]@{schema_version=1; source_commit=$commit; python=$pythonPath; files=@()}
+$parent = Split-Path $targetPath -Parent
+if (-not (Test-Path -LiteralPath $parent -PathType Container)) { throw 'Gate target parent must exist.' }
+# A child ACL alone cannot stop replacement by a user who controls its parent.
+# Require an administrator-controlled parent and refuse replace rights on ancestors.
+$trustedSids = @('S-1-5-32-544', 'S-1-5-18',
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$replaceRights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+$parentRights = $replaceRights -bor [Security.AccessControl.FileSystemRights]'CreateDirectories, CreateFiles'
+function Assert-AdministratorPath([string]$Path, [string]$DirectParent) {
+    for ($cursor = $Path; $cursor; $cursor = [IO.Path]::GetDirectoryName($cursor)) {
+        if ((Get-Item -LiteralPath $cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Administrator-controlled path has a reparse point: $cursor"
+        }
+        $acl = Get-Acl -LiteralPath $cursor
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        $rights = if ($cursor -in @($Path, $DirectParent)) { $parentRights } else { $replaceRights }
+        if ($owner -notin $trustedSids) { throw "Path requires administrator ownership: $cursor" }
+        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trustedSids -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($rule.FileSystemRights -band $rights)) {
+                throw "Path can be changed by a non-administrator: $cursor"
+            }
+        }
+    }
+}
+Assert-AdministratorPath $parent $parent
+Assert-AdministratorPath $pythonPath (Split-Path -Parent $pythonPath)
+$staging = Join-Path $parent ('.gates-' + [guid]::NewGuid().ToString('N'))
+[IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($staging), (New-GateAcl $true))
+$manifest = [ordered]@{schema_version=2; source_commit=$commit; repository_git_dir=$repositoryGitDir;
+    python=$pythonPath; deploy_root=$deployPath; approved_receipts=$approvals; files=@()}
 foreach ($file in $files) {
-    $destination = Join-Path $targetPath $file.path
+    $destination = Join-Path $staging $file.path
     New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
     $start = [Diagnostics.ProcessStartInfo]::new('git')
-    foreach ($arg in @('-C', $Repository, 'cat-file', 'blob', $file.blob)) { $start.ArgumentList.Add($arg) }
+    foreach ($arg in @('--no-replace-objects', '-C', $Repository, 'cat-file', 'blob', $file.blob)) { $start.ArgumentList.Add($arg) }
     $start.UseShellExecute = $false; $start.CreateNoWindow = $true; $start.RedirectStandardOutput = $true
     $process = [Diagnostics.Process]::Start($start)
     try {
-        $stream = [IO.File]::Create($destination)
+        $stream = [IO.File]::Open($destination, 'CreateNew', 'Write', 'None')
         try { $process.StandardOutput.BaseStream.CopyTo($stream) } finally { $stream.Dispose() }
         $process.WaitForExit()
         if ($process.ExitCode -ne 0) { throw 'Cannot read gate blob' }
@@ -95,7 +147,6 @@ foreach ($file in $files) {
     }
     $manifest.files += @{path=$file.path; source_blob=$file.blob; sha256=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()}
 }
-$manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $targetPath 'gates-manifest.json') -Encoding utf8
-foreach ($item in Get-ChildItem -LiteralPath $targetPath -Recurse -Force) { Protect-GatePath $item.FullName $item.PSIsContainer }
-Protect-GatePath $targetPath $true
+$manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $staging 'gates-manifest.json') -Encoding utf8
+[IO.Directory]::Move($staging, $targetPath)
 $manifest | ConvertTo-Json -Depth 6

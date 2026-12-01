@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -28,8 +29,11 @@ class Unverified(Exception):
 
 
 class Report:
-    def __init__(self):
+    def __init__(self, exe_sha256=None):
         self.stages = {}
+        self.exe_sha256 = exe_sha256
+        self.complete = False
+        self.bundle_id = None
 
     @contextmanager
     def stage(self, name, pass_reason):
@@ -50,7 +54,9 @@ class Report:
         return int(any(entry["status"] == "FAIL" for entry in self.stages.values()))
 
     def write(self, path):
-        path.write_text(json.dumps({"exitCode": self.exit_code(), "stages": self.stages},
+        path.write_text(json.dumps({"exitCode": self.exit_code(), "stages": self.stages,
+                                    "exe_sha256": self.exe_sha256, "bundle_id": self.bundle_id,
+                                    "complete": self.complete},
                                    ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
@@ -635,11 +641,38 @@ def fixture_hashes(music, archive):
             for path in sorted(paths)}
 
 
+def executable_sha256(executable):
+    try:
+        with executable.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def deployed_bundle_identity(executable):
+    release = executable.parent
+    marker = release / "bundle.json"
+    if not marker.exists():
+        return None
+    sys.path.insert(0, str(ROOT / "gates"))
+    try:
+        import deploy_gated as gate
+    finally:
+        sys.path.pop(0)
+    identity = gate.bundle_id(gate.load(gate.file_at(gate.root_path(release), marker.name)))
+    if executable.name != "audio-next.exe" or release.name != identity or release.parent.name != "releases":
+        raise ValueError("Acceptance bundle must use the deployed directory layout")
+    gate.verify_release(release.parent.parent, identity)
+    return identity
+
+
 def run(executable, evidence, worker_python=None, models_dir=None, real_input=None, *, deployed_worker=False):
     from cdp import connect, free_port, wait_for
     from hidden_desktop import HiddenDesktop
 
-    report = Report()
+    report = Report(executable_sha256(executable))
+    if deployed_worker:
+        report.bundle_id = deployed_bundle_identity(executable)
     page = process = temporary = music = archive = None
     originals = None
     muted = False
@@ -720,6 +753,12 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
             require(build["displayName"] == product["displayName"], "The product name differs")
             require(7 <= len(revision) <= 40 and all(c in "0123456789abcdef" for c in revision),
                     "The packaged version is not a short commit")
+            if report.bundle_id is not None:
+                marker = json.loads((executable.parent / "bundle.json").read_text(encoding="utf-8"))
+                require(marker["source_commit"].startswith(revision),
+                        "The packaged revision differs from the frozen source commit")
+            elif deployed_worker:
+                require(executable.parent.name == revision, "The packaged revision differs from the deployment folder")
             label = f"{build['displayName']} {revision}"
             wait_for(lambda: page.eval("document.querySelector('[data-testid=build-version]')?.textContent") == label,
                      "The build label never displayed the packaged version")
@@ -759,7 +798,7 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
                 "apps/desktop/src/App.tsx: folder/file picker add() and WebView drop both call "
                 "queueScan() with paths; queueScan() invokes scan_paths. Registration uses register_candidates."
             )
-            raise Unverified("Explorer のネイティブドロップは CDP で再現できません。")
+            raise Unverified("CDP cannot generate a native Explorer drop")
         with report.stage("ime", "CDP composition held the list steady and committed search narrowed it") as details:
             details["inputMethod"] = "CDP の合成イベントで確認します。Microsoft IME 本体は未確認です。"
             connected()
@@ -840,6 +879,7 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
                     f"The real recording produced no extracted audio: {details['results']}")
             details["originalUnchanged"] = hashlib.sha256(real_input.read_bytes()).hexdigest() == before
             require(details["originalUnchanged"], "The real recording changed")
+        report.complete = True
     finally:
         with report.stage("originals", "All silent fixture files retained their initial SHA-256 hashes") as details:
             if originals is None:
@@ -861,6 +901,17 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
 
                     wait_for(remove, "Temporary directory remained after process cleanup")
                     require(not Path(temporary.name).exists(), "Temporary directory still exists")
+        if report.exe_sha256 is None:
+            report.complete = False
+        elif executable_sha256(executable) != report.exe_sha256:
+            report.complete = False
+            with report.stage("exe_identity", ""):
+                raise AssertionError("Could not verify the same EXE before and after acceptance")
+        if report.bundle_id is not None:
+            with report.stage("bundle_identity", "Same release bundle before and after acceptance"):
+                require(deployed_bundle_identity(executable) == report.bundle_id,
+                        "Could not verify the same release bundle before and after acceptance")
+            report.complete &= report.stages["bundle_identity"]["status"] == "PASS"
         report.write(evidence / "result.json")
     return report.exit_code()
 

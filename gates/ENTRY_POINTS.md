@@ -13,29 +13,19 @@ Use PowerShell 7. Preview without elevation or mutation:
 ./gates/install_gates.ps1 -WhatIf
 ```
 
-An administrator runs the same script without `-WhatIf` after integration. The
-default source is `origin/main:gates/` and the destination is
-`$env:LSS_PRIVATE_ROOT/bin`. `-Ref`, `-Repository`, `-Target`, `-Python` and
-`-NormalUserSid` are explicit installation inputs. The normal SID defaults to the
-invoking account; with alternate administrator credentials, supply the ordinary
-user's SID. The installer never elevates itself.
+An administrator supplies the independently verified main commit with `-TrustedMain`,
+the repository with `-Repository`, and the release inputs `-DeployRoot` and
+`-ApprovalFile`. The default target is `LSS_DEPLOY_GATE_HOME`, with
+`$env:LSS_PRIVATE_ROOT/bin` as the fallback. Use a fresh
+target under an administrator-controlled parent. Pass the ordinary user's SID
+via `-NormalUserSid` when using a separate administrator account. The installer
+never elevates itself.
 
-The installer resolves the ref to a commit, reads Git blobs as bytes, substitutes
-the absolute `-Python` path into the two `.cmd` templates, and records source blob
-IDs and installed SHA-256 values in `gates-manifest.json`. Source `.cmd` files are
-templates; installed wrappers call the pinned interpreter with `-I -B` and the
-adjacent pinned Python module. No Python packages are installed.
-
-The target and its contents have protected ACLs: Administrators and SYSTEM have
-FullControl; the normal SID has ReadAndExecute. Ownership is Administrators.
-Reparse destinations and non-regular Git entries are refused. Updates overwrite
-only the integrated file set; a stale or unknown destination file blocks the
-update for administrator review. Installation is not transactional: a failure
-requires administrator inspection before using the copy. The manifest does not
-hash itself. A future environment checker must verify every installed hash and
-the ACL against the resolved integrated source, allowing only the documented
-interpreter substitution. Actual write-denial and independent worktree-copy
-behavior require plan T15 on the real machine.
+The installer reads regular Git blobs from the trusted commit, substitutes the
+administrator-controlled `-Python` executable in the CMD templates and records
+the installed hashes. It builds a new directory with protected ACLs and publishes
+it after writing the full set. Administrators and SYSTEM have FullControl; the
+ordinary SID has ReadAndExecute.
 
 ## GitHub publication
 
@@ -104,82 +94,11 @@ this implementation performs a real GitHub write or network request.
 
 ## Deployment evidence contract
 
-The receipt schema below applies to legacy LSS artifacts. The gate refuses to launch from checkouts without the legacy launcher. For audio-next release preparation, see `docs/dev/DATA_LIFECYCLE.md`.
+The installed `deploy-gated.cmd --repo <checkout> --candidate <directory> --check-only`
+checks against the main commit, repository, deployment root and receipts recorded
+by the administrator. It prints a JSON verdict. Exit 0 means PASS. Exit 1 means
+BLOCK and includes a reason. Omitting `--check-only` stages the verified bundle and
+switches the current pointer. The same protected approvals govern rollback.
 
-`deploy-gated.cmd --check-only` evaluates without launching anything and prints
-one JSON verdict with `conditions` and named `failures`. Exit 0 means PASS and
-exit 1 means BLOCK. Without `--check-only`, a full pass allows one launch
-attempt. The gate rechecks HEAD, the remote-tracking commit, checkout
-cleanliness and the verified manifest's SHA-256 immediately before invoking the
-hidden launcher. It passes the same absolute package directory and `pwsh`
-executable that preflight verifies. If deployment
-raises an error after a full pass, the verdict is BLOCK and retains the
-preflight `conditions` and `failures`, with `deployment: REFUSED` and a
-`deployment_error` describing the refusal. A successful launch reports
-`deployment: LAUNCHED`. Use its launch receipt and the runbook's installed
-acceptance to establish actual deployment. The command preserves `-KeepPrevious`.
-
-`--state <json>` selects an explicit state file. The default is
-`$LSS_PRIVATE_ROOT/run/deploy-gate.json`. Each path in that file is an absolute
-path string. A relative path fails the condition that reads it and
-`failure_details` names the key. State and receipts stay private. The operator
-creates an empty file at a new `deploy_log` path before running the gate.
-The state contains these path references:
-
-| Key | Existing evidence or normalized receipt |
-| --- | --- |
-| `repo` | Checkout whose locally recorded origin/main identifies the target |
-| `manifest` | Unmodified `freeze_candidate.py` package-manifest.json |
-| `build_receipt` | Unmodified off-drive build .build-receipt.json |
-| `packaged_receipt` | Real machine package checks and builder identity |
-| `verification_receipt` | Independent verifier verdict |
-| `answer_key` | Exact answer-key file used in comparison |
-| `answer_key_receipt` | Non-regression against the installed release |
-| `current_product` | Existing current-product.json release record |
-| `rollback_receipt` | Successful startup check for the current release retained as rollback |
-| `idle_receipt` | Fresh observation of product, GPU jobs and PC usage |
-| `deploy_base` | Deployment base passed explicitly to the runbook script |
-| `deploy_log`, `launch_receipt` | Hidden launch output and exclusive launch receipt |
-
-The native freeze and build formats are consumed directly. Other heterogeneous
-existing receipts need a normalized JSON summary referring to their actual
-Evidence; this gate does not generate or invent PASS receipts. The live
-receipt-to-summary integration remains to be verified in T17. Every candidate
-receipt requires `status: PASS` and exact `source_commit`, `exe_sha256` and
-`tree_sha256` from the freeze manifest. Fields of the wrong type fail the
-condition that reads them. The manifest's `package_dir` and the build receipt's
-`candidate` are interpreted as absolute paths or relative to the deployment
-checkout. Additional fields are below.
-
-| Condition | Exact check |
-| --- | --- |
-| `integrated_main` | Source commit equals the commit resolved by local `git rev-parse --verify refs/remotes/origin/main^{commit}`. The gate uses the locally recorded tip. |
-| `frozen_candidate` | Native frozen type; all package file names, sizes, hashes and tree digest match; the package tree and its ancestors have no links or reparse points; EXE hash matches; native build status/phase complete and commit, EXE hash and candidate directory match |
-| `packaged_acceptance` | Candidate receipt has `scope: real-machine-package` |
-| `independent_verification` | Nonempty packaged `builder` and verification `verifier` strings differ |
-| `answer_key_non_regression` | Candidate receipt has `baseline_exe_sha256` equal to current-product hash, exact `answer_key_sha256`, `non_regression: true`, nonempty `user_benefit`, and `change_kind`; timing-only additionally requires `pcm_identical: true` |
-| `rollback_ready` | Current-product `deployed_executable` and rollback receipt `exe` both identify `deploy_base/LSS/LSS.exe`. That executable exists and hashes to the `exe_sha256` in both records. The rollback receipt has `status: PASS` and `startup_pass: true`. |
-| `machine_idle` | Candidate receipt's numeric Unix-seconds `observed_at` is at most 60 seconds old, `product_running: false`, integer `other_gpu_jobs: 0`, `user_heavy_use: false` |
-| `checkout_head` | HEAD equals the candidate source commit |
-| `checkout_clean` | `git status --porcelain --untracked-files=all` returns no entries |
-| `deploy_base` | Deployment base is an existing directory and neither it nor its ancestors are links or reparse points. The frozen package is distinct from and shares no ancestor-or-descendant relationship with `LSS`, `.LSS.staging`, or `.LSS.previous` under the base. The comparison ignores case and uses directory boundaries. Recovery must leave the installed runtime intact. |
-| `deploy_log` | The log path and its resolved location are outside the frozen package and deployment base. The log already exists as a regular file and opens for append. The gate neither creates the log nor writes to it. |
-| `launch_receipt` | The receipt path and its resolved location are outside the frozen package and deployment base. The parent directory exists. Both the receipt and `<receipt>.tmp` must be absent, and both resolve to paths distinct from the log. |
-| `pwsh` | The gate uses `shutil.which` to find `pwsh.exe` on Windows or `pwsh` elsewhere using absolute directories from `PATH`. It skips relative entries and implicit lookup in the caller's working directory. It passes the resolved executable to the hidden launcher. |
-
-When `.LSS-deploy.json` exists, the gate accepts a version 1 `stage_ready`
-journal for the current managed paths only if the installed target is intact,
-`.LSS.previous` is absent, and staging has no links or reparse points. PowerShell
-can then clear staging and the journal while preserving the installed runtime.
-`previous_saved`, `target_promoted`, `mutable_preserved`, `awaiting_acceptance`,
-unknown phases, invalid journals, and an orphaned `.LSS.previous` block deployment.
-`failure_details.deploy_base` gives the reason and names the phase when available.
-
-The gate hashes the package directory at preflight and cannot detect changes between preflight and the copy. The freeze protects the package during that interval.
-
-The freshness check uses local time. Receipt observations are not a process or
-GPU lock; a job starting after observation remains a race. Build/verifier names
-are an accountable record, not cryptographic proof of independence. T17 must
-remove each real receipt in turn, observe refusal, then use valid receipts for an authorized real
-hidden deployment and independent installed verification. T3 must establish the
-wrapper permission behavior. These machine-dependent claims remain deferred.
+Follow [Prepare a local release](../docs/dev/DATA_LIFECYCLE.md#prepare-a-local-release)
+for freeze, acceptance, installation, launch and rollback.

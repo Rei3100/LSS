@@ -11,7 +11,7 @@
     {
       "path": "ARCHITECTURE.md",
       "class": "architecture",
-      "sha256": "f354cd803eaed4943b30fef6c8dcb6f347a4a3844a6f4edb7e527013cac3c205"
+      "sha256": "f705fe1baf8a3fba8b34dba843aab00d38a48e1a25e67a469adaddc81134bb16"
     },
     {
       "path": "docs/PRODUCT.md",
@@ -31,7 +31,7 @@
     {
       "path": "docs/dev/CI.md",
       "class": "development",
-      "sha256": "694d9d79be0b755c96cecab5d0598c5d2e23fc22dd505f1777f48aebc1998e9a"
+      "sha256": "5c7621d2e7cb60e424d9c94aa9fcbed5f1cd50214d08deee44dd759b6053090d"
     },
     {
       "path": "docs/dev/CORPUS_AND_EVIDENCE.md",
@@ -41,7 +41,7 @@
     {
       "path": "docs/dev/DATA_LIFECYCLE.md",
       "class": "development",
-      "sha256": "a037e8abede8c1662428fceb8a69b29813c5a31cd1e7177e4536d3a32dafe79e"
+      "sha256": "cdfc1b59ae544e38c8e2bfae355d35ff5df6d8516fdb74d44efca9a2cf1d8bb6"
     },
     {
       "path": "docs/dev/RENAMING.md",
