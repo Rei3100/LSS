@@ -291,3 +291,15 @@ def test_a_deferred_launch_waits_and_retries(monkeypatch):
     monkeypatch.setattr(strata_dev.time, "sleep", interrupted)
     assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
 
+
+
+def test_the_updater_validation_does_not_wait_for_the_owner(monkeypatch):
+    from types import SimpleNamespace
+    import strata_update
+    assert strata_update.VALIDATION_ENV == strata.VALIDATION_ENV
+    seen = []
+    monkeypatch.setattr(strata_update.subprocess, "run",
+                        lambda command, **kwargs: seen.append(kwargs["env"].get(strata.VALIDATION_ENV))
+                        or SimpleNamespace(returncode=1))
+    strata_update.Ops.gate(SimpleNamespace(), "label", Path("unused-out"))
+    assert seen == ["1"]

@@ -74,6 +74,8 @@ INSTALL_HASH = PIN['install_sha256']
 PORT = 18766
 URL = f'http://127.0.0.1:{PORT}'
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+# The Strata updater sets this for an installed candidate's validation (strata_update.VALIDATION_ENV).
+VALIDATION_ENV = 'DEV_STRATA_VALIDATION'
 ACTIVE_VARIANT = 'standard'
 QUIET_ARGS = {'--prefill': '512', '--resident-budget-gib': '6', '--vram-reserve-mib': '2048'}
 BOUNDED_ARGS = dict(QUIET_ARGS, **{'--resident-budget-gib': '4', '--conversation-cache-mib': '0',
@@ -645,6 +647,7 @@ def main():
         require_hot(model, 'Strata model')
         command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata development',
                                 '--needs', 'cpu,disk', '--owned-job',
+                                *(['--ignore-owner-load'] if os.environ.get(VALIDATION_ENV) == '1' else []),
                                 '--duty', str(args.duty), '--protect', str(home), '--protect', str(model.parent), '--',
                                 sys.executable, str(Path(__file__).resolve()), args.command, '--worker',
                                 '--profile', args.profile, '--out', str(args.out), '--duty', str(args.duty),

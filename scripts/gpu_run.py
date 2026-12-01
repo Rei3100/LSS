@@ -326,6 +326,8 @@ def main(argv=None) -> int:
     parser.add_argument("--needs", type=pc_state.parse_needs, default=(),
                         help="additional heavy resources, comma-separated")
     parser.add_argument("--defer-marker", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--ignore-owner-load", action="store_true",
+                        help="start despite the owner's load (only quiet mode defers), for a validation that cannot wait")
     parser.add_argument("--stop-request", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--duty", type=float, default=0.25, help="fraction of each period the job runs (1 = no cap)")
     parser.add_argument("--period", type=float, default=1.0, help="suspend/resume cycle in seconds")
@@ -393,6 +395,7 @@ def _run_reserved(args, command, environment) -> int:
     request = json.loads(stop_request.read_text(encoding="utf-8")) if stop_request is not None else {}
     stop_details = {}
     admitted = bool(request.get("admitted"))
+    ignore_load = getattr(args, "ignore_owner_load", False)
     if request.get("stopped"):
         stop_details["stopped"] = request["stopped"]
 
@@ -406,7 +409,7 @@ def _run_reserved(args, command, environment) -> int:
         print(line, file=sys.stderr, flush=True)
 
     while True:
-        if not stop_details and not admitted and pc_state.check(needs, report=report):
+        if not stop_details and not admitted and not ignore_load and pc_state.check(needs, report=report):
             return _deferred(args, "sustained owner load on requested resources", **stop_details)
         admitted = False
         if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
@@ -427,7 +430,7 @@ def _run_reserved(args, command, environment) -> int:
             if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB:
                 continue
             # Once the predecessor is stopped, its replacement has admission.
-            if not stop_details and not pc_state.clear_now(needs):
+            if not stop_details and not ignore_load and not pc_state.clear_now(needs):
                 continue
             return _run_with_lease(args, command, environment_for_child)
 
@@ -478,6 +481,8 @@ def _run_with_lease(args, command, environment):
 
                 return _run_capped(child, args.duty, args.period, members=owned.members, signal=owned.signal,
                                    observe=observe, background_io=not args.normal_priority)
+            # Without a Job, this runner is registered so that its child tree counts as development, not the owner's load.
+            stack.enter_context(pc_state.registered_process())
             child = subprocess.Popen([exe, *command[1:]], creationflags=dev_launch.creation_flags(), stdin=subprocess.DEVNULL,
                                      stdout=sys.stdout, stderr=sys.stderr, env=environment)  # no console: hand the streams over
             return _run_capped(child, args.duty, args.period, background_io=not args.normal_priority)

@@ -712,3 +712,43 @@ def test_gpu_batch_stops_predecessor_before_reserving_storage(monkeypatch, tmp_p
     assert batch._run_step(step, ["unused"], tmp_path, tmp_path / "log", 0.3, tmp_path,
                            tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
     assert events == ["check", "stop", "reserve and run"]
+
+
+def test_validation_that_cannot_wait_ignores_owner_load_but_not_quiet_mode(monkeypatch):
+    events = []
+
+    @contextmanager
+    def acquire(*args, **kwargs):
+        yield
+
+    monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or pc_state.DEFERRED)
+    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("clear") or False)
+    monkeypatch.setattr(gpu_run, "_run_with_lease", lambda *args: events.append("run") or 0)
+    args = SimpleNamespace(purpose="validation", ignore_owner_load=True)
+    assert gpu_run._run_reserved(args, ["unused"], {}) == 0
+    assert events == ["run"]
+    monkeypatch.setattr(gpu_run, "_check_quiet_mode", lambda *args, **kwargs: pc_state.DEFERRED)
+    assert gpu_run._run_reserved(args, ["unused"], {}) == pc_state.DEFERRED
+
+
+def test_a_plain_gpu_run_child_counts_as_development(monkeypatch, tmp_path):
+    import sys
+    registered = []
+
+    @contextmanager
+    def register():
+        registered.append("in")
+        yield
+        registered.append("out")
+
+    monkeypatch.setattr(gpu_run, "HOLDER", tmp_path / "holder.json")
+    monkeypatch.setattr(pc_state, "registered_process", register)
+    monkeypatch.setattr(gpu_run.subprocess, "Popen", lambda *args, **kwargs: registered.append("start"))
+    monkeypatch.setattr(gpu_run, "_run_capped", lambda *args, **kwargs: 0)
+    args = SimpleNamespace(purpose="plain", in_process=False, owned_job=False, duty=0.25, period=1.0,
+                           normal_priority=False, cap_receipt=None)
+    assert gpu_run._run_with_lease(args, [sys.executable, "-c", "pass"], {}) == 0
+    assert registered == ["in", "start", "out"]

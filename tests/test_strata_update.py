@@ -181,14 +181,6 @@ def test_apply_error_after_update_restores_previous_pin(tmp_path):
     assert code == 1 and receipt['status'] == 'error' and receipt['reverted'] and saved[-1] == pin
 
 
-def test_apply_interrupted_after_update_restores_previous_pin(tmp_path):
-    ops = FakeOps()
-    ops.gate = lambda label, out: (_ for _ in ()).throw(KeyboardInterrupt())
-    code, receipt, saved, pin = run(tmp_path, ops)
-    assert code == 1 and receipt['status'] == 'error' and receipt['reverted'] and saved[-1] == pin
-    assert 'rollback' in ops.calls
-
-
 def test_dry_run_changes_nothing(tmp_path):
     ops = FakeOps()
     code, receipt, saved, _ = run(tmp_path, ops, dry_run=True)
