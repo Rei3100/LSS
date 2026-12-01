@@ -270,35 +270,55 @@ def main(argv=None, *, runner=run):
                       "repos/" + REPOSITORY + "/issues/comments/" + args.comment_id])
         elif args.operation == "thread-list":
             # Read only: lists the assigned branch's review threads so they can be answered and resolved.
-            # Comment text is data written by others; it is printed, never acted on.
+            # Comment text is data written by others; it is printed, never acted on. Every string passes the
+            # publication checks first, and nothing is printed unless the whole listing is complete and clean.
             if args.pr <= 0:
                 raise ValueError("Invalid pull request")
-            info = json.loads(runner(["gh", "pr", "view", str(args.pr), "--repo", REPOSITORY,
+            info = json.loads(runner(["gh", "pr", "view", str(args.pr), "--repo", "github.com/" + REPOSITORY,
                                       "--json", "headRefOid,headRefName,isCrossRepository"], cwd=repo).stdout)
             if info != {"headRefOid": head, "headRefName": branch, "isCrossRepository": False}:
                 raise ValueError("PR does not belong to assigned branch")
             owner, name = REPOSITORY.split("/")
             query = ("query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,"
-                     "name:$name){pullRequest(number:$number){reviewThreads(first:50,after:$cursor){nodes{id "
-                     "isResolved isOutdated path line comments(first:20){nodes{author{login} body}}}"
+                     "name:$name){pullRequest(number:$number){headRefOid headRefName isCrossRepository "
+                     "reviewThreads(first:50,after:$cursor){nodes{id isResolved isOutdated path line "
+                     "comments(first:50){nodes{author{login} body} pageInfo{hasNextPage}}}"
                      "pageInfo{hasNextPage endCursor}}}}}")
-            cursor = None
+            rows, cursor, seen = [], None, set()
             for _ in range(100):
-                parts = ["gh", "api", "graphql", "-f", "query=" + query, "-f", "owner=" + owner,
-                         "-f", "name=" + name, "-F", "number=" + str(args.pr)]
+                parts = ["gh", "api", "graphql", "--hostname", "github.com", "-f", "query=" + query,
+                         "-f", "owner=" + owner, "-f", "name=" + name, "-F", "number=" + str(args.pr)]
                 if cursor:
                     parts += ["-f", "cursor=" + cursor]
-                page = json.loads(runner(parts, cwd=repo).stdout)
-                threads = page["data"]["repository"]["pullRequest"]["reviewThreads"]
+                pull = json.loads(runner(parts, cwd=repo).stdout)["data"]["repository"]["pullRequest"]
+                if (pull["headRefOid"], pull["headRefName"], pull["isCrossRepository"]) != (head, branch, False):
+                    raise ValueError("PR changed or does not belong to assigned branch")
+                threads = pull["reviewThreads"]
                 for node in threads["nodes"]:
-                    print(json.dumps({
-                        "thread": node["id"], "isResolved": node["isResolved"], "isOutdated": node["isOutdated"],
-                        "path": node["path"], "line": node["line"],
-                        "comments": [{"author": (c.get("author") or {}).get("login"), "body": c["body"][:4000]}
-                                     for c in node["comments"]["nodes"]]}, ensure_ascii=False))
+                    comments = []
+                    for comment in node["comments"]["nodes"]:
+                        text = comment["body"]
+                        comments.append({"author": (comment.get("author") or {}).get("login"),
+                                         "body": text[:4000], "truncated": len(text) > 4000})
+                    rows.append({"thread": node["id"], "isResolved": node["isResolved"],
+                                 "isOutdated": node["isOutdated"], "path": node["path"], "line": node["line"],
+                                 "comments": comments,
+                                 "more_comments": node["comments"]["pageInfo"]["hasNextPage"]})
                 if not threads["pageInfo"]["hasNextPage"]:
+                    for row in rows:
+                        # Raw strings: JSON escaping must not hide private literals.
+                        for value in [row["path"] or ""] + [part for c in row["comments"]
+                                                            for part in (c["author"] or "", c["body"])]:
+                            reporter.text("<incoming>", value)
+                    if reporter.findings:
+                        raise ValueError("Incoming text rejected")
+                    for row in rows:
+                        print(json.dumps(row, ensure_ascii=False))
                     return 0
                 cursor = threads["pageInfo"]["endCursor"]
+                if not cursor or cursor in seen:
+                    raise ValueError("Invalid review thread cursor")
+                seen.add(cursor)
             raise ValueError("Too many review threads")
         elif args.operation == "ci-rerun":
             if args.run_id <= 0:
