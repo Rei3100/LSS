@@ -32,10 +32,18 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from . import devenv_vars
+except ImportError:
+    try:
+        from scripts import devenv_vars
+    except ModuleNotFoundError:  # Direct execution outside the checkout root.
+        import devenv_vars
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 HOLDER = Path(os.path.expandvars(r"%LOCALAPPDATA%\LSS-dev\gpu-holder.json"))
-_BASE_INTERPRETER_ENV = "LSS_GPU_RUN_BASE_INTERPRETER"
+_BASE_INTERPRETER_ENV = "GPU_RUN_BASE_INTERPRETER"   # a devenv_vars name
 
 
 def _holder() -> str:
@@ -87,7 +95,9 @@ def _run_in_process(command: list[str], script: Path) -> int:
 
 
 def _relaunch_in_process(argv):
-    if os.name != "nt" or os.environ.pop(_BASE_INTERPRETER_ENV, None) == "1":
+    relaunched = devenv_vars.get(_BASE_INTERPRETER_ENV) == "1"
+    devenv_vars.pop_both(os.environ, _BASE_INTERPRETER_ENV)
+    if os.name != "nt" or relaunched:
         return None
     executable = getattr(sys, "_base_executable", None)
     if not executable or Path(executable).resolve() == Path(sys.executable).resolve():
@@ -100,7 +110,7 @@ def _relaunch_in_process(argv):
 
     environment = os.environ.copy()
     environment["__PYVENV_LAUNCHER__"] = sys.executable
-    environment[_BASE_INTERPRETER_ENV] = "1"
+    devenv_vars.set_both(environment, _BASE_INTERPRETER_ENV, "1")
     return subprocess.run([executable, str(Path(__file__).resolve()), *argv],
                           env=environment, **storage_budget.streams(),
                           creationflags=dev_launch.creation_flags()).returncode
@@ -214,8 +224,8 @@ def _signal(pids: list[int], resume: bool) -> None:
             k.CloseHandle(h)
 
 
-MIN_COMMIT_GB = float(os.environ.get("LSS_MIN_COMMIT_HEADROOM_GB", "4"))
-MIN_RAM_GB = float(os.environ.get("LSS_MIN_FREE_RAM_GB", "0"))
+MIN_COMMIT_GB = float(devenv_vars.get("MIN_COMMIT_HEADROOM_GB", default="4"))
+MIN_RAM_GB = float(devenv_vars.get("MIN_FREE_RAM_GB", default="0"))
 
 
 def memory_headroom() -> tuple[float, float]:
@@ -238,8 +248,8 @@ def memory_headroom() -> tuple[float, float]:
 
 
 def wait_for_memory(name: str, *, poll: float = 1.0, log=print) -> None:
-    """A job starts only while the PC has commit headroom and free RAM (LSS_MIN_COMMIT_HEADROOM_GB, default 4;
-    LSS_MIN_FREE_RAM_GB, default 0). Starting a heavy job into a nearly full commit limit pages the desktop and lets
+    """A job starts only while the PC has commit headroom and free RAM (DEVENV_MIN_COMMIT_HEADROOM_GB, default 4;
+    DEVENV_MIN_FREE_RAM_GB, default 0; the former LSS_ names are read too). Starting a heavy job into a nearly full commit limit pages the desktop and lets
     native allocations fail mid-run; waiting changes when the job runs, never what it computes."""
     shown = False
     while True:
@@ -354,7 +364,7 @@ def main(argv=None) -> int:
         return _run_reserved(args, command, os.environ.copy())
     # Admission happens before taking the GPU lease, so a disk wait cannot monopolize the GPU.
     import storage_budget
-    if not os.environ.get(storage_budget.TOKEN_ENV):
+    if not devenv_vars.get("STORAGE_RESERVATION"):
         managed = storage_budget.command([sys.executable, str(Path(__file__).resolve()),
                                           *(sys.argv[1:] if argv is None else argv)],
                                          required_gb=args.storage_gb, purpose=args.purpose,

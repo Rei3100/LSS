@@ -18,8 +18,10 @@ except ImportError:
     import devenv_vars
 
 JOB_ENV = "LSS_OWNED_PROCESS_JOB"   # former name; read through devenv_vars "OWNED_PROCESS_JOB"
-STORAGE_JOB_ENV = "LSS_DEV_STORAGE_JOB"
+STORAGE_JOB_ENV = "LSS_DEV_STORAGE_JOB"   # former names; read and written through devenv_vars
 WATCH_TIMEOUT_ENV = "LSS_IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
+_STORAGE_JOB = "DEV_STORAGE_JOB"
+_WATCH_TIMEOUT = "IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
 DEFAULT_WATCH_TIMEOUT = 86400
 
 
@@ -53,7 +55,7 @@ class _IoAttribution(ctypes.Structure):
 def storage_accounting_job(kernel, handle, name):
     # Windows can account for nested Jobs in the containing Job. Enabling
     # accounting again on the inner Job prevents nested assignment.
-    parent = os.environ.get(STORAGE_JOB_ENV)
+    parent = devenv_vars.get(_STORAGE_JOB)
     if parent and os.getpid() in job_members(parent):
         return parent
     info = _IoAttribution()
@@ -66,9 +68,9 @@ def storage_accounting_job(kernel, handle, name):
 def storage_job_environment(env, name):
     result = dict(os.environ if env is None else env)
     if name is not None:
-        result[STORAGE_JOB_ENV] = name
+        devenv_vars.set_both(result, _STORAGE_JOB, name)
     else:
-        result.pop(STORAGE_JOB_ENV, None)
+        devenv_vars.pop_both(result, _STORAGE_JOB)
     return result
 
 
@@ -224,11 +226,11 @@ def in_process_job():
     """Track the current interpreter and descendants that outlive it."""
     from . import pc_state
 
-    timeout = float(os.environ.get(WATCH_TIMEOUT_ENV, DEFAULT_WATCH_TIMEOUT))
+    timeout = float(devenv_vars.get(_WATCH_TIMEOUT) or DEFAULT_WATCH_TIMEOUT)
     if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError(f"{WATCH_TIMEOUT_ENV} must be a finite positive number")
+        raise ValueError(f"{devenv_vars.label(_WATCH_TIMEOUT)} must be a finite positive number")
     job = OwnedProcessJob(kill_on_close=False)
-    previous = os.environ.get(STORAGE_JOB_ENV)
+    previous = devenv_vars.get(_STORAGE_JOB)
     try:
         job._k.GetCurrentProcess.restype = wintypes.HANDLE
         if not job._k.AssignProcessToJobObject(job._handle, job._k.GetCurrentProcess()):
@@ -236,13 +238,13 @@ def in_process_job():
         _start_job_watcher(job.name, timeout)
         pc_state.retain_job(job.name, storage=job.storage_job == job.name)
         if job.storage_job is not None:
-            os.environ[STORAGE_JOB_ENV] = job.storage_job
+            devenv_vars.set_both(os.environ, _STORAGE_JOB, job.storage_job)
         yield
     finally:
         if previous is None:
-            os.environ.pop(STORAGE_JOB_ENV, None)
+            devenv_vars.pop_both(os.environ, _STORAGE_JOB)
         else:
-            os.environ[STORAGE_JOB_ENV] = previous
+            devenv_vars.set_both(os.environ, _STORAGE_JOB, previous)
         job.close()
 
 

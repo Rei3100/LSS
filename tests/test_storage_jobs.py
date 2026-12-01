@@ -21,7 +21,8 @@ import storage_tiers as tiers
 
 @pytest.fixture
 def policy(tmp_path, monkeypatch):
-    for key in (budget.TOKEN_ENV, "LSS_STORAGE_POLICY_JSON", "LSS_STORAGE_POLICY"):
+    for key in (budget.TOKEN_ENV, "LSS_STORAGE_POLICY_JSON", "LSS_STORAGE_POLICY", "DEVENV_STORAGE_RESERVATION",
+                "DEVENV_STORAGE_POLICY_JSON", "DEVENV_STORAGE_POLICY"):
         monkeypatch.delenv(key, raising=False)
     return {**machine_policy(tmp_path), "schema_version": 1, "hot_volume": tmp_path.anchor,
             "local_state_root": str(tmp_path / "private-state"), "archive_root": str(tmp_path / "archive"),

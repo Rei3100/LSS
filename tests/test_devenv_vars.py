@@ -96,3 +96,33 @@ def test_environment_check_reads_either_name_and_fails_on_conflict(tmp_path):
         assert env_check.check(tmp_path, env)["checks"]["LSS_DEV_STATE"] == "PASS"
     conflict = {"DEVENV_DEV_STATE": str(tmp_path), "LSS_DEV_STATE": str(tmp_path / "other")}
     assert env_check.check(tmp_path, conflict)["checks"]["LSS_DEV_STATE"] == "FAIL"
+
+
+def test_storage_policy_names_that_disagree_stop(clean, tmp_path):
+    clean.setenv("DEVENV_STORAGE_POLICY_JSON", "{}")
+    clean.setenv("LSS_STORAGE_POLICY_JSON", '{"other": 1}')
+    with pytest.raises(devenv_vars.ConflictError):
+        devenv_vars.get("STORAGE_POLICY_JSON")
+
+
+def test_storage_reservation_child_receives_both_names(clean):
+    import storage_budget
+
+    env = storage_budget.Reservation("token", 0, [], policy={"rules": 1}).child_env()
+    assert env[storage_budget.TOKEN_ENV] == env["DEVENV_STORAGE_RESERVATION"] == "token"
+    assert env["LSS_STORAGE_POLICY_JSON"] == env["DEVENV_STORAGE_POLICY_JSON"] == '{"rules": 1}'
+
+
+def test_resource_settings_read_either_name(clean):
+    import quiet_cpu
+
+    clean.setenv("DEVENV_QUIET_CPU_ONE_CORE_DUTY", "0.5")
+    assert quiet_cpu.quiet_wall_timeout(10) == 20
+    env = quiet_cpu.capped_child_env({}, units=1000, cores=2)
+    assert env["DEVENV_QUIET_CPU_ONE_CORE_DUTY"] == env["LSS_QUIET_CPU_ONE_CORE_DUTY"] == "0.2"
+
+
+def test_storage_job_environment_sets_and_clears_both_names(clean):
+    env = strata_process_job.storage_job_environment({}, "storage-job")
+    assert env["DEVENV_DEV_STORAGE_JOB"] == env["LSS_DEV_STORAGE_JOB"] == "storage-job"
+    assert strata_process_job.storage_job_environment(env, None) == {}

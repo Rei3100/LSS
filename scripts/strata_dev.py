@@ -600,7 +600,7 @@ def main():
     home, model = paths(args.profile)
     if args.command == 'install':
         import storage_budget
-        if not os.environ.get(storage_budget.TOKEN_ENV):
+        if not devenv_vars.get('STORAGE_RESERVATION'):
             managed = storage_budget.command([sys.executable, str(Path(__file__).resolve()), 'install',
                                               '--profile', args.profile], required_gb=90 if args.profile == 'coder' else 27,
                                               paths=[str(home), str(model.parent)], purpose='Strata installation')

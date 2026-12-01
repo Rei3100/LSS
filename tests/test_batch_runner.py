@@ -20,7 +20,8 @@ def _py(code: str) -> list[str]:
 def _run(queue: Path, expect: int = 0, *, storage_policy: dict | None = None) -> None:
     # Generic queue behavior; Codex admission has separate coverage.
     env = {k: v for k, v in os.environ.items()
-           if k not in ("LSS_STORAGE_RESERVATION", "CODEX_SESSION_ID", "CODEX_THREAD_ID")}
+           if k not in ("LSS_STORAGE_RESERVATION", "DEVENV_STORAGE_RESERVATION", "DEVENV_STORAGE_POLICY_JSON",
+                         "DEVENV_STORAGE_POLICY", "CODEX_SESSION_ID", "CODEX_THREAD_ID")}
     env.update(LSS_BATCH_POLL="0.1", LSS_MIN_COMMIT_HEADROOM_GB="0", LSS_MIN_FREE_RAM_GB="0")
     if storage_policy is not None:
         env["LSS_STORAGE_POLICY_JSON"] = json.dumps(storage_policy)
