@@ -19,12 +19,17 @@ the PR base SHA for PR events, or the pushed SHA for main pushes. `LSS_CI_REPO`
 points to the head checkout, used only for Git objects, files and diffs as data.
 The head checkout runs first so its cleanup cannot remove `_trusted`.
 Classification, publication, gate tests and documentation checks run on Ubuntu.
-B/C changes also run two Windows jobs. The separation worker uses Python 3.11 in `workers/separation`:
-`python -m pip install ".[test]"` then `python -m pytest -q` with synthetic
-inputs, as the `test-worker` job in `.github/workflows/ci.yml` runs them. The desktop runs
-`npm ci`, `npm run build` and `npm test` in the desktop package, followed by
+B/C changes also run two Windows jobs, `test-worker` and `test-windows`. Their
+steps are the product's own checks, listed in `.github/product-checks.json` and
+run in order by `scripts/product_checks.py` (argument lists without a shell,
+working directories inside the repository, the first failure stops the job).
+For this product the worker job installs the separation worker (Python 3.11,
+`workers/separation`) with `pip install ".[test]"` and runs pytest with synthetic
+inputs; the desktop job
+runs `npm ci`, `npm run build` and `npm test` in the desktop package, followed by
 `cargo test --workspace --locked` and
 `cargo clippy --workspace --all-targets --locked -- -D warnings` at the root.
+Classification, publication, review verification and `result` stay common.
 The desktop job depends on worker success so the previous base's aggregator
 also fails a migration PR when the worker job fails, skips unexpectedly or is cancelled.
 `result` uses `always()` and requires success for every job needed by event and
