@@ -304,17 +304,20 @@ def test_gpu_revalidates_after_acquiring_and_waits_outside(monkeypatch):
         finally:
             events.append("release")
 
-    readings = iter((False, True))
+    readings = iter((0, 0, 0, pc_state.DEFERRED))
     monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: events.append("wait memory"))
-    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or 0)
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or next(readings))
     monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (events.append("fresh memory") or float("inf"), float("inf")))
-    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("fresh load") or next(readings))
     monkeypatch.setattr(gpu_run, "_run_with_lease", lambda *args: events.append("run") or 0)
     assert gpu_run._run_reserved(SimpleNamespace(purpose="test"), ["unused"], {}) == 0
-    # Owner load is checked before the memory wait, which follows any stop of the predecessor.
-    assert events == ["check", "wait memory", "acquire", "fresh memory", "fresh load", "release",
-                      "check", "wait memory", "acquire", "fresh memory", "fresh load", "run", "release"]
+    # Owner load is checked before the memory wait, and again with the lease held, by the same
+    # sustained-load rule.
+    assert events == ["check", "wait memory", "acquire", "fresh memory", "check", "run", "release"]
+    # Sustained load found with the lease held defers instead of looping.
+    events.clear()
+    assert gpu_run._run_reserved(SimpleNamespace(purpose="test"), ["unused"], {}) == pc_state.DEFERRED
+    assert events == ["check", "wait memory", "acquire", "fresh memory", "check", "release"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows API")
@@ -352,18 +355,13 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
         "quiet": (0,),
         "lease": (0,),
         "lease_load": (0,),
-        "no_match": (0, pc_state.DEFERRED, 0),
+        "no_match": (0, pc_state.DEFERRED, 0, 0),
     }[defer_at])
     monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
     monkeypatch.setattr(gpu_run, "HOLDER", tmp_path / "holder.json")
     monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or next(loads))
-    def clear(needs):
-        events.append("clear")
-        return defer_at != "lease_load" and (defer_at != "no_match" or "retry" in events)
-
-    monkeypatch.setattr(pc_state, "clear_now", clear)
     monkeypatch.setattr(gpu_run.subprocess, "Popen", lambda *args, **kwargs: events.append("start"))
     monkeypatch.setattr(gpu_run, "_run_capped", lambda *args, **kwargs: 0)
 
@@ -383,7 +381,7 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
         assert seconds == (30 if defer_at in ("quiet", "lease") else pc_state.SAMPLE_INTERVAL)
         assert events == {
             "load": ["check"], "quiet": [], "lease": ["stop", "lease"],
-            "no_match": ["check", "stop", "lease", "clear", "check"],
+            "no_match": ["check", "stop", "lease", "check"],
         }[defer_at]
         if stopped_before_retry:
             assert row["stopped"] == [101]
@@ -411,8 +409,8 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
         "quiet": ["retry", "stop", "lease", "start"],
         "lease": ["stop", "lease", "retry", "lease", "start"],
         "lease_load": ["stop", "lease", "start"],
-        "no_match": ["check", "stop", "lease", "clear", "check", "retry",
-                     "check", "stop", "lease", "clear", "start"],
+        "no_match": ["check", "stop", "lease", "check", "retry",
+                     "check", "stop", "lease", "check", "start"],
     }[defer_at]
     assert row == ({} if defer_at == "no_match" else {"stopped": [101]})
     assert not list(tmp_path.glob("receipt.*"))
@@ -663,7 +661,6 @@ def test_gpu_step_stops_its_predecessor_before_waiting_for_memory(monkeypatch, t
     monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or 0)
     monkeypatch.setattr(batch_module, "stop_matching", lambda patterns: events.append("stop") or [101])
     monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
-    monkeypatch.setattr(pc_state, "clear_now", lambda needs: True)
     monkeypatch.setattr(gpu_run, "_run_with_lease", lambda *args: events.append("run") or 0)
     args = SimpleNamespace(purpose="test", stop_request=request)
     assert gpu_run._run_reserved(args, ["unused"], {}) == 0
@@ -726,7 +723,6 @@ def test_validation_that_cannot_wait_ignores_owner_load_but_not_quiet_mode(monke
     monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
     monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or pc_state.DEFERRED)
-    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("clear") or False)
     monkeypatch.setattr(gpu_run, "_run_with_lease", lambda *args: events.append("run") or 0)
     args = SimpleNamespace(purpose="validation", ignore_owner_load=True)
     assert gpu_run._run_reserved(args, ["unused"], {}) == 0
@@ -800,5 +796,3 @@ def test_an_unknown_gpu_memory_reading_does_not_defer(monkeypatch):
     monkeypatch.setattr(pc_state, "saved_observation", lambda: {})
     monkeypatch.setattr(pc_state, "publish_observation", lambda current: None)
     assert pc_state.check(pc_state.GPU_NEEDS, report=lambda line: None) == 0
-    monkeypatch.setattr(pc_state, "observe_load", sample)
-    assert pc_state.clear_now(pc_state.GPU_NEEDS)

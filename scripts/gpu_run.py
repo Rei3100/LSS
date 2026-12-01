@@ -429,9 +429,10 @@ def _run_reserved(args, command, environment) -> int:
                 return deferred
             if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB:
                 continue
-            # Once the predecessor is stopped, its replacement has admission.
-            if not stop_details and not ignore_load and not pc_state.clear_now(needs):
-                continue
+            # Once the predecessor is stopped, its replacement has admission. Otherwise the owner's load
+            # is judged as before the lease: only sustained load defers, a brief spike does not.
+            if not stop_details and not ignore_load and pc_state.check(needs, report=report):
+                return _deferred(args, "sustained owner load on requested resources", **stop_details)
             return _run_with_lease(args, command, environment_for_child)
 
 

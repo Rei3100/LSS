@@ -476,12 +476,6 @@ def check(needs, *, wait=False, timeout=WAIT_TIMEOUT, report=print):
     return DEFERRED
 
 
-def clear_now(needs):
-    load = observe_load()
-    return all(load.get(name) is None or load[name] <= RESOURCES[name].threshold
-               for name in needs)
-
-
 def parse_needs(value):
     needs = tuple(name.strip() for name in value.split(","))
     if any(name not in RESOURCES for name in needs):
