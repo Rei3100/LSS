@@ -1,10 +1,18 @@
+import ctypes
+import json
+import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from scripts import gpu_run, pc_state, whatsnext
+from scripts import batch, dev_launch, gpu_run, pc_state, strata_process_job, whatsnext
 from workers.separation.an_separation import gpu_lease
+
+
+@pytest.fixture(autouse=True)
+def local_state(monkeypatch, tmp_path):
+    monkeypatch.setattr(pc_state, "state_directory", lambda: tmp_path / "pc-load")
 
 
 @pytest.fixture
@@ -32,9 +40,28 @@ def test_idle_and_unknown_pass_immediately(monkeypatch, clock, capsys):
 
 
 def test_spike_does_not_defer(monkeypatch, clock):
-    samples(monkeypatch, {"gpu": 90}, {"gpu": 95}, {"gpu": 0})
+    samples(monkeypatch, *([{"gpu": 90}] * 6), {"gpu": 0})
     assert pc_state.main(["--needs", "gpu"]) == 0
-    assert clock.now == 2 * pc_state.SAMPLE_INTERVAL
+    assert clock.now == 6 * pc_state.SAMPLE_INTERVAL
+
+
+def test_recent_sustained_history_is_checked_against_a_fresh_sample(monkeypatch, clock):
+    clock.now = 100
+    monkeypatch.setattr(pc_state, "saved_observation",
+                        lambda: {"at": 99, "since": {"gpu": 99 - pc_state.SUSTAINED_SECONDS}})
+    samples(monkeypatch, {"gpu": 90}, {"gpu": 0})
+    assert pc_state.check(["gpu"]) == pc_state.DEFERRED
+    assert pc_state.check(["gpu"]) == 0
+    assert clock.now == 100
+
+
+def test_stale_history_does_not_make_a_spike_sustained(monkeypatch, clock):
+    clock.now = 100
+    monkeypatch.setattr(pc_state, "saved_observation",
+                        lambda: {"at": 90, "since": {"gpu": 30}})
+    samples(monkeypatch, {"gpu": 90}, {"gpu": 0})
+    assert pc_state.check(["gpu"]) == 0
+    assert clock.now == 101
 
 
 @pytest.mark.parametrize(("resource", "other", "value"), [
@@ -61,6 +88,7 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
     gib = pc_state.GIB
     reads = 32 * 1024**2
     data = {
+        "development": {101, 102, 103},
         "processes": [
             process(101, 4, "CoDeX#1", 360, 8 * gib, 8 * reads),
             process(102, 101, "worker", 180, 2 * gib, 4 * reads),
@@ -77,15 +105,17 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
             for pid, ram in [(102, 8 * gib), (104, 2 * gib), (105, gib)]
         ],
         "system": [{"TotalVisibleMemorySize": 16 * gib // 1024}],
-        "disks": [{"Name": "_Total", "DiskReadBytesPersec": 15 * reads, "DiskWriteBytesPersec": 0}],
+        "disks": [{"Name": "_Total", "DiskReadBytesPersec": reads, "DiskWriteBytesPersec": 0}],
     }
     assert pc_state.owner_load(data) == {
         "gpu": 45, "gpu-memory": 3, "cpu": 25, "memory": 18.75, "disk": 32,
     }
     data["gpu_memory"][1]["DedicatedUsage"] = None
-    assert pc_state.owner_load(data)["gpu-memory"] is None
+    assert pc_state.owner_load(data)["gpu-memory"] == 1
+    assert "gpu-memory" in pc_state.owner_load(data).incomplete
     assert pc_state.owner_load(data)["gpu"] == 45
     data["processes"] = data["processes"][:3]
+    data["disks"][0]["DiskReadBytesPersec"] = 0
     assert pc_state.owner_load(data) == dict.fromkeys(pc_state.RESOURCES, 0)
     data["engines"] = None
     assert pc_state.owner_load(data)["gpu"] is None
@@ -99,24 +129,126 @@ def test_wait_returns_on_first_clear_sample(monkeypatch, clock, capsys):
     assert "Deferred" in capsys.readouterr().out
 
 
-def test_reused_parent_pid_does_not_exclude_older_owner_process():
-    processes = [
-        dict(IDProcess=101, CreatingProcessID=4, Name="cargo", ElapsedTime=1),
-        dict(IDProcess=102, CreatingProcessID=101, Name="player", ElapsedTime=30),
-    ]
-    excluded = pc_state.development_pids(processes)
-    assert 101 in excluded
-    assert 102 not in excluded
+def test_development_job_excludes_orphan_and_counts_same_name_owner(monkeypatch):
+    name = "Local\\LSS-Owned-test"
+    monkeypatch.setattr(strata_process_job, "job_members", lambda observed: [102] if observed == name else [])
+    with pc_state.registered_job(name):
+        # PID 101 was the exited parent of 102. The owner's Python is 103.
+        assert 102 in pc_state.development_pids()
+        assert 103 not in pc_state.development_pids()
+        data = {"development": pc_state.development_pids(), "processes": [
+            {"IDProcess": 102, "Name": "python", "CreatingProcessID": 101, "PercentProcessorTime": 80},
+            {"IDProcess": 103, "Name": "python", "PercentProcessorTime": 30},
+        ]}
+        monkeypatch.setattr(pc_state.os, "cpu_count", lambda: 1)
+        assert pc_state.owner_load(data)["cpu"] == 30
+    assert 102 not in pc_state.development_pids()
+
+
+def test_missing_counters_preserve_high_cpu_and_physical_disk(monkeypatch, clock):
+    monkeypatch.setattr(pc_state.os, "cpu_count", lambda: 1)
+    data = {"processes": [{"IDProcess": 104, "PercentProcessorTime": 90}, {"IDProcess": 105}],
+            "disks": [{"Name": "_Total", "DiskReadBytesPersec": 128 * 1024**2}]}
+    load = pc_state.owner_load(data)
+    assert (load["cpu"], load["disk"]) == (90, 128)
+    assert {"cpu", "disk"} <= load.incomplete
+    monkeypatch.setattr(pc_state, "sample_load", lambda _: load)
+    assert pc_state.check(["cpu", "disk"]) == pc_state.DEFERRED
+    assert clock.now == pc_state.SUSTAINED_SECONDS
+
+
+def test_missing_counter_is_resampled_only_if_it_could_change_decision(monkeypatch, clock):
+    partial = pc_state.Load()
+    partial["cpu"] = 10
+    partial.incomplete.add("cpu")
+    samples(monkeypatch, partial, partial)
+    assert pc_state.check(["cpu"]) == 0
+    assert clock.now == pc_state.SAMPLE_INTERVAL
+
+
+def test_physical_disk_total_ignores_process_network_io_across_drives():
+    mib = 1024**2
+    data = {"development": {201}, "processes": [
+        {"IDProcess": 201, "IOReadBytesPersec": 128 * mib},
+        {"IDProcess": 202, "IOReadBytesPersec": 80 * mib},
+    ], "disks": [
+        {"Name": "0 C:", "DiskReadBytesPersec": 48 * mib, "DiskWriteBytesPersec": 0},
+        {"Name": "1 D:", "DiskReadBytesPersec": 80 * mib, "DiskWriteBytesPersec": 0},
+        {"Name": "_Total", "DiskReadBytesPersec": 128 * mib, "DiskWriteBytesPersec": 0},
+    ]}
+    assert pc_state.owner_load(data)["disk"] == 128
+    for row in data["disks"]:
+        row["DiskReadBytesPersec"] = 0
+    assert pc_state.owner_load(data)["disk"] == 0
+
+
+def test_physical_disk_subtracts_only_attributed_job_storage_across_drives():
+    mib = 1024**2
+    before = {"outer": ({10, 11}, (0, 0)), "inner": ({11}, (0, 0)),
+              "network": ({20}, (0, 0))}
+    after = {"outer": ({10, 11}, (48 * mib, 8 * mib)), "inner": ({11}, (48 * mib, 8 * mib)),
+             "network": ({20}, (0, 0))}
+    rates = pc_state.storage_rates(before, after, 1)
+    assert rates == (48 * mib, 8 * mib)
+    disks = [{"Name": "0 C:", "DiskReadBytesPersec": 80 * mib, "DiskWriteBytesPersec": 0},
+             {"Name": "1 D:", "DiskReadBytesPersec": 48 * mib, "DiskWriteBytesPersec": 8 * mib},
+             {"Name": "_Total", "DiskReadBytesPersec": 128 * mib, "DiskWriteBytesPersec": 8 * mib}]
+    assert pc_state.disk_load(disks, rates) == (80, False)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows storage accounting")
+def test_live_nested_job_attributes_physical_storage_once(tmp_path):
+    import subprocess
+    import sys
+
+    path = tmp_path / "disk-probe.bin"
+    script = """
+import sys
+from scripts.strata_process_job import OwnedProcessJob
+job = OwnedProcessJob()
+try:
+    writer = 'import os,sys; f=open(sys.argv[1],"wb",buffering=0); f.write(bytes(1048576)); os.fsync(f.fileno()); f.close()'
+    result = job.start([sys.executable, "-c", writer, sys.argv[1]]).wait(timeout=5)
+    print(job.name, flush=True)
+    sys.stdin.readline()
+    raise SystemExit(result)
+finally:
+    job.close()
+"""
+    job = strata_process_job.OwnedProcessJob()
+    try:
+        child = job.start([sys.executable, "-c", script, str(path)], stdout=subprocess.PIPE, stdin=subprocess.PIPE)
+        inner_name = child.stdout.readline().decode().strip()
+        assert inner_name.startswith("Local\\LSS-Owned-")
+        _, outer_bytes = strata_process_job.inspect_job(job.name, storage=True)
+        _, inner_bytes = strata_process_job.inspect_job(inner_name, storage=True)
+        assert child.communicate(input=b"done\n", timeout=5)[0] == b""
+        assert child.returncode == 0
+        assert outer_bytes is not None and outer_bytes[1] >= 1048576
+        assert inner_bytes is None
+    finally:
+        job.close()
+
+
+@pytest.mark.parametrize("timeout, expected, end", [(20, 0, 17), (14.5, 3, 14.5)])
+def test_wait_tracks_a_new_conflicting_resource_and_times_out_during_classification(
+        monkeypatch, clock, timeout, expected, end):
+    monkeypatch.setattr(pc_state, "sample_load", lambda _: {
+        "gpu": 90 if clock.now < 13 else 0,
+        "cpu": 90 if 9 <= clock.now < 17 else 0,
+    })
+    assert pc_state.check(["gpu", "cpu"], wait=True, timeout=timeout) == expected
+    assert clock.now == end
 
 
 def test_wait_stops_at_timeout(monkeypatch, clock, capsys):
     monkeypatch.setattr(pc_state, "sample_load", lambda _timeout: {"gpu": 90})
-    assert pc_state.main(["--needs", "gpu", "--wait", "--timeout", "7.5"]) == pc_state.DEFERRED
-    assert clock.now == 7.5
+    assert pc_state.main(["--needs", "gpu", "--wait", "--timeout", "15.5"]) == pc_state.DEFERRED
+    assert clock.now == 15.5
     assert "timed out" in capsys.readouterr().out
 
 
-def test_gpu_launcher_releases_lease_without_starting_when_deferred(monkeypatch, tmp_path):
+def test_gpu_launcher_checks_declared_needs_before_acquiring_lease(monkeypatch, tmp_path):
     events = []
 
     @contextmanager
@@ -129,7 +261,7 @@ def test_gpu_launcher_releases_lease_without_starting_when_deferred(monkeypatch,
             events.append("release")
 
     def reject(needs, *, report):
-        assert needs == ("gpu", "gpu-memory")
+        assert needs == ("gpu", "gpu-memory", "cpu", "disk", "memory")
         events.append("defer")
         return pc_state.DEFERRED
 
@@ -137,8 +269,11 @@ def test_gpu_launcher_releases_lease_without_starting_when_deferred(monkeypatch,
     monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(gpu_run, "HOLDER", tmp_path / "holder.json")
     monkeypatch.setattr(pc_state, "check", reject)
-    assert gpu_run._run_reserved(SimpleNamespace(purpose="test"), ["unused"], {}) == pc_state.DEFERRED
-    assert events == ["acquire", "defer", "release"]
+    marker = tmp_path / "deferred.json"
+    args = SimpleNamespace(purpose="test", needs=("cpu", "disk", "memory"), defer_marker=marker)
+    assert gpu_run._run_reserved(args, ["unused"], {}) == pc_state.DEFERRED
+    assert events == ["defer"]
+    assert json.loads(marker.read_text())["reason"].startswith("sustained")
     assert not gpu_run.HOLDER.exists()
 
 
@@ -146,9 +281,180 @@ def test_whatsnext_includes_load_in_one_line(monkeypatch, capsys):
     monkeypatch.setattr(whatsnext, "space", lambda: ({}, []))
     monkeypatch.setattr(whatsnext, "snapshot", lambda *args, **kwargs: {})
     monkeypatch.setattr(whatsnext, "inventory", lambda: [])
-    monkeypatch.setattr(whatsnext.pc_state, "sample_load", lambda: {"gpu": 10})
+    monkeypatch.setattr(whatsnext.pc_state, "sample_load", lambda *args: {"gpu": 10})
     monkeypatch.setattr("sys.argv", ["whatsnext.py"])
     whatsnext.main()
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 1
     assert '"owner_load": "gpu=10.0 %, gpu-memory=UNKNOWN' in lines[0]
+
+
+def test_gpu_revalidates_after_acquiring_and_waits_outside(monkeypatch):
+    events = []
+
+    @contextmanager
+    def acquire(*args, **kwargs):
+        events.append("acquire")
+        try:
+            yield
+        finally:
+            events.append("release")
+
+    readings = iter((False, True))
+    monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: events.append("wait memory"))
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or 0)
+    monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (events.append("fresh memory") or float("inf"), float("inf")))
+    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("fresh load") or next(readings))
+    monkeypatch.setattr(gpu_run, "_run_with_lease", lambda *args: events.append("run") or 0)
+    assert gpu_run._run_reserved(SimpleNamespace(purpose="test"), ["unused"], {}) == 0
+    assert events == ["wait memory", "check", "acquire", "fresh memory", "fresh load", "release",
+                      "wait memory", "check", "acquire", "fresh memory", "fresh load", "run", "release"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows API")
+def test_failed_memory_api_is_an_explicit_error(monkeypatch):
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: SimpleNamespace(GlobalMemoryStatusEx=lambda _: 0))
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5)
+    with pytest.raises(OSError) as exc:
+        gpu_run.wait_for_memory("test")
+    assert exc.value.winerror == 5
+
+
+@pytest.mark.parametrize("required, child_code", [(True, 0), (False, 3), (True, 3)])
+def test_batch_retries_only_launcher_deferral_and_reports_pending(monkeypatch, tmp_path, required, child_code):
+    import sys
+
+    class Lock:
+        def __init__(self, path):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+    import codex_focus
+    import storage_tiers
+    monkeypatch.setattr(codex_focus, "admit", lambda *args: None)
+    monkeypatch.setattr(storage_tiers, "Lock", Lock)
+    monkeypatch.setattr(whatsnext.process_state, "observe", lambda _: "RUNNING")
+
+    queue = tmp_path / "q.json"
+    queue.write_text(json.dumps({"done": "DONE", "steps": [
+        {"name": "infer", "cmd": [sys.executable, "-c", "pass"], "gpu": True, "required": required,
+         "needs": "cpu,disk"},
+        {"name": "next", "cmd": [sys.executable, "-c", "pass"]},
+    ]}))
+    calls = []
+
+    def run_command(command, *args, **kwargs):
+        if "--defer-marker" not in command:
+            calls.append("next")
+            return 0
+        calls.append("infer")
+        assert whatsnext.deferred_batches() == []
+        assert command[command.index("--needs") + 1] == "cpu,disk"
+        if calls == ["infer"]:
+            marker = command[command.index("--defer-marker") + 1]
+            gpu_run._deferred(SimpleNamespace(defer_marker=type(queue)(marker)), "test contention")
+            return pc_state.DEFERRED
+        return child_code
+
+    def pause(seconds):
+        assert not (tmp_path / "DONE").exists()
+        assert whatsnext.deferred_batches() == [
+            {"receipt": str(tmp_path / "q.receipt.json"), "step": "infer", "reason": "test contention"}]
+
+    monkeypatch.setattr(batch, "run_command", run_command)
+    monkeypatch.setattr(batch.time, "sleep", pause)
+    failed = required and child_code != 0
+    assert batch.run_queue(queue) == int(failed)
+    assert calls == (["infer", "infer"] if failed else ["infer", "infer", "next"])
+    receipt = json.loads((tmp_path / "q.receipt.json").read_text())
+    assert receipt["status"] == ("failed infer rc=3" if failed else "ok")
+    assert receipt["steps"][0]["rc"] == child_code
+    assert (tmp_path / "DONE").is_file()
+    assert whatsnext.deferred_batches() == []
+
+
+def test_shared_cpu_policy_clamps_launcher_flags_and_parallelism(monkeypatch):
+    monkeypatch.setattr(dev_launch.os, "cpu_count", lambda: 9)
+    assert dev_launch.parallel_limit() == 4
+    if os.name == "nt":
+        import subprocess
+        assert dev_launch.creation_flags() == subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    cargo, environment = dev_launch.prepare(["cargo.exe", "build", "--jobs", "9"], {"CARGO_BUILD_JOBS": "20"})
+    assert cargo[-2:] == ["--jobs", "4"]
+    assert environment["CARGO_BUILD_JOBS"] == "4"
+    pytest_cmd, environment = dev_launch.prepare(
+        ["python.exe", "-m", "pytest", "-n", "auto"], {"PYTEST_ADDOPTS": "-n8 -q"})
+    assert pytest_cmd[-2:] == ["-n", "4"]
+    assert environment["PYTEST_ADDOPTS"] == "-n4 -q"
+    assert dev_launch.prepare(["pytest", "-n2"], {})[0][-1] == "-n2"
+    assert dev_launch.prepare(["pytest", "-n", "auto"], {"PYTEST_XDIST_AUTO_NUM_WORKERS": "1"})[0][-1] == "1"
+
+
+def test_cpu_policy_can_uncap_only_on_a_known_clear_reading(monkeypatch):
+    monkeypatch.setattr(dev_launch, "CPU", dev_launch.CpuPolicy(uncap_when_clear=True))
+    monkeypatch.setattr(dev_launch.os, "cpu_count", lambda: 8)
+    for sample, expected in [({"cpu": None}, 4), ({"cpu": 90}, 4), ({"cpu": 0}, None)]:
+        monkeypatch.setattr(pc_state, "observe_load", lambda: sample)
+        assert dev_launch.parallel_limit() == expected
+
+def test_non_wait_passes_after_overlapping_short_spikes(monkeypatch, clock):
+    monkeypatch.setattr(pc_state, "sample_load", lambda _: {
+        "gpu": 90 if clock.now < 11 else 0,
+        "cpu": 90 if 10 <= clock.now < 16 else 0,
+    })
+    assert pc_state.check(["gpu", "cpu"]) == 0
+    assert clock.now == 16
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+def test_live_job_attribution_survives_parent_exit():
+    import subprocess
+    import sys
+
+    job = strata_process_job.OwnedProcessJob()
+    try:
+        with pc_state.registered_job(job.name):
+            child = job.start([sys.executable, "-c", (
+                "import subprocess,sys; "
+                "worker=subprocess.Popen([sys.executable,'-c','import time;time.sleep(10)'],"
+                "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); print(worker.pid)"
+            )], stdout=subprocess.PIPE)
+            output, _ = child.communicate(timeout=5)
+            assert child.returncode == 0
+            members = pc_state.development_pids()
+            assert int(output) in members
+            assert child.pid not in members
+    finally:
+        job.close()
+
+def test_registered_process_uses_creation_identity_and_child_age(monkeypatch):
+    from scripts import process_state
+
+    readings = [{"IDProcess": 801, "ElapsedTime": 10},
+                {"IDProcess": 802, "CreatingProcessID": 801, "ElapsedTime": 2},
+                {"IDProcess": 803, "CreatingProcessID": 801, "ElapsedTime": 30}]
+    identity = {"pid": 801, "created": "test"}
+    monkeypatch.setattr(process_state, "identity", lambda: identity)
+    monkeypatch.setattr(process_state, "observe", lambda value: "RUNNING" if value == identity else "REPLACED")
+    with pc_state.registered_process():
+        assert pc_state.development_pids(readings) & {801, 802, 803} == {801, 802}
+        monkeypatch.setattr(process_state, "observe", lambda _: "REPLACED")
+        assert pc_state.development_pids(readings).isdisjoint({801, 802, 803})
+
+def test_storage_query_ignores_jobs_without_enabled_accounting(monkeypatch):
+    calls = []
+
+    def inspect(name, *, storage):
+        calls.append((name, storage))
+        return [11], (2, 5)
+
+    monkeypatch.setattr(strata_process_job, "inspect_job", inspect)
+    with pc_state.registered_job("outer", storage=True), pc_state.registered_job("inner"):
+        assert pc_state.job_storage() == {"outer": ({11}, (2, 5))}
+    assert calls == [("outer", True)]

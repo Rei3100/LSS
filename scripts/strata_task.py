@@ -394,7 +394,7 @@ def main(argv=None):
         out.mkdir(parents=True, exist_ok=True)
         profile = runtime.active_profile()
         home, model_path = runtime.paths(profile)
-        command = [sys.executable, str(ROOT / 'scripts/gpu_run.py'), '--purpose', 'Strata coding tasks',
+        command = [sys.executable, str(ROOT / 'scripts/gpu_run.py'), '--needs', 'cpu,disk', '--purpose', 'Strata coding tasks',
                    '--owned-job', '--cap-receipt', str(out / 'cap.json'), '--duty', str(runtime.study_duty()),
                    '--protect', str(home), '--protect', str(model_path.parent), '--protect', str(out), '--',
                    sys.executable, str(Path(__file__).resolve()), str(Path(args.tasks).resolve()),

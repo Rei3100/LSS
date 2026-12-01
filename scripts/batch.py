@@ -26,9 +26,9 @@ written last (also after a failure, so watchers wake): one line per step `name r
 whose `after` marker holds `status failed` runs none of its steps: it records the reason, writes its own marker with
 `status failed after <marker>` and exits non-zero.
 
-GPU steps are wrapped in `scripts/gpu_run.py --purpose <name>` (lease, idle priority, its own load cap). CPU steps get
-the same suspend/resume load cap (`duty`, default 0.3 of a 4 s period, at very low I/O priority) so a queue never saturates the desktop;
-`"duty": 1` opts out. Every step starts only while the PC has memory headroom (`gpu_run.wait_for_memory`). `stop_first` pauses a lower-priority chain: processes whose command line matches are stopped
+GPU steps are wrapped in `scripts/gpu_run.py --purpose <name>` (lease, BelowNormal priority, its own load cap). CPU steps get
+BelowNormal priority and the shared CPU parallelism limit. An explicit `duty` below 1 additionally applies the
+suspend/resume cap. GPU steps may declare additional resources with a comma-separated `needs` string. Every step starts only while the PC has memory headroom (`gpu_run.wait_for_memory`). `stop_first` pauses a lower-priority chain: processes whose command line matches are stopped
 (with their children) before the step starts; this runner is never stopped.
 """
 from __future__ import annotations
@@ -55,7 +55,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 PERIOD = 4.0
-DEFAULT_DUTY = 0.3
+DEFAULT_DUTY = 1.0
 POLL = float(os.environ.get("LSS_BATCH_POLL", "5"))  # seconds between checks for `after` markers
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -75,6 +75,11 @@ def load_queue(path: Path, *, raw: bytes | None = None) -> dict:
     steps = queue.get("steps")
     if not isinstance(steps, list) or not steps:
         raise ValueError("queue needs a non-empty 'steps' list")
+    try:
+        from . import pc_state
+    except ImportError:
+        import pc_state
+
     names = set()
     if queue.get('done') is not None and (not isinstance(queue['done'], str) or not queue['done'].strip()):
         raise ValueError('done must be a nonempty path')
@@ -91,6 +96,13 @@ def load_queue(path: Path, *, raw: bytes | None = None) -> dict:
         for key in ('gpu', 'required'):
             if key in step and not isinstance(step[key], bool):
                 raise ValueError(f'{key} must be a boolean')
+        if "needs" in step:
+            if not step.get("gpu") or not isinstance(step["needs"], str):
+                raise ValueError("needs must be a comma-separated string on a GPU step")
+            try:
+                pc_state.parse_needs(step["needs"])
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from exc
         if 'cwd' in step and (not isinstance(step['cwd'], str) or not step['cwd'].strip()):
             raise ValueError('cwd must be a nonempty path')
         duty = step.get('duty', DEFAULT_DUTY)
@@ -200,13 +212,18 @@ def run_command(command: list[str], cwd: Path, log: Path, duty: float, *, storag
                 storage_paths=(), archive_paths=()) -> int:
     require_evidence_writable(log)
     import storage_budget
+    try:
+        from . import dev_launch
+    except ImportError:
+        import dev_launch
+
     command = storage_budget.command(command, required_gb=storage_gb, purpose=log.stem,
                                      paths=[str(cwd), str(log.parent), *storage_paths, *archive_paths],
                                      archive_paths=archive_paths)
     import gpu_run  # the one load-cap implementation
     with open(log, "a", encoding="utf-8") as out:
         gpu_run.wait_for_memory(log.stem, log=lambda line: out.write(line + "\n"))
-    flags = 0 if os.name != "nt" else NOWIN | subprocess.IDLE_PRIORITY_CLASS
+    flags = dev_launch.creation_flags()
     exe = str(Path(shutil.which(command[0]) or command[0]).resolve())
     with open(log, "ab") as out:
         with storage_budget.owned_child([exe, *command[1:]], cwd=cwd, stdin=subprocess.DEVNULL, stdout=out,
@@ -254,6 +271,55 @@ def run_queue(path: Path) -> int:
         return _run_queue_owned(path)
     finally:
         lock.__exit__(None, None, None)
+
+
+def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, save):
+    try:
+        from . import pc_state
+    except ImportError:
+        import pc_state
+
+    gpu = step.get("gpu")
+    marker = receipt_path.with_name(f"{receipt_path.stem}.{uuid4().hex}.defer.json")
+    if gpu:
+        command = [sys.executable, str(HERE / "gpu_run.py"), "--purpose", step["name"],
+                   "--defer-marker", str(marker),
+                   *(["--needs", step["needs"]] if "needs" in step else []), "--", *command]
+        duty = 1.0
+    pending = pc_state.state_directory() / f"pending-{uuid4().hex}.json" if gpu else None
+    deferred = False
+    try:
+        while True:
+            if deferred:
+                pending.unlink(missing_ok=True)
+                row.pop("deferred", None)
+                receipt["status"] = None
+                save()
+                deferred = False
+            rc = run_command(command, cwd, log, duty, storage_gb=step.get("storage_gb"),
+                             storage_paths=[str(_resolve(base, p)) for p in step.get("storage_paths", [])],
+                             archive_paths=[str(_resolve(base, p)) for p in step.get("archive_paths", [])])
+            result = pc_state.read_state(marker) if gpu and rc == pc_state.DEFERRED else None
+            if result is None:
+                return rc
+            marker.unlink()
+            deferred = True
+            row["deferred"] = result["reason"]
+            receipt["status"] = "deferred"
+            save()
+            try:
+                pc_state.write_state(pending, {"receipt": str(receipt_path), "owner": receipt["owner"],
+                                              "step": step["name"], "reason": result["reason"]})
+            except OSError as exc:
+                print(f"Could not index deferred step {step['name']}: {exc}", file=sys.stderr)
+            time.sleep(pc_state.SAMPLE_INTERVAL)
+    finally:
+        if gpu:
+            marker.unlink(missing_ok=True)
+        if deferred:
+            pending.unlink(missing_ok=True)
+            row.pop("deferred", None)
+            receipt["status"] = None
 
 
 def _run_queue_owned(path: Path) -> int:
@@ -323,16 +389,11 @@ def _run_queue_owned(path: Path) -> int:
                 row["stopped"] = stop_matching(step["stop_first"])
             command = list(step["cmd"])
             duty = float(step.get("duty", DEFAULT_DUTY))
-            if step.get("gpu"):
-                command = [sys.executable, str(HERE / "gpu_run.py"), "--purpose", name, "--", *command]
-                duty = 1.0  # gpu_run caps its own tree
             start = time.time()
             row["start"] = _now()
             save()
             try:
-                rc = run_command(command, cwd, log, duty, storage_gb=step.get("storage_gb"),
-                                 storage_paths=[str(_resolve(base, p)) for p in step.get("storage_paths", [])],
-                                 archive_paths=[str(_resolve(base, p)) for p in step.get("archive_paths", [])])
+                rc = _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, save)
             except BaseException as exc:
                 with open(log, "ab") as out:
                     out.write(f"[batch] {type(exc).__name__}: {exc}\n".encode('utf-8', errors='replace'))
@@ -405,7 +466,8 @@ def status(path: Path, *, as_json: bool = False) -> int:
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     from process_state import observe
     live = 'TERMINAL' if receipt.get('ended') else observe(receipt.get('owner'))
-    label = receipt.get('status') if live == 'TERMINAL' else live
+    label = receipt.get('status') if live == 'TERMINAL' else (
+        'deferred' if live == 'RUNNING' and receipt.get('status') == 'deferred' else live)
     changed = (hashlib.sha256(path.read_bytes()).hexdigest() != receipt['queue_sha256']) if path.exists() and receipt.get('queue_sha256') else None
     if as_json:
         print(json.dumps({'queue':receipt['queue'], 'state':label, 'process_state':live,
@@ -416,7 +478,8 @@ def status(path: Path, *, as_json: bool = False) -> int:
         print('queue content changed since this attempt; receipt describes the original bytes')
     print(f"{'step':<28} {'rc':>5} {'sec':>8}  state")
     for r in receipt["steps"]:
-        state = "waiting" if r["start"] is None else live if r["rc"] is None else "ok" if r["rc"] == 0 else "FAILED"
+        state = "deferred" if r.get("deferred") and live == "RUNNING" else (
+            "waiting" if r["start"] is None else live if r["rc"] is None else "ok" if r["rc"] == 0 else "FAILED")
         rc = "" if r["rc"] is None else r["rc"]
         sec = "" if r["duration"] is None else r["duration"]
         print(f"{r['name']:<28} {rc:>5} {sec:>8}  {state}")

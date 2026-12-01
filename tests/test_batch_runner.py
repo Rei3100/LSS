@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.machine_config_fixtures import queue_storage_policy
+
 ROOT = Path(__file__).resolve().parents[1]
 BATCH = ROOT / "scripts" / "batch.py"
 
@@ -94,6 +96,8 @@ def test_a_job_waits_for_memory_headroom_and_starts_once_it_is_there(monkeypatch
     sys.path.insert(0, str(ROOT / "scripts"))
     import gpu_run
 
+    monkeypatch.setattr(gpu_run, "MIN_COMMIT_GB", 4)
+    monkeypatch.setattr(gpu_run, "MIN_RAM_GB", 0)
     readings = iter([(2.0, 1.0), (3.0, 20.0), (50.0, 20.0)])
     monkeypatch.setattr(gpu_run, "memory_headroom", lambda: next(readings))
     monkeypatch.setattr(gpu_run.time, "sleep", lambda _s: None)

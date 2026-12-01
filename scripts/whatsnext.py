@@ -11,7 +11,7 @@ import shutil
 import subprocess
 
 try:
-    from . import pc_state
+    from . import pc_state, process_state
     from .env_check import check, ROOT
     from .storage_sweep import inventory, real_directory, space
 except ImportError:
@@ -19,6 +19,7 @@ except ImportError:
     # Run as a script (also under -I, which leaves the script folder off sys.path).
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pc_state
+    import process_state
     from env_check import check, ROOT
     from storage_sweep import inventory, real_directory, space
 
@@ -164,6 +165,19 @@ def mark_report_read(root, folder):
     return candidate
 
 
+def deferred_batches():
+    pending = []
+    for path in sorted(pc_state.state_directory().glob("pending-*.json")):
+        entry = pc_state.read_state(path)
+        if (not isinstance(entry, dict) or not all(key in entry for key in ("receipt", "step", "reason"))
+                or process_state.observe(entry.get("owner")) != "RUNNING"):
+            continue
+        receipt = pc_state.read_state(Path(entry["receipt"]))
+        if receipt and receipt.get("status") == "deferred" and receipt.get("owner") == entry["owner"]:
+            pending.append({key: entry[key] for key in ("receipt", "step", "reason")})
+    return pending
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
@@ -181,7 +195,9 @@ def main():
     result = {"storage_warnings": warnings, "volumes": volumes}
     result["reports"] = unread_reports(root)
     result.update(snapshot(args.repo, github=args.github))
-    result["owner_load"] = pc_state.format_load(pc_state.sample_load())
+    result["owner_load"] = pc_state.format_load(pc_state.observe_load())
+    result["disk_load_scope"] = "physical-disks-minus-attributed-development-storage"
+    result["deferred_batches"] = deferred_batches()
     result["storage_leftovers"] = list(inventory())
     print(json.dumps(result))
 

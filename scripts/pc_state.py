@@ -10,6 +10,15 @@ import math
 import os
 import re
 import time
+import json
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+try:
+    from .dev_state import dev_state_root
+except ImportError:
+    from dev_state import dev_state_root
 
 
 @dataclass(frozen=True)
@@ -27,14 +36,10 @@ RESOURCES = {
     "disk": Resource(64, "MiB/s"),
 }
 SAMPLE_INTERVAL = 1.0
-SUSTAINED_SECONDS = 5.0
+SUSTAINED_SECONDS = 12.0
 RATE_WINDOW = 0.25
 WAIT_TIMEOUT = 60.0
-DEVELOPMENT_NAMES = frozenset({
-    "codex", "claude", "node", "cargo", "rustc", "rustdoc", "python", "pythonw",
-    "pytest", "py", "git", "git-lfs", "cl", "link", "msbuild", "cmake", "ninja",
-    "llama-server",
-})
+MAX_SAMPLE_GAP = 3 * SAMPLE_INTERVAL
 DEFERRED = 3
 GPU_NEEDS = ("gpu", "gpu-memory")
 GIB = 1024**3
@@ -45,8 +50,7 @@ COUNTERS = {
     "processes": ("Process(*)", {
         "IDProcess": "ID Process", "CreatingProcessID": "Creating Process ID",
         "ElapsedTime": "Elapsed Time", "PercentProcessorTime": "% Processor Time",
-        "WorkingSetPrivate": "Working Set - Private", "IOReadBytesPersec": "IO Read Bytes/sec",
-        "IOWriteBytesPersec": "IO Write Bytes/sec",
+        "WorkingSetPrivate": "Working Set - Private",
     }),
     "engines": ("GPU Engine(*)", {"UtilizationPercentage": "Utilization Percentage"}),
     "gpu_memory": ("GPU Process Memory(*)", {"DedicatedUsage": "Dedicated Usage",
@@ -107,110 +111,236 @@ def read_counters(window):
                     handles[group, field] = handle
         if not handles or pdh.PdhCollectQueryData(query):
             return {}
+        started = time.monotonic()
+        before = job_storage()
         time.sleep(window)
+        after = job_storage()
         if pdh.PdhCollectQueryData(query):
             return {}
+        elapsed = time.monotonic() - started
         rows = defaultdict(dict)
         for (group, field), handle in handles.items():
             for name, value in counter_values(pdh, handle).items():
                 rows[group].setdefault(name, {"Name": name})[field] = value
         data = {group: list(instances.values()) for group, instances in rows.items()}
         data["processes"] = [row for row in data.get("processes", [])
-                             if "IDProcess" in row and "CreatingProcessID" in row]
+                             if "IDProcess" in row]
         data["system"] = [{"TotalVisibleMemorySize": total_memory_kib()}]
+        data["development_disk"] = storage_rates(before, after, elapsed)
         return data
     finally:
         pdh.PdhCloseQuery(query)
 
 
-def development_pids(processes):
-    """Exclude named development processes and their descendants."""
+def state_directory():
+    private = os.environ.get("LSS_PRIVATE_ROOT")
+    if private and Path(private).is_absolute() and "LSS_DEV_STATE" not in os.environ:
+        return Path(private) / "run" / "restart" / "pc-load"
+    return dev_state_root() / "pc-load"
+
+
+def write_state(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(value), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_state(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def registered_job(name, *, storage=False):
+    return registered_work("job", {"name": name, "storage": storage})
+
+
+def registered_process():
+    try:
+        from .process_state import identity
+    except ImportError:
+        from process_state import identity
+    return registered_work("process", identity())
+
+
+@contextmanager
+def registered_work(kind, value):
+    try:
+        path = state_directory() / f"{kind}-{uuid4().hex}.json"
+        write_state(path, value)
+    except (OSError, ValueError):
+        # Missing attribution is conservative: those processes count as owner load.
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def registered_jobs():
+    for path in state_directory().glob("job-*.json"):
+        registration = read_state(path)
+        if isinstance(registration, dict) and isinstance(registration.get("name"), str):
+            yield registration["name"], registration.get("storage") is True
+
+
+def job_storage():
+    try:
+        from .strata_process_job import inspect_job
+    except ImportError:
+        from strata_process_job import inspect_job
+    jobs = {}
+    for name, accounted in registered_jobs():
+        if not accounted:
+            continue
+        members, totals = inspect_job(name, storage=True)
+        if totals is not None:
+            jobs[name] = (set(members), totals)
+    return jobs
+
+
+def storage_rates(before, after, elapsed):
+    """Use only matched, non-overlapping Job storage deltas."""
+    if elapsed <= 0:
+        return (0.0, 0.0)
+    jobs = before.keys() & after.keys()
+    members = {name: before[name][0] | after[name][0] for name in jobs}
+    measured = set()
+    totals = [0, 0]
+    # A nested Job shares its processes with the containing Job. Prefer the
+    # enclosing accounting and never subtract the same disk bytes twice.
+    for name in sorted(jobs, key=lambda key: (-len(members[key]), key)):
+        if not members[name] or measured & members[name]:
+            continue
+        delta = [end - start for start, end in zip(before[name][1], after[name][1])]
+        if any(value < 0 for value in delta):
+            continue
+        measured.update(members[name])
+        for index, value in enumerate(delta):
+            totals[index] += value
+    return tuple(total / elapsed for total in totals)
+
+
+def development_pids(processes=()):
+    """Read the current membership of launcher-owned Windows Jobs."""
+    try:
+        from .strata_process_job import job_members
+    except ImportError:
+        from strata_process_job import job_members
+    excluded = {0, 4, os.getpid()}
+    for name, _ in registered_jobs():
+        excluded.update(job_members(name))
+    try:
+        from .process_state import observe
+    except ImportError:
+        from process_state import observe
     children = defaultdict(list)
-    pending = [os.getpid()]
     ages = {row["IDProcess"]: row.get("ElapsedTime") for row in processes}
     for row in processes:
-        pid = row["IDProcess"]
-        parent = row["CreatingProcessID"]
+        parent, age = row.get("CreatingProcessID"), row.get("ElapsedTime")
         parent_age = ages.get(parent)
-        age = ages[pid]
-        # An older child retained the ID of a parent that Windows has reused.
-        if parent_age is None or age is None or parent_age >= age:
-            children[parent].append(pid)
-        name = row["Name"].casefold().split("#", 1)[0].removesuffix(".exe")
-        if name in DEVELOPMENT_NAMES:
-            pending.append(pid)
-    excluded = {0, 4}
-    while pending:
-        pid = pending.pop()
-        if pid not in excluded:
-            excluded.add(pid)
-            pending.extend(children[pid])
+        if age is not None and parent_age is not None and age <= parent_age:
+            children[parent].append(row["IDProcess"])
+    for path in state_directory().glob("process-*.json"):
+        root = read_state(path)
+        if not isinstance(root, dict) or observe(root) != "RUNNING":
+            continue
+        pending = [root["pid"]]
+        seen = set()
+        while pending:
+            pid = pending.pop()
+            if pid not in seen:
+                seen.add(pid)
+                pending.extend(children[pid])
+        excluded.update(seen)
     return excluded
 
 
+class Load(dict):
+    def __init__(self):
+        super().__init__(dict.fromkeys(RESOURCES))
+        self.incomplete = set()
+
+
 def owner_load(data):
-    """Aggregate attributable counters without reporting process names or IDs."""
-    load = dict.fromkeys(RESOURCES)
-    processes = data.get("processes")
-    if not processes:
-        return load
-    excluded = development_pids(processes)
+    """Aggregate known owner counters and retain incomplete lower bounds."""
+    load = Load()
+    processes = data.get("processes") or []
+    excluded = data.get("development", {0, 4, os.getpid()})
     owner = {row["IDProcess"]: row for row in processes if row["IDProcess"] not in excluded}
-    development = [row for row in processes if row["IDProcess"] in excluded and row["IDProcess"] > 4]
     system = (data.get("system") or [{}])[0]
-    measurements = {
-        "cpu": lambda: min(100, sum(row["PercentProcessorTime"] for row in owner.values())
-                           / (os.cpu_count() or 1)),
-        "memory": lambda: min(100, 100 * sum(row["WorkingSetPrivate"] for row in owner.values())
-                              / (system["TotalVisibleMemorySize"] * 1024)),
-        "disk": lambda: disk_load(data.get("disks"), owner.values(), development),
-        "gpu": lambda: gpu_load(data.get("engines"), owner, memory=False),
-        "gpu-memory": lambda: gpu_load(data.get("gpu_memory"), owner, memory=True),
-    }
-    for resource, measure in measurements.items():
-        try:
-            load[resource] = measure()
-        except (KeyError, TypeError, ZeroDivisionError):
-            # One unavailable field must not hide other resources.
-            continue
+
+    for resource, field, denominator in (
+        ("cpu", "PercentProcessorTime", os.cpu_count() or 1),
+        ("memory", "WorkingSetPrivate", (system.get("TotalVisibleMemorySize") or 0) * 1024 / 100),
+    ):
+        values = [row[field] for row in owner.values() if row.get(field) is not None]
+        if denominator and processes and (values or not owner):
+            load[resource] = min(100, sum(values) / denominator)
+        if processes and len(values) < len(owner):
+            load.incomplete.add(resource)
+
+    load["disk"], incomplete = disk_load(data.get("disks"), data.get("development_disk", (0, 0)))
+    if incomplete:
+        load.incomplete.add("disk")
+    for resource, group in (("gpu", "engines"), ("gpu-memory", "gpu_memory")):
+        if processes:
+            load[resource], incomplete = gpu_load(data.get(group), owner, memory=resource == "gpu-memory")
+            if incomplete:
+                load.incomplete.add(resource)
     return load
 
 
-def disk_load(disks, owner, development):
-    # Process I/O also includes devices and network. Bound each direction by
-    # physical traffic remaining after allowing for development I/O.
+def disk_load(disks, development_rates):
+    # Subtract only bytes the Windows storage stack attributes to a Job.
+    # Unattributed physical traffic remains part of the measured load.
     disk = next((row for row in disks or [] if row["Name"] == "_Total"), None)
     if disk is None:
-        return None
-    disk_bytes = 0
-    for direction in ("Read", "Write"):
-        counter = f"IO{direction}BytesPersec"
-        remaining = disk[f"Disk{direction}BytesPersec"] - sum(row[counter] for row in development)
-        disk_bytes += min(max(0, remaining), sum(row[counter] for row in owner))
-    return disk_bytes / 1024**2
+        return None, False
+    values = [max(0, disk[field] - rate)
+              for field, rate in zip(("DiskReadBytesPersec", "DiskWriteBytesPersec"), development_rates)
+              if disk.get(field) is not None]
+    return (sum(values) / 1024**2 if values else None), len(values) != 2
 
 
 def gpu_load(instances, owner, *, memory):
     if instances is None:
-        return None
+        return None, False
     totals = defaultdict(int)
+    incomplete = False
     for row in instances:
         match = GPU_INSTANCE.fullmatch(row["Name"])
         if not match or int(match[1]) not in owner:
             continue
-        totals[match[2]] += (row["DedicatedUsage"] + row["SharedUsage"] if memory
-                             else row["UtilizationPercentage"])
+        fields = ("DedicatedUsage", "SharedUsage") if memory else ("UtilizationPercentage",)
+        for field in fields:
+            value = row.get(field)
+            if value is None:
+                incomplete = True
+            else:
+                totals[match[2]] += value
     # Parallel engines do not share a 100% budget.
     peak = max(totals.values(), default=0)
-    return peak / GIB if memory else min(100, peak)
+    return (peak / GIB if memory else min(100, peak)), incomplete
 
 
 def sample_load(timeout=RATE_WINDOW):
     if os.name != "nt":
         return dict.fromkeys(RESOURCES)
     try:
-        return owner_load(read_counters(min(RATE_WINDOW, timeout)))
-    except OSError:
+        data = read_counters(min(RATE_WINDOW, timeout))
+        data["development"] = development_pids(data.get("processes", ()))
+        return owner_load(data)
+    except (OSError, ValueError):
         return dict.fromkeys(RESOURCES)
 
 
@@ -219,49 +349,100 @@ def format_load(load):
                      else f"{name}=UNKNOWN" for name, resource in RESOURCES.items())
 
 
+def observation(load, now, previous):
+    timestamp = previous.get("at", -1)
+    recent = 0 <= now - timestamp <= MAX_SAMPLE_GAP
+    prior = previous.get("since", {}) if recent else {}
+    return {"at": now, "since": {
+        name: prior.get(name, now)
+        for name, resource in RESOURCES.items()
+        if load.get(name) is not None and load[name] > resource.threshold
+    }}
+
+
+def history_path():
+    return state_directory() / "owner-load.json"
+
+
+def saved_observation():
+    try:
+        return read_state(history_path()) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def publish_observation(current):
+    if os.name == "nt":
+        try:
+            if saved_observation().get("at", -1) <= current["at"]:
+                write_state(history_path(), current)
+        except OSError:
+            pass
+
+
+def observe_load():
+    load = sample_load()
+    publish_observation(observation(load, time.monotonic(), saved_observation()))
+    return load
+
+
 def check(needs, *, wait=False, timeout=WAIT_TIMEOUT, report=print):
-    """Return 3 for sustained contention, or 0 when the requested resources clear."""
-    deadline = time.monotonic() + (timeout if wait else SUSTAINED_SECONDS + 2 * SAMPLE_INTERVAL)
-    since = {}
+    """Check sustained contention, using a fresh sample to confirm cached history."""
+    deadline = time.monotonic() + timeout if wait else math.inf
+    previous = saved_observation()
     previous_conflicts = set()
+    retried = set()
     while (remaining := deadline - time.monotonic()) > 0:
         load = sample_load(remaining)
         now = time.monotonic()
-        since = {name: since.get(name, now) for name in needs
-                 if load.get(name) is not None and load[name] > RESOURCES[name].threshold}
-        conflicts = {name for name, start in since.items() if now - start >= SUSTAINED_SECONDS}
+        current = observation(load, now, previous)
+        publish_observation(current)
+        previous = current
+        high = set(needs) & current["since"].keys()
+        conflicts = {name for name in high if now - current["since"][name] >= SUSTAINED_SECONDS}
         if conflicts and conflicts != previous_conflicts:
             report("Deferred: sustained owner load on " + ", ".join(sorted(conflicts))
                    + " (" + format_load(load) + ")")
         if conflicts and not wait:
             return DEFERRED
-        if not since or (previous_conflicts and not conflicts):
+        incomplete = (set(needs) & getattr(load, "incomplete", set())) - high
+        pending = high | (incomplete - retried)
+        retried = incomplete
+        if not pending:
             return 0
         previous_conflicts = conflicts
         time.sleep(max(0, min(SAMPLE_INTERVAL, deadline - time.monotonic())))
-    if previous_conflicts:
-        report("Deferred: timed out waiting for owner load to clear")
-        return DEFERRED
-    return 0
+    report("Deferred: timed out waiting for owner load to clear")
+    return DEFERRED
+
+
+def clear_now(needs):
+    load = observe_load()
+    return all(load.get(name) is None or load[name] <= RESOURCES[name].threshold
+               for name in needs)
+
+
+def parse_needs(value):
+    needs = tuple(name.strip() for name in value.split(","))
+    if any(name not in RESOURCES for name in needs):
+        raise argparse.ArgumentTypeError("expected resources from " + ", ".join(RESOURCES))
+    return needs
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--needs", help="comma-separated resources: " + ", ".join(RESOURCES))
+    parser.add_argument("--needs", type=parse_needs, help="comma-separated resources: " + ", ".join(RESOURCES))
     parser.add_argument("--wait", action="store_true", help="wait for sustained contention to clear")
     parser.add_argument("--timeout", type=float, default=WAIT_TIMEOUT, help="maximum wait in seconds")
     args = parser.parse_args(argv)
     if args.needs is None:
         if args.wait:
             parser.error("--wait requires --needs")
-        print("Owner load: " + format_load(sample_load()))
+        print("Owner load: " + format_load(observe_load()))
         return 0
-    needs = tuple(name.strip() for name in args.needs.split(","))
-    if any(name not in RESOURCES for name in needs):
-        parser.error("--needs accepts " + ", ".join(RESOURCES))
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
-    return check(needs, wait=args.wait, timeout=args.timeout)
+    return check(args.needs, wait=args.wait, timeout=args.timeout)
 
 
 if __name__ == "__main__":

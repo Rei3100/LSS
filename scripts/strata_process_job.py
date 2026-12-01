@@ -5,7 +5,13 @@ import os
 import subprocess
 import uuid
 
+try:
+    from . import dev_launch
+except ImportError:
+    import dev_launch
+
 JOB_ENV = "LSS_OWNED_PROCESS_JOB"
+STORAGE_JOB_ENV = "LSS_DEV_STORAGE_JOB"
 
 
 class _Basic(ctypes.Structure):
@@ -20,6 +26,41 @@ class _Extended(ctypes.Structure):
     _fields_ = [("basic", _Basic), ("io", ctypes.c_uint64 * 6),
                 ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
                 ("peak_process", ctypes.c_size_t), ("peak_job", ctypes.c_size_t)]
+
+
+# Windows storage-stack accounting for a Job (used by HCS for storage stats).
+JOB_IO_ATTRIBUTION = 42
+
+
+class _IoStats(ctypes.Structure):
+    _fields_ = [("count", ctypes.c_size_t), ("queue_time", ctypes.c_uint64),
+                ("service_time", ctypes.c_uint64), ("size", ctypes.c_uint64)]
+
+
+class _IoAttribution(ctypes.Structure):
+    _fields_ = [("control", wintypes.DWORD), ("read", _IoStats), ("write", _IoStats)]
+
+
+def storage_accounting_job(kernel, handle, name):
+    # Windows can account for nested Jobs in the containing Job. Enabling
+    # accounting again on the inner Job prevents nested assignment.
+    parent = os.environ.get(STORAGE_JOB_ENV)
+    if parent and os.getpid() in job_members(parent):
+        return parent
+    info = _IoAttribution()
+    info.control = 1  # JOBOBJECT_IO_ATTRIBUTION_CONTROL_ENABLE
+    if kernel.SetInformationJobObject(handle, JOB_IO_ATTRIBUTION, ctypes.byref(info), ctypes.sizeof(info)):
+        return name
+    return None
+
+
+def storage_job_environment(env, name):
+    result = dict(os.environ if env is None else env)
+    if name is not None:
+        result[STORAGE_JOB_ENV] = name
+    else:
+        result.pop(STORAGE_JOB_ENV, None)
+    return result
 
 
 class OwnedProcessJob:
@@ -70,20 +111,21 @@ class OwnedProcessJob:
             error = ctypes.get_last_error()
             self.close()
             raise ctypes.WinError(error)
+        self.storage_job = storage_accounting_job(k, self._handle, self.name)
 
     def _require_open(self):
         if not self._handle:
             raise RuntimeError("Job is closed")
 
-    def start(self, command, env=None, cwd=None, stdout=None, stderr=None, normal_priority=False):
+    def start(self, command, env=None, cwd=None, stdout=None, stderr=None, *, stdin=subprocess.DEVNULL):
         self._require_open()
         if self._started:
             raise RuntimeError("Job already started")
         self._started = True
-        child_env = dict(os.environ if env is None else env)
+        child_env = storage_job_environment(env, self.storage_job)
         child_env[JOB_ENV] = self.name
-        child = subprocess.Popen(command, env=child_env, cwd=cwd, stdout=stdout, stderr=stderr,
-                                 creationflags=0x00000004 | 0x08000000 | (0x00000020 if normal_priority else 0x00000040))
+        child = subprocess.Popen(command, env=child_env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
+                                 creationflags=0x00000004 | dev_launch.creation_flags())
         try:
             if not self._k.AssignProcessToJobObject(self._handle, int(child._handle)):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -104,20 +146,7 @@ class OwnedProcessJob:
 
     def members(self):
         self._require_open()
-        capacity = 16
-        while True:
-            class ProcessList(ctypes.Structure):
-                _fields_ = [("assigned", wintypes.DWORD), ("count", wintypes.DWORD),
-                            ("pids", ctypes.c_size_t * capacity)]
-            info = ProcessList()
-            if self._k.QueryInformationJobObject(self._handle, 3, ctypes.byref(info), ctypes.sizeof(info), None):
-                return [int(info.pids[i]) for i in range(info.count)]
-            error = ctypes.get_last_error()
-            if error != 234:  # ERROR_MORE_DATA
-                raise ctypes.WinError(error)
-            capacity = max(capacity * 2, info.assigned + 1)
-            if capacity > 1_000_000:
-                raise RuntimeError("Job process list exceeded safety limit")
+        return _members(self._k, self._handle)
 
     def signal(self, pids, resume):
         self._require_open()
@@ -153,3 +182,50 @@ class OwnedProcessJob:
             self._k.CloseHandle(handle)
             if error:
                 raise ctypes.WinError(error)
+
+
+def _members(kernel, handle):
+    capacity = 16
+    while True:
+        class ProcessList(ctypes.Structure):
+            _fields_ = [("assigned", wintypes.DWORD), ("count", wintypes.DWORD),
+                        ("pids", ctypes.c_size_t * capacity)]
+        info = ProcessList()
+        if kernel.QueryInformationJobObject(handle, 3, ctypes.byref(info), ctypes.sizeof(info), None):
+            return [int(info.pids[i]) for i in range(info.count)]
+        error = ctypes.get_last_error()
+        if error != 234:  # ERROR_MORE_DATA
+            raise ctypes.WinError(error)
+        capacity = max(capacity * 2, info.assigned + 1)
+        if capacity > 1_000_000:
+            raise RuntimeError("Job process list exceeded safety limit")
+
+
+def inspect_job(name, *, storage=False):
+    """Read live Job membership and optionally its local storage byte counts."""
+    if os.name != "nt" or not name.startswith(("Local\\LSS-Owned-", "Local\\LSS-Storage-")):
+        return [], None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenJobObjectW.restype = wintypes.HANDLE
+    kernel.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                wintypes.DWORD, ctypes.c_void_p]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenJobObjectW(0x0004, False, name)  # JOB_OBJECT_QUERY
+    if not handle:
+        return [], None
+    try:
+        members = _members(kernel, handle)
+        info = _IoAttribution()
+        if storage and kernel.QueryInformationJobObject(handle, JOB_IO_ATTRIBUTION,
+                                                        ctypes.byref(info), ctypes.sizeof(info), None):
+            return members, (info.read.size, info.write.size)
+        return members, None
+    except OSError:
+        return [], None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def job_members(name):
+    return inspect_job(name)[0]

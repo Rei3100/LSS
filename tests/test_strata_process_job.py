@@ -36,7 +36,7 @@ class OwnedProcessJobTest(unittest.TestCase):
         from ctypes import wintypes
         from gpu_run import _normal_io, _quiet_io
         job = OwnedProcessJob()
-        child = job.start([sys.executable, '-c', 'import time;time.sleep(10)'], normal_priority=True)
+        child = job.start([sys.executable, '-c', 'import time;time.sleep(10)'])
         query = job._nt.NtQueryInformationProcess
         query.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p]
         query.restype = wintypes.LONG
@@ -52,7 +52,7 @@ class OwnedProcessJobTest(unittest.TestCase):
                 self.assertEqual(value.value, expected)
             get_priority = job._k.GetPriorityClass
             get_priority.argtypes = [wintypes.HANDLE]
-            self.assertEqual(get_priority(int(child._handle)), 0x20)
+            self.assertEqual(get_priority(int(child._handle)), subprocess.BELOW_NORMAL_PRIORITY_CLASS)
         finally:
             job.close()
             child.wait(timeout=10)

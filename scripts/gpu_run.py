@@ -6,10 +6,11 @@ Waits for the lease (another agent's probe or a real LSS run), shows who holds i
 releases the lease when the command ends. The lease is a named OS mutex (`WindowsMutexLease`): if the holder
 crashes the OS releases it, so there is no lock file to forget or clean up.
 
-Before starting the command, sustained owner GPU or GPU memory load defers it with exit status 3.
+Before starting, sustained contention on GPU, GPU memory or resources declared with --needs
+defers the command with exit status 3.
 
-The command runs at idle CPU priority and without a console window, so development jobs never compete with the
-user's desktop: lower load never lowers output quality. Outputs are unchanged; `--normal-priority` opts out.
+The command runs at BelowNormal CPU priority without a console window.
+Use --normal-priority to retain normal I/O and page priority.
 
 The child must not take the lease itself: a command that calls `gpu_lease.acquire()` (e.g. the validation
 `infer_views.py` helpers) waits forever on the mutex this process holds. Run such a command
@@ -158,7 +159,7 @@ def _quiet_io(pids: list[int], done: set[int]) -> None:
 
 
 def _normal_io(pids: list[int], done: set[int]) -> None:
-    """Restore normal CPU/I/O/page priority, including inherited background state."""
+    """Restore normal I/O and page priority, including inherited background state."""
     if os.name != 'nt':
         return
     import ctypes
@@ -167,17 +168,13 @@ def _normal_io(pids: list[int], done: set[int]) -> None:
     nt = ctypes.WinDLL('ntdll', use_last_error=True)
     k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k.OpenProcess.restype = wintypes.HANDLE
-    k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     k.CloseHandle.argtypes = [wintypes.HANDLE]
     nt.NtSetInformationProcess.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
     nt.NtSetInformationProcess.restype = wintypes.LONG
     for pid in pids:
-        # Native runtimes can lower their own startup priority after enumeration.
-        # Reassert this explicit performance policy while the owned Job runs.
         handle = k.OpenProcess(0x0200, False, pid)
         if handle:
             try:
-                k.SetPriorityClass(handle, 0x20)
                 io, memory = wintypes.ULONG(2), wintypes.ULONG(5)
                 nt.NtSetInformationProcess(handle, 33, ctypes.byref(io), 4)
                 nt.NtSetInformationProcess(handle, 39, ctypes.byref(memory), 4)
@@ -213,11 +210,13 @@ def memory_headroom() -> tuple[float, float]:
                     ("avail_virtual", ctypes.c_ulonglong), ("avail_ext", ctypes.c_ulonglong)]
     status = Status()
     status.length = ctypes.sizeof(Status)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise ctypes.WinError(ctypes.get_last_error())
     return status.avail_page / 1e9, status.avail_phys / 1e9
 
 
-def wait_for_memory(name: str, *, poll: float = 30.0, log=print) -> None:
+def wait_for_memory(name: str, *, poll: float = 1.0, log=print) -> None:
     """A job starts only while the PC has commit headroom and free RAM (LSS_MIN_COMMIT_HEADROOM_GB, default 4;
     LSS_MIN_FREE_RAM_GB, default 0). Starting a heavy job into a nearly full commit limit pages the desktop and lets
     native allocations fail mid-run; waiting changes when the job runs, never what it computes."""
@@ -301,7 +300,11 @@ def main(argv=None) -> int:
     parser.add_argument("--purpose", default="development GPU job")
     parser.add_argument("--in-process", action="store_true",
                         help="run the current Python .py command under this process's GPU lease")
-    parser.add_argument("--normal-priority", action="store_true", help="do not lower the command's CPU priority")
+    from scripts import pc_state
+    parser.add_argument("--normal-priority", action="store_true", help="retain normal I/O and page priority")
+    parser.add_argument("--needs", type=pc_state.parse_needs, default=(),
+                        help="additional heavy resources, comma-separated")
+    parser.add_argument("--defer-marker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--duty", type=float, default=0.25, help="fraction of each period the job runs (1 = no cap)")
     parser.add_argument("--period", type=float, default=1.0, help="suspend/resume cycle in seconds")
     parser.add_argument("--attach", type=int, help="cap an already running process tree (no lease) until it exits")
@@ -319,7 +322,7 @@ def main(argv=None) -> int:
         require_gpu_allowed()
     except GPUDeferred as exc:
         print(str(exc), file=sys.stderr)
-        return 3
+        return _deferred(args, str(exc))
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("give the command after --")
@@ -340,21 +343,47 @@ def main(argv=None) -> int:
         return _run_reserved(args, command, storage.child_env())
 
 
-def _run_reserved(args, command, environment) -> int:
+def _deferred(args, reason):
     from scripts import pc_state
+
+    if getattr(args, "defer_marker", None) is not None:
+        pc_state.write_state(args.defer_marker, {"reason": reason})
+    return pc_state.DEFERRED
+
+
+def _run_reserved(args, command, environment) -> int:
+    from scripts import dev_launch, pc_state
     from workers.separation.an_separation.gpu_lease import WindowsMutexLease
 
-    waited = []
+    needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *getattr(args, "needs", ()))))
+    reported_wait = False
 
     def on_wait():
-        if not waited:
+        nonlocal reported_wait
+        if not reported_wait:
             print(f"[gpu_run] waiting for the GPU: held by {_holder()}", flush=True)
-        waited.append(1)
-    with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
-        wait_for_memory(args.purpose, log=lambda line: print(line, flush=True))
-        decision = pc_state.check(pc_state.GPU_NEEDS, report=lambda line: print(line, file=sys.stderr))
-        if decision:
-            return decision
+            reported_wait = True
+
+    def report(line):
+        print(line, file=sys.stderr, flush=True)
+
+    while True:
+        wait_for_memory(args.purpose, log=report)
+        if pc_state.check(needs, report=report):
+            return _deferred(args, "sustained owner load on requested resources")
+        command, environment_for_child = dev_launch.prepare(command, environment)
+        with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
+            commit, ram = memory_headroom()
+            if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB or not pc_state.clear_now(needs):
+                continue
+            return _run_with_lease(args, command, environment_for_child)
+
+
+def _run_with_lease(args, command, environment):
+    from scripts import dev_launch, pc_state
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
         HOLDER.parent.mkdir(parents=True, exist_ok=True)
         holder = {"purpose": args.purpose, "pid": os.getpid(), "command": command,
                   "since": time.strftime("%Y-%m-%d %H:%M:%S")}
@@ -364,15 +393,14 @@ def _run_reserved(args, command, environment) -> int:
         owned = None
         try:
             if args.in_process:
-                return _run_in_process(command, args.script)
-            flags = 0 if os.name != "nt" else subprocess.CREATE_NO_WINDOW | (
-                0 if args.normal_priority else subprocess.IDLE_PRIORITY_CLASS)
-            exe = str(Path(shutil.which(command[0]) or command[0]).resolve())  # CreateProcess needs a real path
-            if getattr(args, 'owned_job', False):
+                with pc_state.registered_process(), dev_launch.in_process_policy(environment):
+                    return _run_in_process(command, args.script)
+            exe = str(Path(shutil.which(command[0]) or command[0]).resolve())
+            if os.name == "nt" and args.owned_job:
                 from strata_process_job import OwnedProcessJob
                 owned = OwnedProcessJob()
-                child = owned.start([exe, *command[1:]], stdout=sys.stdout, stderr=sys.stderr, env=environment,
-                                    normal_priority=args.normal_priority)
+                stack.enter_context(pc_state.registered_job(owned.name, storage=owned.storage_job == owned.name))
+                child = owned.start([exe, *command[1:]], stdout=sys.stdout, stderr=sys.stderr, env=environment)
                 last_receipt = [0.0]
 
                 def observe(pids):
@@ -391,9 +419,9 @@ def _run_reserved(args, command, environment) -> int:
 
                 return _run_capped(child, args.duty, args.period, members=owned.members, signal=owned.signal,
                                    observe=observe, background_io=not args.normal_priority)
-            child = subprocess.Popen([exe, *command[1:]], creationflags=flags, stdin=subprocess.DEVNULL,
+            child = subprocess.Popen([exe, *command[1:]], creationflags=dev_launch.creation_flags(), stdin=subprocess.DEVNULL,
                                      stdout=sys.stdout, stderr=sys.stderr, env=environment)  # no console: hand the streams over
-            return _run_capped(child, args.duty, args.period)
+            return _run_capped(child, args.duty, args.period, background_io=not args.normal_priority)
         finally:
             if owned is not None:
                 owned.close()  # includes orphaned engines, before releasing the GPU lease

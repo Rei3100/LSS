@@ -341,7 +341,7 @@ def main(argv=None):
                               'summary': str(out / 'summary.json')}, ensure_ascii=False))
                 return 0
         home, model_path = runtime.paths('coder')
-        command = [sys.executable, str(ROOT / 'scripts/gpu_run.py'), '--purpose', 'Strata drafting queue',
+        command = [sys.executable, str(ROOT / 'scripts/gpu_run.py'), '--needs', 'cpu,disk', '--purpose', 'Strata drafting queue',
                    '--owned-job', '--cap-receipt', str(out / 'cap.json'), '--duty', str(runtime.study_duty()),
                    '--protect', str(home), '--protect', str(model_path.parent), '--protect', str(out), '--',
                    sys.executable, str(Path(__file__).resolve()), str(Path(args.requests).resolve()), '--out', str(out), '--worker']

@@ -8,7 +8,7 @@ description: Develop the integrated audio product toward usable capabilities and
 ## One unit of work
 
 1. **Read**: `AGENTS.md`, the owner document it routes to, and the head of `$LSS_PRIVATE_ROOT/env-build/PROGRESS.md`. `git status --short` and `git worktree list` show unfinished work; existing edits have owners.
-2. **Choose**: `scripts/whatsnext.py --github` lists open work, unread tester reports and storage warnings. Finish open work first. Otherwise pick from `docs/PRODUCT.md` by usable value, stress removed, frequency, difficulty, reach into other capabilities and safety. Candidates the agents invent count as much as the owner's; record why the chosen one won.
+2. **Choose**: follow the scope of an explicit owner request. Otherwise select the first tier with open work: the development environment (gates, CI, review records, Skills, continuation, deployment, the owner's report path), the product foundation that lets one application do what the owner wants (existing tools are material: take over a part only where that is less work and sound, otherwise build it here), then individual features. Finish open work within that tier before choosing a new item from `docs/PRODUCT.md` by usable value, stress removed, frequency, difficulty, reach into other capabilities and safety. `scripts/whatsnext.py` shows deferred batches, unread tester reports and storage warnings. Add `--github` only when GitHub queries are authorized.
 3. **Build**: one purpose per unit, in its own worktree and branch. Decide the delegate once (below).
 4. **Measure**: deterministic checks first. Evidence goes to private storage. What cannot be measured is `Not checked` or `UNRESOLVED`, with the decision it would change.
 5. **Review**: the engine that did not implement reviews the diff against the purpose. Fix and re-review once.
@@ -17,9 +17,7 @@ description: Develop the integrated audio product toward usable capabilities and
 
 ## Choose the usable result before the task
 
-Work in this order, taking earlier tiers first while they have open work: the development environment (gates, CI, review records, Skills, continuation, deployment, the owner's report path), then the product foundation that lets one application do what the owner wants (existing tools are material: take over a part only where that is less work and sound, otherwise build it here), then individual features. When environment work turns up a product weakness that the change did not introduce, record it as an issue and keep going; fix in that change only what it introduced.
-
-Choose the Product capability to gain before choosing a defect, function, model, test or experiment. An explicit bounded owner request keeps its scope; this rule does not expand a requested fix into a new project.
+When environment work turns up a product weakness that the change did not introduce, record it as an issue and keep going. Fix it in the change only if the change introduced it.
 
 Reuse accumulated successes as recipe components, not just as a list of tried technologies: decide what each prior output can supply, what remains missing, and which new role, input or order could fill it.
 
@@ -56,4 +54,4 @@ After each break point (a unit integrated, a unit closed as not adopted, or a dr
 4. the owner says stop (a question gets an answer and a stop; an added remark is folded into the running work);
 5. the context nears compaction: compact right after a break point, or save notes first when in the middle of a step.
 
-The owner using the PC is not a stop. Before starting heavy development work, run `scripts/pc_state.py --needs ...` with the resources it will use (GPU work goes through `scripts/gpu_run.py`, which does this). If sustained owner load defers it, continue work that uses other resources and retry as soon as the load clears. Brief spikes do not defer starts, running jobs continue, and resources the owner is not using are not held back. When no safe work remains, record the concrete blocker and wait; never create work to spend usage.
+The owner using the PC is not a stop. Launch heavy CPU work through `scripts/hidden_run.py` or `scripts/batch.py`. The shared policy in `scripts/dev_launch.py` starts it at BelowNormal and caps build and test parallelism at half the logical cores by default. Set `LSS_DEV_UNCAP_IDLE_CPU=1` to lift that cap on a known clear CPU reading. Launch GPU work through `scripts/gpu_run.py` and declare additional heavily used resources with `--needs`, or use a batch GPU step with `needs`. Sustained contention defers the matching start; batches keep the same step pending and retry when it clears. Brief spikes do not defer starts, running jobs continue, and work using other resources can proceed. When no safe work remains, record the concrete blocker and wait; never create work to spend usage.

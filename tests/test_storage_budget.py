@@ -10,6 +10,8 @@ import time
 
 import pytest
 
+from tests.machine_config_fixtures import queue_storage_policy
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import storage_budget as budget
 import storage_tiers as tiers

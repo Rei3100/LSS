@@ -104,6 +104,8 @@
   "reviewed_code_paths": [
     "scripts/pc_state.py",
     "tests/test_pc_state.py",
+    "scripts/dev_launch.py",
+    "tests/test_dev_loop_selection.py",
     "docs/dev/CI.md",
     "tests/test_s1_ci.py",
     "tests/test_env_check_user_layer.py",
