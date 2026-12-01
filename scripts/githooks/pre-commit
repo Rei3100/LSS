@@ -1,5 +1,4 @@
 #!/bin/sh
-# Secret scan of the staged diff (scripts/githooks/pre_commit.py). Enabled by `git config core.hooksPath scripts/githooks`.
+# Older hooksPath configurations use the same staged publication guard.
 HERE=$(cd "$(dirname "$0")" && pwd)
-. "$HERE/_python.sh"
-exec "$LSS_PY" -I "$HERE/pre_commit.py" "$@"
+exec sh "$HERE/../../.githooks/pre-commit" "$@"

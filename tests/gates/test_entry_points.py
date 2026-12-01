@@ -573,6 +573,7 @@ def release(tmp_path, monkeypatch):
         path.write_text(json.dumps(data), encoding="utf-8")
         return str(path)
     package = tmp_path / "package"
+    (tmp_path / "deploy-to-freesoft.ps1").touch()
     package.mkdir()
     (package / "LSS.exe").write_bytes(b"synthetic executable")
     exe_hash = deployment.sha(package / "LSS.exe")

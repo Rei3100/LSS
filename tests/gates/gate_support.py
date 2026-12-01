@@ -1,4 +1,4 @@
-"""Local-only disposable Git fixtures; all fixture writes stay inside this repo."""
+"""Local-only disposable Git fixtures; fixtures live under the system temporary directory."""
 import json
 import os
 from pathlib import Path
@@ -9,12 +9,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 GUARD = ROOT / "gates" / "public_guard.py"
-MIGRATE = ROOT / "gates" / "migrate_to_public.py"
 
 
 class RepoTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix=".gate-tests-", dir=ROOT)
+        self.temp = tempfile.TemporaryDirectory(prefix="audio-next-gate-tests-")
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.repo = self.base / "repo"

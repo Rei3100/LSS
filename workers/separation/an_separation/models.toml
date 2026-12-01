@@ -1,0 +1,178 @@
+# Runtime reads local assets only. URLs describe provenance.
+schema = 1
+
+[models.becruily_deux_inst]
+source_url = "https://huggingface.co/becruily/mel-band-roformer-deux/resolve/main/becruily_deux.ckpt"
+revision = "sha256:10255c02295bf3e3865d4ee50ff752d7b19b124ed5fd93b147babc4333eda3aa"
+sha256 = "10255c02295bf3e3865d4ee50ff752d7b19b124ed5fd93b147babc4333eda3aa"
+size = 435006815
+licence = "Unspecified in the old model ledger"
+path = "becruily_deux_inst/becruily_deux.ckpt"
+arch = "mel_band_roformer"
+provider = "becruily_deux_inst"
+config = { source_url = "https://huggingface.co/becruily/mel-band-roformer-deux/resolve/main/config_deux_becruily.yaml", revision = "sha256:bb3ea9bce37ca96d63568490d5a92d7e41df3d7726788b6970c10d89eb62d902", sha256 = "bb3ea9bce37ca96d63568490d5a92d7e41df3d7726788b6970c10d89eb62d902", size = 1175, licence = "Unspecified in the old model ledger", path = "becruily_deux_inst/config_deux_becruily.yaml" }
+
+[models.becruily_karaoke_bs_roformer]
+source_url = "https://huggingface.co/becruily/bs-roformer-karaoke/resolve/f7849ae934209184dc288d1018cd8a76a7fc8b3c/bs_roformer_karaoke_frazer_becruily.ckpt"
+revision = "f7849ae934209184dc288d1018cd8a76a7fc8b3c"
+sha256 = "eb90ee24c1154d83fbcfd27e96182f19e061557cc6e4746953125e08c29389f9"
+size = 204436907
+licence = "unspecified on the public repository (becruily/bs-roformer-karaoke); local personal use"
+path = "becruily_karaoke_bs_roformer/bs_roformer_karaoke_frazer_becruily.ckpt"
+arch = "bs_roformer"
+provider = "becruily-karaoke"
+config = { source_url = "https://huggingface.co/becruily/bs-roformer-karaoke/resolve/f7849ae934209184dc288d1018cd8a76a7fc8b3c/config_karaoke_frazer_becruily.yaml", revision = "f7849ae934209184dc288d1018cd8a76a7fc8b3c", sha256 = "1d3b58b473025183d0d3c91e7a444cb5f1418d9f34e8f46b8d2fb10d2cc8ab34", size = 1903, licence = "unspecified on the public repository (becruily/bs-roformer-karaoke); local personal use", path = "becruily_karaoke_bs_roformer/config_karaoke_frazer_becruily.yaml" }
+
+[models.scnet_xl_ihf_4stem]
+source_url = "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.15/model_scnet_ep_36_sdr_10.0891.ckpt"
+revision = "v1.0.15"
+sha256 = "ac25975f0f5704f3d1a3c3c251505b7a0f417a22eafe82773440ee4f7e14b74f"
+size = 214063778
+licence = "MIT repository release (ZFTurbo/Music-Source-Separation-Training v1.0.15); trained on MUSDB18-HQ"
+path = "scnet_xl_ihf_4stem/model_scnet_ep_36_sdr_10.0891.ckpt"
+arch = "scnet"
+provider = "scnet-xl-ihf"
+config = { source_url = "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.15/config_musdb18_scnet_xl_more_wide_v5.yaml", revision = "v1.0.15", sha256 = "54ddcb8aeeae85c8d0e148741e7d87b0fbd38bd21cffa5d59ba124fe1e672f40", size = 5906, licence = "MIT repository release (ZFTurbo/Music-Source-Separation-Training v1.0.15); trained on MUSDB18-HQ", path = "scnet_xl_ihf_4stem/config_musdb18_scnet_xl_more_wide_v5.yaml" }
+
+[models.chorus_male_female_bs_roformer]
+source_url = "https://huggingface.co/Sucial/Chorus_Male_Female_BS_Roformer/resolve/bb174dcf93b46ac283390355c5cc9f3cef248aac/model_chorus_bs_roformer_ep_267_sdr_24.1275.ckpt"
+revision = "bb174dcf93b46ac283390355c5cc9f3cef248aac"
+sha256 = "123c00786bdbc6bd462dddb35cd21fd6ae99ab8319f93f63a8abc1012e593d94"
+size = 527121477
+licence = "CC BY-NC-SA 4.0 (Sucial/Chorus_Male_Female_BS_Roformer, experimental); non-commercial local use"
+path = "chorus_male_female_bs_roformer/model_chorus_bs_roformer_ep_267_sdr_24.1275.ckpt"
+arch = "bs_roformer"
+provider = "chorus-male-female"
+config = { source_url = "https://huggingface.co/Sucial/Chorus_Male_Female_BS_Roformer/resolve/bb174dcf93b46ac283390355c5cc9f3cef248aac/config_chorus_male_female_bs_roformer.yaml", revision = "bb174dcf93b46ac283390355c5cc9f3cef248aac", sha256 = "e952a90412ed3e9d2f5b0c5076edf3fa15956657602f1b56581a8e57bd61b199", size = 1877, licence = "CC BY-NC-SA 4.0 (Sucial/Chorus_Male_Female_BS_Roformer, experimental); non-commercial local use", path = "chorus_male_female_bs_roformer/config_chorus_male_female_bs_roformer.yaml" }
+
+[models.sw6]
+source_url = "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/283025218e6447db47da1ad18df3c2f67ca8d66d/bs_roformer/bs_6stem_fixed.ckpt"
+revision = "283025218e6447db47da1ad18df3c2f67ca8d66d"
+sha256 = "24e7d35ee9c64415673d3fd33e06a67cac2c103c5df6267ba1576459c775916e"
+size = 699412152
+licence = "no license stated (BS-RoFormer SW 6stem, mvsepless mirror); local personal use"
+path = "bs_roformer_sw_6stem/bs_6stem_fixed.ckpt"
+arch = "bs_roformer"
+provider = "bs-roformer-sw-6stem"
+config = { source_url = "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/283025218e6447db47da1ad18df3c2f67ca8d66d/bs_roformer/bs_6stem_fixed_config.yaml", revision = "283025218e6447db47da1ad18df3c2f67ca8d66d", sha256 = "4678db9430a87ee33e7fad199166928c9adcd322e2df1a812b4bf03726e2a48b", size = 3530, licence = "no license stated (BS-RoFormer SW 6stem, mvsepless mirror); local personal use", path = "bs_roformer_sw_6stem/bs_6stem_fixed_config.yaml" }
+
+[models.drumsep6]
+source_url = "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/283025218e6447db47da1ad18df3c2f67ca8d66d/mdx23c/mdx23c_drumsep_6stem_aufr33_jarredou.ckpt"
+revision = "283025218e6447db47da1ad18df3c2f67ca8d66d"
+sha256 = "d2a4aa53eb584d21eead358a4e66d1882ad182911be018f052b5da73be9096d0"
+size = 437652699
+licence = "no license stated (aufr33 & jarredou DrumSep MDX23C); local personal use"
+path = "drumsep_mdx23c_6stem/mdx23c_drumsep_6stem_aufr33_jarredou.ckpt"
+arch = "mdx23c"
+provider = "drumsep-mdx23c-6stem"
+config = { source_url = "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/283025218e6447db47da1ad18df3c2f67ca8d66d/mdx23c/mdx23c_drumsep_6stem_aufr33_jarredou_config.yaml", revision = "283025218e6447db47da1ad18df3c2f67ca8d66d", sha256 = "bd6f471e3bfdd81ef9d9cd9f57a86e3d5e11b8941a5951db8a3c8585a6b4cfc1", size = 1653, licence = "no license stated (aufr33 & jarredou DrumSep MDX23C); local personal use", path = "drumsep_mdx23c_6stem/mdx23c_drumsep_6stem_aufr33_jarredou_config.yaml" }
+overrides = { inference = { num_overlap = 4 } }
+
+[models.bowed_strings]
+source_url = "https://huggingface.co/gilliaan/Stem-Separation-Models/resolve/62fe7d8e363e7285d1d24aaaab87351ebc566bae/BowedStrings/BandSplitRoformer/gilliaan_bsroformer_bowedstrings_v2.ckpt"
+revision = "62fe7d8e363e7285d1d24aaaab87351ebc566bae"
+sha256 = "e49feede4125404930ea4dd2cd634b8a5850cc9e24dc0565a01ccac466a5bbff"
+size = 303413749
+licence = "no license stated (gilliaan/Stem-Separation-Models); local personal use"
+path = "gilliaan_bowedstrings_v2/gilliaan_bsroformer_bowedstrings_v2.ckpt"
+arch = "bs_roformer"
+provider = "gilliaan-bowedstrings-v2"
+config = { source_url = "https://huggingface.co/gilliaan/Stem-Separation-Models/resolve/62fe7d8e363e7285d1d24aaaab87351ebc566bae/BowedStrings/BandSplitRoformer/gilliaan_bsroformer_bowedstrings_v2.yaml", revision = "62fe7d8e363e7285d1d24aaaab87351ebc566bae", sha256 = "f32c4491984d6d3656cb078626758bef30ed0367e0d19c50d96392812a6eca74", size = 2431, licence = "no license stated (gilliaan/Stem-Separation-Models); local personal use", path = "gilliaan_bowedstrings_v2/gilliaan_bsroformer_bowedstrings_v2.yaml" }
+
+[models.mega53]
+source_url = "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/283025218e6447db47da1ad18df3c2f67ca8d66d/bs_roformer/bs_mega_53stem_full_mvsep.ckpt"
+revision = "283025218e6447db47da1ad18df3c2f67ca8d66d"
+sha256 = "c62820893bbf86d4e734f966bd142d9157cfc8bb8e79e9d8f9ea553f3ff3519f"
+size = 1368919887
+licence = "no license stated (MVSep Mega 53stem BS-RoFormer, mvsepless mirror); local personal use"
+path = "mvsep_mega_53stem/bs_mega_53stem_full_mvsep.ckpt"
+arch = "bs_roformer"
+provider = "mvsep-mega-53stem"
+config = { source_url = "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/283025218e6447db47da1ad18df3c2f67ca8d66d/bs_roformer/bs_mega_53stem_full_mvsep_config.yaml", revision = "283025218e6447db47da1ad18df3c2f67ca8d66d", sha256 = "7e198062a251587088adb91215a4f44ab59e67bd62fcc805cf54d6e7dfc51103", size = 4184, licence = "no license stated (MVSep Mega 53stem BS-RoFormer, mvsepless mirror); local personal use", path = "mvsep_mega_53stem/bs_mega_53stem_full_mvsep_config.yaml" }
+
+[models.sfc_locoformer_dnr_medium]
+source_url = "https://huggingface.co/kohei0209/spectral_feature_compression/resolve/0827e70a9e0c6f21b9b46cb9dfe4f7e4ebd307c5/models/dnr/locoformer-medium.enc-crossattn96dim.dec-crossattn96dim.musical64.learnable-query/checkpoints/model.pth"
+revision = "0827e70a9e0c6f21b9b46cb9dfe4f7e4ebd307c5"
+sha256 = "b878ea0ffe29c67401727d51cdaab8db0394178d8e0eafa9d2ca5e241fd472e2"
+size = 128207890
+licence = "Weight terms unspecified in the old inventory. Upstream inference code is MIT."
+path = "sfc_locoformer_dnr_medium/model.pth"
+config = "sfc_analysis.NETWORK"
+
+[models.panns_cnn14]
+source_url = "https://zenodo.org/records/3987831/files/Cnn14_mAP%3D0.431.pth?download=1"
+revision = "10.5281/zenodo.3987831"
+sha256 = "0dc499e40e9761ef5ea061ffc77697697f277f6a960894903df3ada000e34b31"
+size = 327428481
+licence = "CC-BY-4.0"
+path = "panns_cnn14_audioset/Cnn14_mAP=0.431.pth"
+config = "event_tagging.MODEL_CONFIG"
+
+[models.sam_audio_base_tv]
+source_url = "https://huggingface.co/AEmotionStudio/sam-audio-models/resolve/5ee10e39dca0640c7e0c0e9d084b3cc6e26e216f/sam-audio-base-tv-bf16.safetensors"
+revision = "5ee10e39dca0640c7e0c0e9d084b3cc6e26e216f"
+sha256 = "1bdff41444bef343d39ebac40c1534120138f53d779eb161f6cf5eb8b8403f9d"
+size = 3862647436
+licence = "SAM License (redistribution with license; Meta Platforms)"
+path = "sam_audio_base_tv/sam-audio-base-tv-bf16.safetensors"
+config = "sam_audio.MODEL_CONFIG"
+
+[models.t5_base]
+source_url = "https://huggingface.co/google-t5/t5-base/resolve/a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1/model.safetensors"
+revision = "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1"
+sha256 = "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4"
+size = 891646390
+licence = "Apache-2.0"
+path = "t5_base/model.safetensors"
+config = "t5_text.build_encoder"
+assets = { tokenizer = { source_url = "https://huggingface.co/google-t5/t5-base/resolve/a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1/tokenizer.json", revision = "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1", sha256 = "d2acde0d8d71dd30a711834b07781b9c89feaac33fd332f60507699282740066", size = 1389353, licence = "Apache-2.0", path = "t5_base/tokenizer.json" } }
+
+[models.pe_a_frame_base]
+source_url = "https://huggingface.co/facebook/pe-a-frame-base/resolve/4852459e815078af79bb0fa63889fb39381e4ded/model.safetensors"
+revision = "4852459e815078af79bb0fa63889fb39381e4ded"
+sha256 = "913733810fbb35d907e2562961ed40f08964bf25f2b1695888c54edb61941b54"
+size = 2537856824
+licence = "Apache-2.0 (facebook/pe-a-frame model card; facebookresearch/perception_models)"
+path = "pe_a_frame_base/model.safetensors"
+config = "pe_frame model constants (base)"
+assets = { tokenizer = { source_url = "https://huggingface.co/facebook/pe-a-frame-base/resolve/4852459e815078af79bb0fa63889fb39381e4ded/tokenizer.json", revision = "4852459e815078af79bb0fa63889fb39381e4ded", sha256 = "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", size = 2132967, licence = "Apache-2.0 (facebook/pe-a-frame model card; facebookresearch/perception_models)", path = "pe_a_frame_base/tokenizer.json" } }
+
+[models.pe_a_frame_large]
+source_url = "https://huggingface.co/facebook/pe-a-frame-large/resolve/40187271298f84e2966d4518c88dde698540c9ad/model.safetensors"
+revision = "40187271298f84e2966d4518c88dde698540c9ad"
+sha256 = "cb1b7d596f1765e6fe21707f7c78989b06e08bc5692ffa88868ad266cce65660"
+size = 6121569400
+licence = "Apache-2.0 (facebook/pe-a-frame model card; facebookresearch/perception_models)"
+path = "pe_a_frame_large/model.safetensors"
+config = "pe_frame model constants (large)"
+assets = { tokenizer = { source_url = "https://huggingface.co/facebook/pe-a-frame-large/resolve/40187271298f84e2966d4518c88dde698540c9ad/tokenizer.json", revision = "40187271298f84e2966d4518c88dde698540c9ad", sha256 = "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", size = 2132967, licence = "Apache-2.0 (facebook/pe-a-frame model card; facebookresearch/perception_models)", path = "pe_a_frame_large/tokenizer.json" } }
+
+[models.opus_mt_ja_en]
+source_url = "https://huggingface.co/Helsinki-NLP/opus-mt-ja-en/resolve/0770961a39ba6bd66305b149c3f4110bcafca2e6/pytorch_model.bin"
+revision = "0770961a39ba6bd66305b149c3f4110bcafca2e6"
+sha256 = "ed649116c143fc2d7aea690246f4b2b7caa814e9e00a8d5bbe047822b18de022"
+size = 303294189
+licence = "Apache-2.0 (Helsinki-NLP/opus-mt-ja-en model card)"
+path = "opus_mt_ja_en/pytorch_model.bin"
+config = "translate.CONFIG"
+assets = { source = { source_url = "https://huggingface.co/Helsinki-NLP/opus-mt-ja-en/resolve/0770961a39ba6bd66305b149c3f4110bcafca2e6/source.spm", revision = "0770961a39ba6bd66305b149c3f4110bcafca2e6", sha256 = "d0b5c3b10b5959f056ff2c86e2f2356129242ff1fc72d3a4a34d6a8c0eee4e57", size = 781853, licence = "Apache-2.0 (Helsinki-NLP/opus-mt-ja-en model card)", path = "opus_mt_ja_en/source.spm" }, target = { source_url = "https://huggingface.co/Helsinki-NLP/opus-mt-ja-en/resolve/0770961a39ba6bd66305b149c3f4110bcafca2e6/target.spm", revision = "0770961a39ba6bd66305b149c3f4110bcafca2e6", sha256 = "35d89c704e270d441fade716a3931d49c43179400682edcca7f180694982a2f6", size = 801883, licence = "Apache-2.0 (Helsinki-NLP/opus-mt-ja-en model card)", path = "opus_mt_ja_en/target.spm" }, vocab = { source_url = "https://huggingface.co/Helsinki-NLP/opus-mt-ja-en/resolve/0770961a39ba6bd66305b149c3f4110bcafca2e6/vocab.json", revision = "0770961a39ba6bd66305b149c3f4110bcafca2e6", sha256 = "0483c9c2b3deade6d6fbfe149eccf9cd3c44c77b348232030ae2d81400d65b61", size = 1501341, licence = "Apache-2.0 (Helsinki-NLP/opus-mt-ja-en model card)", path = "opus_mt_ja_en/vocab.json" } }
+
+[models.labse]
+source_url = "https://huggingface.co/sentence-transformers/LaBSE/resolve/836121a0533e5664b21c7aacc5d22951f2b8b25b/model.safetensors"
+revision = "836121a0533e5664b21c7aacc5d22951f2b8b25b"
+sha256 = "77d8e1f2dbab6eb5d3c261ce9d3dbf1e3c69e02938c95f934f94f42c22dfa31f"
+size = 1883734344
+licence = "Apache-2.0"
+path = "labse/model.safetensors"
+config = "xling.MODELS.labse.config"
+assets = { tokenizer = { source_url = "https://huggingface.co/sentence-transformers/LaBSE/resolve/836121a0533e5664b21c7aacc5d22951f2b8b25b/tokenizer.json", revision = "836121a0533e5664b21c7aacc5d22951f2b8b25b", sha256 = "d09046654dc5151fc313613f16768b6ecc1e5e3bddbc9c8aca209a5f23fe3cd3", size = 9621556, licence = "Apache-2.0", path = "labse/tokenizer.json" }, dense = { source_url = "https://huggingface.co/sentence-transformers/LaBSE/resolve/836121a0533e5664b21c7aacc5d22951f2b8b25b/2_Dense/model.safetensors", revision = "836121a0533e5664b21c7aacc5d22951f2b8b25b", sha256 = "f866c945fa2147ce4940c8ead0b4b20af4217e0f4664bd35f41c2a0967c4fe77", size = 2362528, licence = "Apache-2.0", path = "labse/2_Dense_model.safetensors" } }
+
+[models.mminilm]
+source_url = "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/e8f8c211226b894fcb81acc59f3b34ba3efd5f42/model.safetensors"
+revision = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
+sha256 = "eaa086f0ffee582aeb45b36e34cdd1fe2d6de2bef61f8a559a1bbc9bd955917b"
+size = 470641600
+licence = "Apache-2.0"
+path = "paraphrase_multilingual_minilm_l12_v2/model.safetensors"
+config = "xling.MODELS.mminilm.config"
+assets = { tokenizer = { source_url = "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/e8f8c211226b894fcb81acc59f3b34ba3efd5f42/tokenizer.json", revision = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42", sha256 = "2c3387be76557bd40970cec13153b3bbf80407865484b209e655e5e4729076b8", size = 9081518, licence = "Apache-2.0", path = "paraphrase_multilingual_minilm_l12_v2/tokenizer.json" } }

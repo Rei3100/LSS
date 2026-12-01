@@ -51,7 +51,16 @@
     "tests/gates/*.py",
     "scripts/storage_policy.json",
     "scripts/local_llm_models.json",
-    "constraints.txt"
+    "constraints.txt",
+    "Cargo.toml",
+    "Cargo.lock",
+    "product.json",
+    "apps/*",
+    "crates/*",
+    "workers/*",
+    "tests/acceptance/*",
+    "docs/PRODUCT.md",
+    "docs/dev/RENAMING.md"
   ],
   "deny": [
     ".git/*",
@@ -982,7 +991,131 @@
     "docs/DOCS_MANIFEST.json",
     "constraints.txt",
     "scripts/freeze_constraints.py",
-    "tests/test_freeze_constraints.py"
+    "tests/test_freeze_constraints.py",
+    ".agents/skills/dev-loop/SKILL.md",
+    ".claude/skills/dev-loop/SKILL.md",
+    "Cargo.lock",
+    "Cargo.toml",
+    "apps/desktop/index.html",
+    "apps/desktop/package-lock.json",
+    "apps/desktop/package.json",
+    "apps/desktop/src-tauri/.gitignore",
+    "apps/desktop/src-tauri/Cargo.toml",
+    "apps/desktop/src-tauri/build.rs",
+    "apps/desktop/src-tauri/capabilities/main.json",
+    "apps/desktop/src-tauri/src/commands.rs",
+    "apps/desktop/src-tauri/src/commands/extraction.rs",
+    "apps/desktop/src-tauri/src/commands/tags.rs",
+    "apps/desktop/src-tauri/src/commands/tests.rs",
+    "apps/desktop/src-tauri/src/commands/views.rs",
+    "apps/desktop/src-tauri/src/main.rs",
+    "apps/desktop/src-tauri/src/player.rs",
+    "apps/desktop/src-tauri/src/player/listening.rs",
+    "apps/desktop/src-tauri/tauri.conf.json",
+    "apps/desktop/src/App.tsx",
+    "apps/desktop/src/Extract.tsx",
+    "apps/desktop/src/Import.tsx",
+    "apps/desktop/src/Jobs.tsx",
+    "apps/desktop/src/Library.tsx",
+    "apps/desktop/src/LibraryGroups.tsx",
+    "apps/desktop/src/Listening.tsx",
+    "apps/desktop/src/NowPlaying.tsx",
+    "apps/desktop/src/Tags.tsx",
+    "apps/desktop/src/Transport.tsx",
+    "apps/desktop/src/api.ts",
+    "apps/desktop/src/extraction.css",
+    "apps/desktop/src/extractionApi.ts",
+    "apps/desktop/src/format.ts",
+    "apps/desktop/src/importSelection.test.ts",
+    "apps/desktop/src/importSelection.ts",
+    "apps/desktop/src/listeningDisplay.test.ts",
+    "apps/desktop/src/listeningDisplay.ts",
+    "apps/desktop/src/main.tsx",
+    "apps/desktop/src/sourceText.test.ts",
+    "apps/desktop/src/styles.css",
+    "apps/desktop/src/tagEdits.test.ts",
+    "apps/desktop/src/tagEdits.ts",
+    "apps/desktop/src/trackWindow.test.ts",
+    "apps/desktop/src/trackWindow.ts",
+    "apps/desktop/tsconfig.json",
+    "apps/desktop/vite.config.ts",
+    "crates/an-core/Cargo.toml",
+    "crates/an-core/migrations/001_catalogue.sql",
+    "crates/an-core/migrations/002_search.sql",
+    "crates/an-core/migrations/003_content_locations.sql",
+    "crates/an-core/migrations/004_extraction.sql",
+    "crates/an-core/migrations/005_listening.sql",
+    "crates/an-core/src/audio.rs",
+    "crates/an-core/src/catalogue.rs",
+    "crates/an-core/src/catalogue_tags.rs",
+    "crates/an-core/src/catalogue_views.rs",
+    "crates/an-core/src/catalogue_views_tests.rs",
+    "crates/an-core/src/extraction.rs",
+    "crates/an-core/src/extraction/runner.rs",
+    "crates/an-core/src/import.rs",
+    "crates/an-core/src/lib.rs",
+    "crates/an-core/src/zip_source.rs",
+    "crates/an-core/tests/catalogue_import.rs",
+    "crates/an-core/tests/extraction.rs",
+    "crates/an-playback/Cargo.toml",
+    "crates/an-playback/examples/soak.rs",
+    "crates/an-playback/src/decode.rs",
+    "crates/an-playback/src/decode/resample.rs",
+    "crates/an-playback/src/dsp.rs",
+    "crates/an-playback/src/lib.rs",
+    "crates/an-playback/src/output.rs",
+    "crates/an-playback/src/player.rs",
+    "crates/an-playback/src/wasapi_output.rs",
+    "crates/an-playback/tests/playback.rs",
+    "crates/an-tags/Cargo.toml",
+    "crates/an-tags/src/artwork.rs",
+    "crates/an-tags/src/encoding.rs",
+    "crates/an-tags/src/export.rs",
+    "crates/an-tags/src/lib.rs",
+    "crates/an-tags/tests/tags.rs",
+    "docs/PRODUCT.md",
+    "docs/dev/RENAMING.md",
+    "product.json",
+    "scripts/build_worker_runtime.ps1",
+    "scripts/deploy_local.ps1",
+    "tests/acceptance/cdp.py",
+    "tests/acceptance/fixtures.py",
+    "tests/acceptance/hidden_desktop.py",
+    "tests/acceptance/requirements.txt",
+    "tests/acceptance/run_acceptance.py",
+    "tests/acceptance/test_acceptance.py",
+    "workers/separation/.gitignore",
+    "workers/separation/README.md",
+    "workers/separation/an_separation/__init__.py",
+    "workers/separation/an_separation/__main__.py",
+    "workers/separation/an_separation/audio_input.py",
+    "workers/separation/an_separation/audioset_relations.py",
+    "workers/separation/an_separation/control.py",
+    "workers/separation/an_separation/extract.py",
+    "workers/separation/an_separation/gpu_execution.py",
+    "workers/separation/an_separation/gpu_lease.py",
+    "workers/separation/an_separation/infer.py",
+    "workers/separation/an_separation/intent.py",
+    "workers/separation/an_separation/interpret.py",
+    "workers/separation/an_separation/job.py",
+    "workers/separation/an_separation/lexicon.py",
+    "workers/separation/an_separation/model_config.py",
+    "workers/separation/an_separation/models.py",
+    "workers/separation/an_separation/models.toml",
+    "workers/separation/an_separation/paths.py",
+    "workers/separation/an_separation/plan.py",
+    "workers/separation/an_separation/presence.py",
+    "workers/separation/an_separation/protocol.py",
+    "workers/separation/an_separation/runtime.py",
+    "workers/separation/an_separation/safetensors_file.py",
+    "workers/separation/an_separation/verification.py",
+    "workers/separation/an_separation/verify.py",
+    "workers/separation/an_separation/vram.py",
+    "workers/separation/pyproject.toml",
+    "workers/separation/scripts/fetch_vendor.py",
+    "workers/separation/tests/fake_worker.py",
+    "workers/separation/tests/test_infer.py",
+    "workers/separation/tests/test_worker.py"
   ],
   "approved_paths": {
     "assets/app.ico": {
@@ -1426,19 +1559,19 @@
       "reason": "Claude Design drawing of the project tray icons and cursors (the owner's own design); tests/test_ui_system_assets.py checks the generated assets against it. Reviewed 2026-11-14: geometry notes only."
     },
     "docs/dev/AGENT_PLAYBOOK.md": {
-      "blob_oid": "efa8c610dbaff4d1e3998ff27c9e3ee7e17b3982",
+      "blob_oid": "2899de3aa1625766421396a68bbbd0171e6dd317",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
-      "blob_oid": "c8cac37aa1a08521681f28d41883a8d45a058f48",
+      "blob_oid": "18086ce83e86d4d919fe775e4696feeeaf23e8c1",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "d26f6ea36199421787bad384984b261d6814c8a0",
+      "blob_oid": "a06c3eb4aa3928f1e8af48ccf2bb1aecd9bb5e30",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
-      "blob_oid": "20b47d19679a3d161a39dc94166ebd24eb215a34",
+      "blob_oid": "38a83cdf7723827e6e4f0a4d2fa4434c57801f96",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/engine/LISTENING_AND_PRESENTATION.md": {
@@ -1494,7 +1627,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11); external leads record with public primary sources only (2026-11-15)"
     },
     "docs/scripts/check_docs.ps1": {
-      "blob_oid": "bbe000089f54a125d94547c187e62236a74c30ed",
+      "blob_oid": "7a77b5a8461ed448b867a74c0f70074f47781f38",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "ledger/model_stem_semantics.tsv": {
@@ -1968,6 +2101,130 @@
     "vendor/sfc_locoformer/spectral_feature_compression/core/model/model_wrapper.py": {
       "blob_oid": "4103f5ddc90fcd91ee57fcfe270c9b6843657d15",
       "reason": "Third-party file published verbatim under its upstream licence; see THIRD_PARTY_NOTICES.md"
+    },
+    "apps/desktop/src-tauri/icons/icon.ico": {
+      "blob_oid": "4c34ca6ab940b6ab6b6636a88c97fa83760b0130",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/audioset.py": {
+      "blob_oid": "51df57a8a17d859b8c835aac9b53ab6b85a13c7a",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/event_tagging.py": {
+      "blob_oid": "74ace03d6f0cd2136da69c530098fa5d6b33cbe3",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/pe_frame.py": {
+      "blob_oid": "897f7ef8e602d4d7230fe862c5eea08ea530eb2f",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/sam_audio.py": {
+      "blob_oid": "9288a8fe0d78e0e0288faf54232fcd311e62097b",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/sfc_analysis.py": {
+      "blob_oid": "a3cfd6e1ec477b5ed8f0069163aa73c6fefc9b20",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/t5_text.py": {
+      "blob_oid": "f16618e0f003d68938a6bfe02843679a05bf7d47",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/translate.py": {
+      "blob_oid": "7865642642598f266c7d652dd06db279f258e2b6",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/xling.py": {
+      "blob_oid": "56acfa65ec1d4b15fc8ecc3588e0dbe1ba0d64dd",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/msst/LICENSE": {
+      "blob_oid": "9d7186e88bca9975edd65956cd499fa60bd04251",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/msst/inference.py": {
+      "blob_oid": "25e3997934f7c8897af9f83c6989698dd27aa643",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/msst/utils/audio_utils.py": {
+      "blob_oid": "476deda603fb7a3d3a930b27c2d5b2976afcc6c1",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/msst/utils/model_utils.py": {
+      "blob_oid": "aaa9a5a0aacbd5b8dce8e378bbb11ba1d92f4e6c",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/msst/utils/settings.py": {
+      "blob_oid": "dd4be56d67cad650084a12d40e820731766bfe1f",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/LICENSE-DACVAE": {
+      "blob_oid": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/LICENSE-SAM": {
+      "blob_oid": "00030caa37d1d1714b2eb0d7f55c50c5805ed4ce",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/dacvae/model/base.py": {
+      "blob_oid": "c79fc024c611e6773c20f051c72566985a22905b",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/dacvae/model/dacvae.py": {
+      "blob_oid": "ce52f9f17ec8b5bb5e42baa46a2f16ed95160b0f",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/dacvae/nn/bottleneck.py": {
+      "blob_oid": "4e27fec559d1f109cfc90db3897503c3707b0a5a",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/dacvae/nn/layers.py": {
+      "blob_oid": "789ad6a757ff2d9aacfc405c5e56ea77746d95e6",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/dacvae/nn/quantize.py": {
+      "blob_oid": "5fa4438613c79af8e1cf4da5eccfe87bb32856b1",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/sam_audio/model/align.py": {
+      "blob_oid": "d9cbd0bf34811e534331f3a5b5fd37ff9ac49478",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/sam_audio/model/patcher.py": {
+      "blob_oid": "da3edaa3fb746f9e34cf4e7990c4972f11f143ef",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/sam_audio/model/rope.py": {
+      "blob_oid": "f3df0b0e66a88fcd41ac2df8ba24af215d51ad50",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sam_audio/sam_audio/model/transformer.py": {
+      "blob_oid": "1d032f4fe14951f522294a1494d9b39fe0618f0c",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sfc_locoformer/LICENSE": {
+      "blob_oid": "40c4bd0fd4c3bc5534268b12b34ff2894ecd1b94",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sfc_locoformer/spectral_feature_compression/core/model/bandit_split.py": {
+      "blob_oid": "a079b4113cf7362001ad2fd0717d6cd3d5f0eb95",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sfc_locoformer/spectral_feature_compression/core/model/bslocoformer.py": {
+      "blob_oid": "95424e3651c9c4b9d44f2a070ceb990501ec44ff",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sfc_locoformer/spectral_feature_compression/core/model/crossattn_enc_dec.py": {
+      "blob_oid": "50f2f7c1ea66df142dcfb68eb6d07cba298f85b6",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sfc_locoformer/spectral_feature_compression/core/model/enc_dec_base.py": {
+      "blob_oid": "66673934167ea549e64c5bd241852b34d0eb32ac",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/vendor/sfc_locoformer/spectral_feature_compression/core/model/model_wrapper.py": {
+      "blob_oid": "4103f5ddc90fcd91ee57fcfe270c9b6843657d15",
+      "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
     }
   },
   "note": "Candidate patterns use fnmatchcase: star matches slash. Patterns are not approvals. Record code review before adding exact reviewed_code_paths. Individual approvals require path: {blob_oid, reason}; changes invalidate them. Only this policy has a fixed self-path exception; content checks still apply. Binary type exceptions never override priority path exclusions, content rules or the size ceiling. All approval sets start empty."

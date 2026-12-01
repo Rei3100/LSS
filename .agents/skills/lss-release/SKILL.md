@@ -5,16 +5,16 @@ description: Prepare or resume an LSS release from exact package identities and 
 
 # LSS release continuation
 
-Paths are relative to the current LSS checkout root. Read the Deployment and Release runbook sections of `docs/engine/LOCAL_RUNTIME.md` for the maintained commands and `docs/dev/AGENT_PLAYBOOK.md` for lane ownership. This skill chooses where to resume; the runbook owns the release procedure.
+Paths are relative to the checkout root. Read "Prepare a local release" in `docs/dev/DATA_LIFECYCLE.md` for the maintained commands and `docs/dev/AGENT_PLAYBOOK.md` for lane ownership. This skill chooses where to resume; the runbook owns the release procedure.
 
 ## Establish the existing stage
 
-Locate the task's existing `HANDOFF-TO-*.md`, `package-manifest.json`, verifier inbox/verdict and check receipts. Use the private state page and `.state/releases/current-product.json` to locate the installed release, then verify its actual artifact identity when the decision depends on deployment. A branch name, a PASS marker or the newest directory alone does not establish a stage.
+Locate the task's existing handoff, candidate hashes, verdict and acceptance receipts. Use the private progress page and the deployment root's `current.txt` files to locate the installed application and worker runtime, then verify its actual artifact identity when the decision depends on deployment. A branch name, a PASS marker or the newest directory alone does not establish a stage.
 
 | Evidence for the requested artifact | Next action |
 |---|---|
-| No package for the intended integrated commit | Build that exact commit using `scripts/build_candidate_offdrive.ps1` on SSD, following the runbook |
-| Built package, no valid freeze | Freeze using `scripts/freeze_candidate.py`; resolve its integration gaps or document specific exclusions |
+| No package for the intended integrated commit | Build that exact commit with the Tauri build and `scripts/build_worker_runtime.ps1`, hidden, following the runbook |
+| Built package, no valid freeze | Record the executable and runtime hashes, the required model identities and the rollback target |
 | Frozen bytes and manifest, missing packaged receipts | Run the relevant builder checks on isolated copies/state clones |
 | Builder checks complete, no independent verdict for these bytes | Hand off the frozen identity and changed surfaces to a distinct verifier |
 | Independent PASS for these bytes and supported scope | Proceed to the authorized deployment stage with rollback retained |
@@ -22,8 +22,6 @@ Locate the task's existing `HANDOFF-TO-*.md`, `package-manifest.json`, verifier 
 | FAIL, HOLD or contradictory identities | Resolve the concrete blocker; preserve the prior known-good release |
 
 Reuse a receipt only when artifact identity, relevant inputs/state, check scope and result match the current claim. Changed bytes require a new candidate; an old verdict does not certify it. Do not run workers from the frozen tree or modify it to make a check pass. Use the runbook's single installed-release comparison for stale A/B baselines, not a replay of intermediate candidates.
-
-`scripts/release.ps1` is an older build/accept/deploy pipeline: it mutates the install and removes its build worktree. It does not implement the current freeze/independent-verifier handoff. Use the maintained runbook rather than invoking it as a harmless release-preparation shortcut.
 
 ## Finish the requested stage
 

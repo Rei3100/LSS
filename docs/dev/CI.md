@@ -6,9 +6,9 @@ or deployment claim. Configure only the workflow's `result` job as required in S
 
 `scripts/change_class.py` reads `.github/change-classes.yml` from the base commit.
 The file is JSON, a YAML subset, to keep runtime tools standard-library-only.
-Overlapping rules take the highest class. A covers non-Product documentation and
-test files, B covers Product code, and C covers the mechanism and Product intent.
-Unknown paths are C at this build's explicit request (the design's default was B).
+Overlapping rules take the highest class. A covers ordinary documentation.
+B covers application, worker, acceptance and ordinary development code. C covers protection mechanisms and product contracts.
+Unknown paths are C.
 D describes irreversible operations and is never an automatic diff classification.
 Renames classify both old and new paths. The digest hashes sorted B/C paths and
 their binary, full-index patches from the base, including deleted files.
@@ -18,13 +18,16 @@ Each deciding script and its imports run from a separate `_trusted` checkout:
 the PR base SHA for PR events, or the pushed SHA for main pushes. `LSS_CI_REPO`
 points to the head checkout, used only for Git objects, files and diffs as data.
 The head checkout runs first so its cleanup cannot remove `_trusted`.
-Classification, publication and documentation checks always run. B/C add Linux
-and Windows tests through `python scripts/dev.py test --ci -j 1 -m "not local"`.
-The CI mode reuses the existing selector, runner, temporary state and receipts,
-includes `tests/gates`, and omits machine storage admission on hosted runners.
-It cannot run acceptance/native suites or change-based selection. `result` uses
-`always()` and accepts only `success` for every job needed by event and class;
-unneeded jobs may be skipped. Main pushes do not require PR forms or reviews.
+Classification, publication, gate tests and documentation checks run on Ubuntu.
+B/C changes also run two Windows jobs. The separation worker uses Python 3.11,
+`pip install ".[test]"` and pytest with synthetic inputs. The desktop runs
+`npm ci`, `npm run build` and `npm test` in the desktop package, followed by
+`cargo test --workspace --locked` and
+`cargo clippy --workspace --all-targets --locked -- -D warnings` at the root.
+The desktop job depends on worker success so the previous base's aggregator
+also fails a migration PR when the worker job fails, skips unexpectedly or is cancelled.
+`result` uses `always()` and requires success for every job needed by event and
+class. Main pushes omit PR forms and review evidence.
 Draft B/C reviews fail. There are no workflow path filters, artifact uploads,
 `pull_request_target` events or repository secrets. Only the explicit review
 fetch uses the ephemeral `github.token`, with read-only permissions.
@@ -146,19 +149,6 @@ offline. This build never used that flag or contacted GitHub.
 - **Linux runs the gate tests only.** The Product resolves `bin/ffmpeg.exe` and uses Windows APIs, so the
   Product suite is a Windows suite. Rejected: running `-m "not local"` on Linux (it fails on the first
   ffmpeg call and would need a port nobody uses). Reconsider when the Product gains a second platform.
-- **The Windows job installs CPU torch at the versions `setup-venv.ps1` pins, then fetches the pinned
-  ffmpeg and MSST definitions.** A rehearsal on a fresh clone with plain `pip` and no fetched material
-  failed 423 tests by the halfway point; with these steps 5832 tests ran and the only failures were tests
-  now listed in `tests/local_tests.py` and two hook tests that need `sh` on `PATH`. Rejected: a serial run
-  (`-j 1`), which does not fit a hosted job's time limit. Reconsider the worker count when hosted runner
-  sizes change.
-- **Every other package is installed at the development venv's version.** `requirements*.txt` name what is
-  needed; `constraints.txt`, written by `scripts/freeze_constraints.py` from `pip freeze --all` of the
-  development venv, fixes each version for the hosted Windows job and `setup-venv.ps1`. torch, torchaudio and
-  torchvision stay pinned where they are installed (separate CUDA and CPU indexes), and pip is left to the
-  runner. After changing the venv, run the script and commit both files; `--check` reports drift. Rejected:
-  pinning only after an upstream release breaks a run (the hosted result could change without a commit).
-  Reconsider if a package has no wheel for the hosted runner at the pinned version.
 - **Only collaborators can open pull requests; anyone signed in can open issues.** The repository's
   `pull_request_creation_policy` is `collaborators_only`, and no interaction limit is set (both read
   through the REST API on 2026-11-24). The repository response has no field that limits who opens issues,

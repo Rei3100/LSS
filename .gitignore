@@ -10,7 +10,6 @@ vendor/msst/models/
 
 # Claude Design runtime: kept locally for the UI build; held from publication until its redistribution terms are confirmed.
 /design/reference/support.js
-
 # Generated output, local caches and state: never part of the public tree.
 dist/
 build/
@@ -22,3 +21,16 @@ build/
 /TestCorpus/
 ui_state.json
 /.claude/settings.local.json
+.pytest_cache/
+node_modules/
+target/
+*.log
+*.egg-info/
+.coverage
+htmlcov/
+*-evidence/
+pytest-results/
+workers/separation/vendor/msst/models/
+*.safetensors
+*.ckpt
+*.pth
