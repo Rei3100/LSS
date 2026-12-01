@@ -17,6 +17,8 @@ description: Develop the integrated audio product toward usable capabilities and
 
 ## Choose the usable result before the task
 
+Work in this order, taking earlier tiers first while they have open work: the development environment (gates, CI, review records, Skills, continuation, deployment, the owner's report path), then the product foundation that brings the owner's separate tools into one application, then individual features. When environment work turns up a product weakness that the change did not introduce, record it as an issue and keep going; fix in that change only what it introduced.
+
 Choose the Product capability to gain before choosing a defect, function, model, test or experiment. An explicit bounded owner request keeps its scope; this rule does not expand a requested fix into a new project.
 
 Reuse accumulated successes as recipe components, not just as a list of tried technologies: decide what each prior output can supply, what remains missing, and which new role, input or order could fill it.
