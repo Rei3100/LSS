@@ -428,29 +428,15 @@ def main(argv=None) -> int:
     with single_instance():
         pin = strata_pin.load()
         if args.command == 'rollback':
-            # An engine that an interrupted update left different from the pin is recovered to the pin,
-            # which stays; otherwise the rollback moves engine and pin to the previous version.
-            if ops.installed_engine() in (None, pin['engine']):
-                try:
-                    previous = strata_pin.revert(pin)
-                except ValueError as exc:
-                    print(str(exc), file=sys.stderr)
-                    return 2
-            else:
-                previous = None
+            # The manual rollback is unchanged from main; its known weaknesses are recorded, not changed here.
             if ops.lease_held() or ops.server_running():
                 print('GPU lease held or a Strata server is running', file=sys.stderr)
                 return DEFERRED
             rolled = ops.rollback()
-            ok = rolled.get('ok', True)
-            if ok and previous is None:
-                ok = ops.installed_engine() == pin['engine']
-                rolled = dict(rolled, recovered_to_pin=ok)
-            elif ok:
-                strata_pin.save(previous)
+            strata_pin.save(strata_pin.revert(pin))
             write_receipt({'command': 'rollback', 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                           'status': 'rolled-back' if ok else 'failed-rollback', 'result': rolled})
-            return 0 if ok else 1
+                           'status': 'rolled-back', 'result': rolled})
+            return 0 if rolled.get('ok', True) else 1
         code, receipt = do_apply(ops, pin, allow_minor=args.allow_minor, force=args.force, tolerance=args.tolerance,
                                  dry_run=args.dry_run)
         print(json.dumps({k: receipt.get(k) for k in ('status', 'reason', 'decision')}, indent=2))

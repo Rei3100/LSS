@@ -275,20 +275,6 @@ def test_apply_requires_the_offered_engine_even_when_the_updater_returns_ok(tmp_
     assert 'rollback' not in ops.calls
 
 
-@pytest.mark.parametrize('previous_absent', [False, True])
-def test_manual_rollback_without_previous_refuses_before_switching(monkeypatch, capsys, previous_absent):
-    ops = FakeOps(installed=strata_pin.DEFAULT_PIN["engine"])
-    monkeypatch.setattr(up, 'Ops', lambda: ops)
-    monkeypatch.setattr(up, 'single_instance', nullcontext)
-    pin = copy.deepcopy(strata_pin.DEFAULT_PIN)
-    if previous_absent:
-        del pin['previous']
-    monkeypatch.setattr(strata_pin, 'load', lambda: pin)
-    assert up.main(['rollback']) == 2
-    assert 'no previous version' in capsys.readouterr().err
-    assert "rollback" not in ops.calls
-
-
 def test_apply_reverts_on_archive_hash_mismatch(tmp_path):
     ops = FakeOps(archive='cd' * 32)
     code, receipt, saved, _ = run(tmp_path, ops)
@@ -344,25 +330,3 @@ def test_a_failed_query_after_a_successful_update_still_validates(tmp_path):
     code, receipt, saved, _ = run(tmp_path, ops)
     assert (code, receipt['status']) == (0, 'applied') and receipt['installed_engine_after'] is None
     assert 'gate' in ops.calls and saved[-1]['engine'] == '0.1.54'
-
-
-@pytest.mark.parametrize('with_previous', [False, True])
-@pytest.mark.parametrize('engine_after, expected', [('0.1.53', 0), ('0.1.54', 1)])
-def test_manual_rollback_recovers_an_engine_that_differs_from_the_pin(
-        monkeypatch, engine_after, expected, with_previous):
-    ops = FakeOps()
-    engines = iter(['0.1.54', engine_after])
-    ops.installed_engine = lambda: next(engines)
-    monkeypatch.setattr(up, 'Ops', lambda: ops)
-    monkeypatch.setattr(up, 'single_instance', nullcontext)
-    monkeypatch.setattr(up, 'write_receipt', lambda receipt: None)
-    pin = copy.deepcopy(strata_pin.DEFAULT_PIN)
-    pin.pop('previous', None)
-    if with_previous:
-        pin['previous'] = {**copy.deepcopy(strata_pin.DEFAULT_PIN), 'engine': '0.1.52'}
-    pin['engine'] = '0.1.53'
-    saved = []
-    monkeypatch.setattr(strata_pin, 'load', lambda: pin)
-    monkeypatch.setattr(strata_pin, 'save', saved.append)
-    assert up.main(['rollback']) == expected
-    assert 'rollback' in ops.calls and saved == []
