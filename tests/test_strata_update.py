@@ -338,9 +338,10 @@ def test_a_failed_query_after_a_failed_update_does_not_roll_back(tmp_path):
     assert not saved and 'rollback' not in ops.calls
 
 
+@pytest.mark.parametrize('with_previous', [False, True])
 @pytest.mark.parametrize('engine_after, expected', [('0.1.53', 0), ('0.1.54', 1)])
-def test_manual_rollback_without_previous_recovers_an_engine_that_differs_from_the_pin(
-        monkeypatch, engine_after, expected):
+def test_manual_rollback_recovers_an_engine_that_differs_from_the_pin(
+        monkeypatch, engine_after, expected, with_previous):
     ops = FakeOps()
     engines = iter(['0.1.54', engine_after])
     ops.installed_engine = lambda: next(engines)
@@ -349,6 +350,8 @@ def test_manual_rollback_without_previous_recovers_an_engine_that_differs_from_t
     monkeypatch.setattr(up, 'write_receipt', lambda receipt: None)
     pin = copy.deepcopy(strata_pin.DEFAULT_PIN)
     pin.pop('previous', None)
+    if with_previous:
+        pin['previous'] = {**copy.deepcopy(strata_pin.DEFAULT_PIN), 'engine': '0.1.52'}
     pin['engine'] = '0.1.53'
     saved = []
     monkeypatch.setattr(strata_pin, 'load', lambda: pin)

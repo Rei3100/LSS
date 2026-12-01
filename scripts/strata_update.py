@@ -425,14 +425,15 @@ def main(argv=None) -> int:
     with single_instance():
         pin = strata_pin.load()
         if args.command == 'rollback':
-            try:
-                previous = strata_pin.revert(pin)
-            except ValueError as exc:
-                # Without a previous pin, a rollback only recovers an engine that a failed update left
-                # different from the pin; the pin itself stays.
-                if ops.installed_engine() in (None, pin['engine']):
+            # An engine that an interrupted update left different from the pin is recovered to the pin,
+            # which stays; otherwise the rollback moves engine and pin to the previous version.
+            if ops.installed_engine() in (None, pin['engine']):
+                try:
+                    previous = strata_pin.revert(pin)
+                except ValueError as exc:
                     print(str(exc), file=sys.stderr)
                     return 2
+            else:
                 previous = None
             if ops.lease_held() or ops.server_running():
                 print('GPU lease held or a Strata server is running', file=sys.stderr)
