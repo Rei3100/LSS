@@ -274,7 +274,8 @@ def test_thread_list_reads_only_the_assigned_branch_threads(publication, capsys)
     assert not any("mutation" in " ".join(argv) for argv, _ in calls)
 
 
-@pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor", "private_text"])
+@pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor", "private_text",
+                                  "private_text_at_cut"])
 def test_thread_list_prints_nothing_unless_complete_and_clean(publication, capsys, case):
     runner, calls, replies = publication
     pages = [thread_page([thread("PRRT_a", "fine")], "c1"), thread_page([thread("PRRT_b", "fine")])]
@@ -284,11 +285,13 @@ def test_thread_list_prints_nothing_unless_complete_and_clean(publication, capsy
         pages[1] = thread_page([thread("PRRT_b", "fine")], branch="codex/other")
     elif case == "repeated_cursor":
         pages = [thread_page([], "c1"), thread_page([], "c1"), thread_page([])]
-    else:
+    elif case == "private_text":
         pages[1] = thread_page([thread("PRRT_b", "synthetic-" + "private-phrase")])
+    else:
+        pages[1] = thread_page([thread("PRRT_b", "x" * 3990 + "synthetic-" + "private-phrase")])
     assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 1
-    out = capsys.readouterr().out
-    assert "PRRT_" not in out and "private-phrase" not in out
+    captured = capsys.readouterr()
+    assert captured.out == "" and "BLOCK" in captured.err
 
 
 def test_resolve_records_reason_before_resolution(publication, tmp_path, capsys):

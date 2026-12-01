@@ -299,7 +299,7 @@ def main(argv=None, *, runner=run):
                     for comment in node["comments"]["nodes"]:
                         text = comment["body"]
                         comments.append({"author": (comment.get("author") or {}).get("login"),
-                                         "body": text[:4000], "truncated": len(text) > 4000})
+                                         "body": text, "truncated": len(text) > 4000})
                     rows.append({"thread": node["id"], "isResolved": node["isResolved"],
                                  "isOutdated": node["isOutdated"], "path": node["path"], "line": node["line"],
                                  "comments": comments,
@@ -313,6 +313,8 @@ def main(argv=None, *, runner=run):
                     if reporter.findings:
                         raise ValueError("Incoming text rejected")
                     for row in rows:
+                        for comment in row["comments"]:
+                            comment["body"] = comment["body"][:4000]   # shortened only after the full text passed
                         print(json.dumps(row, ensure_ascii=False))
                     return 0
                 cursor = threads["pageInfo"]["endCursor"]
@@ -373,7 +375,9 @@ def main(argv=None, *, runner=run):
                     print(result.stdout, end="")
         return 0
     except (KeyError, TypeError, OSError, ValueError, guard.GuardError, subprocess.SubprocessError):
-        print(json.dumps({"result": "BLOCK", "reason": "Repository, identity, guard or command check failed"}))
+        # A listing keeps stdout for thread lines only.
+        print(json.dumps({"result": "BLOCK", "reason": "Repository, identity, guard or command check failed"}),
+              file=sys.stderr if getattr(args, "operation", None) == "thread-list" else sys.stdout)
         return 1
 
 
