@@ -1,4 +1,9 @@
-"""Validate a frozen audio-next candidate before local deployment."""
+"""Validate a frozen product candidate before local deployment.
+
+The product's executable, runtime, models and acceptance stages come from
+`deploy-layout.json` beside this file; the installer copies it with the
+integrated gates.
+"""
 
 import argparse
 from contextlib import contextmanager
@@ -17,20 +22,45 @@ import time
 import tomllib
 
 
-CATALOG = "workers/separation/an_separation/models.toml"
 MANIFEST = "candidate.json"
 RECEIPT = "acceptance.json"
 BUNDLE = "bundle.json"
 BUNDLE_HASH = "bundle.sha256"
 RETAINED_RELEASES = 2
 LAUNCH_WORKER_HASH_MAX_BYTES = 1024 * 1024
-NATIVE_DROP_LIMIT = "CDP cannot generate a native Explorer drop"
-# Required stages emitted by tests/acceptance/run_acceptance.py.
-STAGES = frozenset("""
-    fixtures startup build_version app_logs tester_report volume import drop ime
-    playback zip_playback dpi_1.0 dpi_1.5 views listening now_playing tags
-    extraction real_extraction originals cleanup bundle_identity
-""".split())
+LAYOUT_FILE = Path(__file__).with_name("deploy-layout.json")
+
+
+def load_layout(path=LAYOUT_FILE):
+    """Read and check the product's release layout; any malformed part refuses."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    names = (data["executable"], data["runtime"]["directory"], data["runtime"]["entry"], data["models"]["directory"])
+    if data.get("schema_version") != 1 or not all(
+            isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) for name in names):
+        raise ValueError("Release layout names must be plain file or directory names")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*-", data["runtime"]["prefix"]):
+        raise ValueError("Release layout runtime prefix must end with a hyphen")
+    stages = data["acceptance"]["stages"]
+    if (not stages or not all(isinstance(stage, str) for stage in stages)
+            or data["acceptance"]["revision_stage"] not in stages
+            or not set(data["acceptance"]["allowed_unverified"]) <= set(stages)):
+        raise ValueError("Release layout acceptance stages are inconsistent")
+    return data
+
+
+LAYOUT = load_layout()
+EXECUTABLE = LAYOUT["executable"]
+RUNTIME_DIR = LAYOUT["runtime"]["directory"]
+RUNTIME_PREFIX = LAYOUT["runtime"]["prefix"]
+RUNTIME_PATTERN = re.escape(RUNTIME_PREFIX) + "[0-9a-f]{12}"
+RUNTIME_ENTRY = LAYOUT["runtime"]["entry"]
+MODELS_DIR = LAYOUT["models"]["directory"]
+CATALOG = LAYOUT["models"]["catalog"]
+# Required stages emitted by the product's acceptance run.
+STAGES = frozenset(LAYOUT["acceptance"]["stages"])
+REVISION_STAGE = LAYOUT["acceptance"]["revision_stage"]
+ALLOWED_UNVERIFIED = dict(LAYOUT["acceptance"]["allowed_unverified"])
+REQUEST_ENV = LAYOUT["environment"]["request"]
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
 
 
@@ -162,12 +192,12 @@ def verify_worker(root, sizes=None):
     manifest = load(manifest_file)
     digest = manifest["runtime_sha256"]
     require(re.fullmatch("[0-9a-f]{64}", digest), "Invalid worker runtime identity")
-    name = "worker-" + digest[:12]
+    name = RUNTIME_PREFIX + digest[:12]
     require(root.name == name and manifest["name"] == name, "Worker directory name differs from manifest")
     files = dict(tree_files(root))
     files.pop("manifest.json")
     expected = manifest["sha256"]
-    require("python.exe" in files and files.keys() == expected.keys(),
+    require(RUNTIME_ENTRY in files and files.keys() == expected.keys(),
             "Worker files or SHA-256 differ from worker manifest")
     if sizes is not None:
         require(files.keys() == sizes.keys(), "Deployment worker inventory differs")
@@ -175,7 +205,7 @@ def verify_worker(root, sizes=None):
         if sizes is not None:
             size = sizes[relative]
             require(path.stat().st_size == size, f"Worker files differ in size: {relative}")
-            if relative != "python.exe" and size > LAUNCH_WORKER_HASH_MAX_BYTES:
+            if relative != RUNTIME_ENTRY and size > LAUNCH_WORKER_HASH_MAX_BYTES:
                 continue
         require(sha(path) == expected[relative], "Worker files or SHA-256 differ from worker manifest")
     manifest_hash = sha(manifest_file)
@@ -201,11 +231,12 @@ def acceptance_record(root, manifest):
     stages = receipt["stages"]
     require(isinstance(stages, dict) and STAGES <= stages.keys(), "Acceptance stages are missing")
     for stage, record in stages.items():
-        # CDP cannot generate Explorer's native drop. Import and playback are required.
-        if stage == "drop" and record["status"] == "UNVERIFIED" and record.get("reason") == NATIVE_DROP_LIMIT:
+        # A stage the product's harness cannot drive (named with its reason in the layout) may stay UNVERIFIED.
+        if (stage in ALLOWED_UNVERIFIED and record["status"] == "UNVERIFIED"
+                and record.get("reason") == ALLOWED_UNVERIFIED[stage]):
             continue
         require(record["status"] == "PASS", f"Acceptance stage {stage} is {record['status']}")
-    revision = stages["build_version"]["details"]["revision"]
+    revision = stages[REVISION_STAGE]["details"]["revision"]
     require(re.fullmatch("[0-9a-f]{7,40}", revision)
             and manifest["source_commit"].startswith(revision),
             "Accepted build revision differs from the source commit")
@@ -213,11 +244,11 @@ def acceptance_record(root, manifest):
 
 
 def verify_executable_and_worker(root, manifest, worker_sizes=None):
-    exe = file_at(root, "audio-next.exe")
+    exe = file_at(root, EXECUTABLE)
     require(sha(exe) == manifest["exe_sha256"], "Executable SHA-256 differs from candidate record")
     worker = manifest["worker"]
-    require(re.fullmatch(r"worker-[0-9a-f]{12}", worker["name"]), "Invalid worker name")
-    runtime = root_path(root / "runtime" / worker["name"])
+    require(re.fullmatch(RUNTIME_PATTERN, worker["name"]), "Invalid worker name")
+    runtime = root_path(root / RUNTIME_DIR / worker["name"])
     require(verify_worker(runtime, worker_sizes) == worker,
             "Worker manifest SHA-256 differs from candidate record")
     return exe, runtime
@@ -225,7 +256,7 @@ def verify_executable_and_worker(root, manifest, worker_sizes=None):
 
 def verify_artifacts(root, manifest):
     exe, runtime = verify_executable_and_worker(root, manifest)
-    models = root_path(root / "models")
+    models = root_path(root / MODELS_DIR)
     verify_models(models, manifest["models"])
     return exe, runtime, models
 
@@ -260,8 +291,8 @@ def verify_bundle_directory(release, identity, source_commit, root, *, full=True
     require(full or deployment is not None, "Release needs a verified deployment record before launch")
     exe, runtime = verify_executable_and_worker(release, marker,
                                                 None if full else deployment["worker_sizes"])
-    models = root_path(release / "models")
-    expected = {BUNDLE, exe.name, "runtime", models.name}
+    models = root_path(release / MODELS_DIR)
+    expected = {BUNDLE, exe.name, RUNTIME_DIR, models.name}
     if deployment is None:
         verify_models(models, marker["models"])
     else:
@@ -423,12 +454,12 @@ def copy_file(original, target):
 
 def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
     source = root_path(source)
-    runtime = f"runtime/{manifest['worker']['name']}"
+    runtime = f"{RUNTIME_DIR}/{manifest['worker']['name']}"
     worker = load(file_at(source, f"{runtime}/manifest.json"))
-    files = ["audio-next.exe", f"{runtime}/manifest.json",
+    files = [EXECUTABLE, f"{runtime}/manifest.json",
              *(f"{runtime}/{name}" for name in worker["sha256"])]
     if store is None:
-        files.extend(f"models/{name}" for name in manifest["models"])
+        files.extend(f"{MODELS_DIR}/{name}" for name in manifest["models"])
     for name in files:
         original = file_at(source, name)
         target = staging / name
@@ -440,7 +471,7 @@ def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
     verify_executable_and_worker(staging, manifest)
     verified = set()
     for name, digest in manifest["models"].items():
-        original = file_at(source, f"models/{name}")
+        original = file_at(source, f"{MODELS_DIR}/{name}")
         asset = store / digest
         if digest not in verified:
             if os.path.lexists(asset):
@@ -456,7 +487,7 @@ def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
                 (pending / digest).replace(asset)
                 pending.rmdir()
             verified.add(digest)
-        target = staging / "models" / name
+        target = staging / MODELS_DIR / name
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.link(asset, target)
@@ -467,12 +498,12 @@ def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
 
 def write_deployment_record(release, manifest, *, shared, recover):
     marker = bundle(manifest)
-    runtime = root_path(release / "runtime" / manifest["worker"]["name"])
+    runtime = root_path(release / RUNTIME_DIR / manifest["worker"]["name"])
     marker["deployment"] = {
         "shared_models": shared,
         "recovery": recover,
         "model_sizes": {
-            name: file_at(release, f"models/{name}", shared=shared).stat().st_size
+            name: file_at(release, f"{MODELS_DIR}/{name}", shared=shared).stat().st_size
             for name in manifest["models"]
         },
         "worker_sizes": {
@@ -670,7 +701,7 @@ def check_rollback(root, identity, installation):
 
 
 def main(argv=None):
-    request = os.environ.pop("AN_DEPLOY_REQUEST", None)
+    request = os.environ.pop(REQUEST_ENV, None)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--repo", type=Path)
     actions = parser.add_mutually_exclusive_group(required=True)

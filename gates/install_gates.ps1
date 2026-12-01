@@ -2,7 +2,7 @@
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
     [string]$TrustedMain,
-    [string]$DeployRoot = $env:AN_DEPLOY_ROOT,
+    [string]$DeployRoot,
     [string]$ApprovalFile,
     [string]$Repository,
     [string]$Target = $(if ($env:LSS_DEPLOY_GATE_HOME) { $env:LSS_DEPLOY_GATE_HOME }
@@ -11,6 +11,14 @@ param(
     [string]$NormalUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
 $ErrorActionPreference = 'Stop'
+if (-not $DeployRoot) {
+    # The product's release layout names the variable that holds its deployment root.
+    $layoutPath = Join-Path $PSScriptRoot 'deploy-layout.json'
+    if (Test-Path -LiteralPath $layoutPath -PathType Leaf) {
+        $variable = (Get-Content -Raw -LiteralPath $layoutPath | ConvertFrom-Json).environment.deploy_root
+        if ($variable -cmatch '^[A-Z][A-Z0-9_]*$') { $DeployRoot = [Environment]::GetEnvironmentVariable($variable) }
+    }
+}
 if (-not $Target) { throw 'Set LSS_DEPLOY_GATE_HOME, LSS_PRIVATE_ROOT or -Target' }
 if (-not $Repository) { $Repository = Split-Path -Parent $PSScriptRoot }
 $targetPath = [IO.Path]::GetFullPath($Target)

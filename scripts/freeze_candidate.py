@@ -14,16 +14,16 @@ import deploy_gated as gate
 
 def freeze(repo, root, commit, worker, rollback):
     gate.require(re.fullmatch("[0-9a-f]{40}", commit), "Expected a full source commit")
-    gate.require(re.fullmatch(r"worker-[0-9a-f]{12}", worker), "Invalid worker name")
+    gate.require(re.fullmatch(gate.RUNTIME_PATTERN, worker), "Invalid worker name")
     gate.require(rollback is None or re.fullmatch("[0-9a-f]{64}", rollback),
                  "Expected a full rollback bundle identity")
     models = gate.required_models(repo, commit)
-    gate.verify_models(gate.root_path(root / "models"), models)
-    worker_record = gate.verify_worker(gate.root_path(root / "runtime" / worker))
+    gate.verify_models(gate.root_path(root / gate.MODELS_DIR), models)
+    worker_record = gate.verify_worker(gate.root_path(root / gate.RUNTIME_DIR / worker))
     manifest = {
         "schema": 2,
         "source_commit": commit,
-        "exe_sha256": gate.sha(gate.file_at(root, "audio-next.exe")),
+        "exe_sha256": gate.sha(gate.file_at(root, gate.EXECUTABLE)),
         "worker": worker_record,
         "models": models,
         "acceptance": {"path": gate.RECEIPT, "result": "PENDING"},

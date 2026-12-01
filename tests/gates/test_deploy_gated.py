@@ -92,7 +92,7 @@ def approve(repo, root, installation):
     identity = gate.bundle_id(manifest)
     stages = {name: {"status": "PASS"} for name in sorted(gate.STAGES)}
     stages["build_version"]["details"] = {"revision": COMMIT[:7]}
-    stages["drop"] = {"status": "UNVERIFIED", "reason": gate.NATIVE_DROP_LIMIT}
+    stages["drop"] = {"status": "UNVERIFIED", "reason": gate.ALLOWED_UNVERIFIED["drop"]}
     write_json(root / gate.RECEIPT, {
         "bundle_id": identity, "exe_sha256": manifest["exe_sha256"],
         "complete": True, "exitCode": 0, "stages": stages,
@@ -626,6 +626,7 @@ def test_powershell_deploy_blocks_changed_bundle_and_rolls_back(candidate, tmp_p
     home = private / "bin"
     home.mkdir(parents=True)
     shutil.copyfile(ROOT / "gates/deploy_gated.py", home / "gate.py")
+    shutil.copyfile(ROOT / "gates/deploy-layout.json", home / "deploy-layout.json")
     installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
     protected = home / "gates-manifest.json"
     write_json(protected, installation)
@@ -735,3 +736,27 @@ raise SystemExit(gate.main())
     assert gate.verify_release(deployed, second_id).is_file()
     (first_release / "models/model.bin").write_bytes(b"changed after selection")
     assert "Model files" in invoke("-Launch", "-CheckOnly", expected="BLOCK")["reason"]
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda d: d.update(executable="../x.exe"), "plain file or directory names"),
+    (lambda d: d["runtime"].update(directory="a/b"), "plain file or directory names"),
+    (lambda d: d["runtime"].update(prefix="worker"), "end with a hyphen"),
+    (lambda d: d["acceptance"].update(revision_stage="missing"), "inconsistent"),
+    (lambda d: d["acceptance"]["allowed_unverified"].update(other="x"), "inconsistent"),
+    (lambda d: d.update(schema_version=2), "plain file or directory names"),
+])
+def test_release_layout_refuses_unsafe_or_inconsistent_values(tmp_path, change, message):
+    data = json.loads((ROOT / "gates/deploy-layout.json").read_text(encoding="utf-8"))
+    change(data)
+    path = tmp_path / "deploy-layout.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        gate.load_layout(path)
+
+
+def test_release_layout_matches_the_acceptance_harness():
+    source = (ROOT / "tests/acceptance/run_acceptance.py").read_text(encoding="utf-8")
+    # Stage names are partly built at run time (dpi_<scale>), so only the fixed reason is compared.
+    assert gate.ALLOWED_UNVERIFIED["drop"] in source
+    assert f'"{gate.REVISION_STAGE}"' in source
