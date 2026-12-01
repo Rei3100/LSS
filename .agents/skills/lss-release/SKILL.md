@@ -14,10 +14,10 @@ Locate the task's existing handoff, candidate hashes, verdict and acceptance rec
 | Evidence for the requested artifact | Next action |
 |---|---|
 | No package for the intended integrated commit | Build that exact commit with the Tauri build and `scripts/build_worker_runtime.ps1`, hidden, following the runbook |
-| Built package, no valid freeze | Record the executable and runtime hashes, the required model identities and the rollback target |
-| Frozen bytes and manifest, missing packaged receipts | Run the relevant builder checks on isolated copies/state clones |
+| Built package, no valid freeze | Run `scripts/freeze_candidate.py` to record the EXE, worker, required model files and retained rollback version |
+| Frozen bytes and manifest, missing packaged receipts | Run packaged acceptance on isolated copies of the frozen files, then attach its EXE-bound receipt with `--record-acceptance` |
 | Builder checks complete, no independent verdict for these bytes | Hand off the frozen identity and changed surfaces to a distinct verifier |
-| Independent PASS for these bytes and supported scope | Proceed to the authorized deployment stage with rollback retained |
+| Independent PASS for these bytes and supported scope | Run the installed `deploy-gated.cmd --check-only`, then use the same gate for authorized deployment |
 | Candidate already installed with identity established | Complete only missing installed-path acceptance and release records |
 | FAIL, HOLD or contradictory identities | Resolve the concrete blocker; preserve the prior known-good release |
 
@@ -27,4 +27,4 @@ Reuse a receipt only when artifact identity, relevant inputs/state, check scope 
 
 The request and existing conversation determine permission to deploy, rollback, finalize or remove anything. A skill invocation or an independent PASS grants no new permission. Carry authorized preparation through to a concrete candidate before requesting any missing deployment authorization; do not ask again for authorization already given.
 
-Run installed checks through the existing hidden/isolated Product-path harnesses. Preserve mutable user state and known-good rollback. Record the source commit, EXE/package hashes, verifier verdict, installed receipt, supported/unknown scope and rollback pointer in the existing release Evidence and release record; update the affected current/validation facts in the same commit. Stop when the requested stage is achieved or its concrete blocker is recorded, not at a newly invented certification stage.
+Run installed checks through the existing hidden/isolated Product-path harnesses. Preserve mutable user state and known-good rollback. Record the source commit, EXE/package hashes, verifier verdict, installed receipt, supported/unknown scope and rollback pointer in the existing release Evidence and release record; update the affected current/validation facts in the same commit. For authorized rollback, use the runbook command with the recorded retained version. Stop when the requested stage is achieved or its concrete blocker is recorded, not at a newly invented certification stage.

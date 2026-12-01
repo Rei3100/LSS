@@ -123,8 +123,8 @@ nor reads global profiles, sandbox logs or credentials. It never prints environm
 values. Runtime hook injection, ACLs, trust, real sandbox enforcement, state guard
 behavior and GitHub administrative facts remain `UNKNOWN` pending their own checks.
 
-The installer writes `bin/gates-manifest.json` under `LSS_PRIVATE_ROOT` with
-`schema_version: 1` and a `files` array of `path`, `source_blob` and `sha256`.
+By default the installer writes `bin/gates-manifest.json` under `LSS_PRIVATE_ROOT` with
+`schema_version: 2` and a `files` array of `path`, `source_blob` and `sha256`.
 Every listed file is checked against its installed hash and
 `origin/main:gates/<path>` when available. For `lss-gh.cmd` and `deploy-gated.cmd`,
 the upstream comparison substitutes `__LSS_GATE_PYTHON__` with the manifest's

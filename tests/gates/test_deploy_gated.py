@@ -1,0 +1,548 @@
+"""Exercise the freeze and deployment gate with synthetic local artifacts."""
+
+import importlib.util
+import json
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+COMMIT = "a" * 40
+TIP = "b" * 40
+WORKER_DIGEST = "c" * 64
+WORKER = "worker-" + WORKER_DIGEST[:12]
+
+spec = importlib.util.spec_from_file_location("freeze_candidate", ROOT / "scripts/freeze_candidate.py")
+freeze = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(freeze)
+gate = freeze.gate
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.fixture
+def candidate(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    root = tmp_path / "candidate with spaces"
+    worker = root / "runtime" / WORKER
+    worker.mkdir(parents=True)
+    models = root / "models"
+    models.mkdir()
+    exe = root / "audio-next.exe"
+    exe.write_bytes(b"synthetic application")
+    python = worker / "python.exe"
+    python.write_bytes(b"synthetic runtime")
+    write_json(worker / "manifest.json", {
+        "name": WORKER, "runtime_sha256": WORKER_DIGEST,
+        "sha256": {"python.exe": gate.sha(python)},
+    })
+    for name in ("model.bin", "config.yaml", "tokenizer.json"):
+        (models / name).write_bytes(name.encode())
+    catalog = f'''
+[models.fake]
+path = "model.bin"
+sha256 = "{gate.sha(models / 'model.bin')}"
+config = {{ path = "config.yaml", sha256 = "{gate.sha(models / 'config.yaml')}" }}
+assets = {{ tokenizer = {{ path = "tokenizer.json", sha256 = "{gate.sha(models / 'tokenizer.json')}" }} }}
+'''
+    commands = []
+
+    def git(path, *args):
+        assert path == repo
+        commands.append(args)
+        if args == ("merge-base", "--is-ancestor", COMMIT, TIP):
+            return b""
+        if args == ("rev-parse", "--path-format=absolute", "--git-common-dir"):
+            return str(repo).encode()
+        if args[0] == "rev-parse" and args[1] == "--verify":
+            return args[2].split("^", 1)[0].encode()
+        if args == ("show", f"{COMMIT}:{gate.CATALOG}"):
+            return catalog.encode()
+        pytest.fail(f"Unexpected git command: {args}")
+
+    monkeypatch.setattr(gate, "git", git)
+    deploy_root = tmp_path / "deployment"
+    deploy_root.mkdir()
+    home = tmp_path / "gate"
+    home.mkdir()
+    monkeypatch.setattr(gate, "__file__", str(home / "deploy_gated.py"))
+    installation = {
+        "schema_version": 2, "source_commit": TIP, "repository_git_dir": str(repo),
+        "deploy_root": str(deploy_root), "approved_receipts": {},
+    }
+    freeze.freeze(repo, root, COMMIT, WORKER, None)
+    approve(repo, root, installation)
+    write_json(home / "gates-manifest.json", installation)
+    capsys.readouterr()
+    return repo, root, deploy_root, commands
+
+
+def approve(repo, root, installation):
+    manifest = gate.load(root / gate.MANIFEST)
+    identity = gate.bundle_id(manifest)
+    stages = {name: {"status": "PASS"} for name in sorted(gate.STAGES)}
+    stages["build_version"]["details"] = {"revision": COMMIT[:7]}
+    stages["drop"] = {"status": "UNVERIFIED", "reason": gate.NATIVE_DROP_LIMIT}
+    write_json(root / gate.RECEIPT, {
+        "bundle_id": identity, "exe_sha256": manifest["exe_sha256"],
+        "complete": True, "exitCode": 0, "stages": stages,
+    })
+    freeze.record_acceptance(repo, root)
+    installation["approved_receipts"][identity] = {
+        "source_commit": COMMIT, "acceptance_sha256": gate.sha(root / gate.RECEIPT),
+        "independent_review": True,
+    }
+    return identity
+
+
+def run(candidate, *args):
+    repo, root, _, _ = candidate
+    return gate.main(["--installed", "--repo", str(repo), "--candidate", str(root), *args])
+
+
+def next_candidate(candidate, tmp_path, name):
+    repo, source, deployed, commands = candidate
+    root = tmp_path / name
+    shutil.copytree(source, root, ignore=shutil.ignore_patterns(gate.MANIFEST, gate.RECEIPT))
+    (root / "audio-next.exe").write_bytes(name.encode())
+    installation_path = Path(gate.__file__).with_name("gates-manifest.json")
+    installation = gate.load(installation_path)
+    freeze.freeze(repo, root, COMMIT, WORKER, gate.current(deployed))
+    identity = approve(repo, root, installation)
+    write_json(installation_path, installation)
+    return (repo, root, deployed, commands), identity
+
+
+def test_launch_does_not_read_models(candidate, monkeypatch):
+    assert run(candidate) == 0
+    original = Path.open
+
+    def no_model_reads(path, *args, **kwargs):
+        assert "models" not in path.parts
+        return original(path, *args, **kwargs)
+
+    def launch(command, *, cwd):
+        assert Path(command[0]) == cwd / "audio-next.exe"
+        return launched.append(command)
+
+    launched = []
+    monkeypatch.setattr(Path, "open", no_model_reads)
+    monkeypatch.setattr(gate.subprocess, "Popen", launch)
+    assert gate.main(["--installed", "--launch"]) == 0
+    assert len(launched) == 1
+
+
+def test_rollback_hashes_model_even_when_launch_accepts_its_size(candidate, capsys):
+    assert run(candidate) == 0
+    root = candidate[2]
+    identity = gate.current(root)
+    model = root / "releases" / identity / "models" / "model.bin"
+    model.write_bytes(b"x" * model.stat().st_size)
+    assert gate.main(["--installed", "--launch", "--check-only"]) == 0
+    capsys.readouterr()
+    assert gate.main(["--installed", "--rollback", identity]) == 1
+    assert "SHA-256" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_launch_detects_changed_deployment_record(candidate, capsys):
+    assert run(candidate) == 0
+    root = candidate[2]
+    marker = root / "releases" / gate.current(root) / gate.BUNDLE
+    record = gate.load(marker)
+    record["deployment"]["recovery"] = True
+    write_json(marker, record)
+    capsys.readouterr()
+    assert gate.main(["--installed", "--launch", "--check-only"]) == 1
+    assert "Deployment record SHA-256" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_unavailable_hard_links_block_before_selection(candidate, monkeypatch, capsys):
+    def unsupported(*args):
+        raise OSError("unsupported")
+
+    monkeypatch.setattr(gate.os, "link", unsupported)
+    assert run(candidate) == 1
+    assert gate.current(candidate[2]) is None
+    assert "must support model hard links" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_deploy_reuses_shared_models_without_copying(candidate, monkeypatch, tmp_path):
+    assert run(candidate) == 0
+    deployed = candidate[2]
+    first = gate.current(deployed)
+    second, second_id = next_candidate(candidate, tmp_path, "second")
+    original = gate.copy_file
+
+    def reject_model_copy(source, target):
+        assert "models" not in source.parts
+        original(source, target)
+
+    monkeypatch.setattr(gate, "copy_file", reject_model_copy)
+    assert run(second) == 0
+    manifest = gate.load(second[1] / gate.MANIFEST)
+    assert {path.name for path in (deployed / "models").iterdir()} == set(manifest["models"].values())
+    for name, digest in manifest["models"].items():
+        for identity in (first, second_id):
+            assert (deployed / "releases" / identity / "models" / name).samefile(
+                deployed / "models" / digest)
+
+
+def test_deploy_and_rollback_prune_unretained_files(candidate, tmp_path):
+    assert run(candidate) == 0
+    deployed = candidate[2]
+    first = gate.current(deployed)
+    second, second_id = next_candidate(candidate, tmp_path, "second")
+    assert run(second) == 0
+    third, third_id = next_candidate(candidate, tmp_path, "third")
+    releases = deployed / "releases"
+    store = deployed / "models"
+
+    def make_leftovers():
+        orphan = store / ("0" * 64)
+        orphan.write_bytes(b"orphaned asset")
+        for parent in (store, releases):
+            pending = parent / ".pending-interrupted"
+            pending.mkdir()
+            (pending / "partial").write_bytes(b"partial")
+        return orphan
+
+    orphan = make_leftovers()
+    assert run(third) == 0
+    assert not (releases / first).exists()
+    assert not orphan.exists()
+    assert {path.name for path in releases.iterdir()} == {second_id, third_id}
+    assert not list(store.glob(".pending-*"))
+    orphan = make_leftovers()
+    assert gate.main(["--installed", "--rollback", second_id]) == 0
+    assert gate.current(deployed) == second_id
+    assert not orphan.exists()
+    assert not list(store.glob(".pending-*"))
+    assert {path.name for path in releases.iterdir()} == {second_id, third_id}
+
+
+def test_retention_does_not_follow_pending_directory_link(candidate, tmp_path, capsys):
+    root = candidate[2]
+    releases = root / "releases"
+    releases.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "keep"
+    sentinel.write_bytes(b"outside deployment")
+    pending = releases / ".pending-link"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(pending))
+    else:
+        pending.symlink_to(outside, target_is_directory=True)
+    stale = releases / ".pending-stale"
+    stale.mkdir()
+    assert run(candidate) == 0
+    assert "reparse point" in json.loads(capsys.readouterr().out)["retention_warning"]
+    assert sentinel.read_bytes() == b"outside deployment"
+    assert not stale.exists()
+
+
+def test_recover_replaces_corrupt_current_and_repairs_shared_model(candidate, tmp_path, capsys):
+    assert run(candidate) == 0
+    _, source, deployed, _ = candidate
+    first = gate.current(deployed)
+    second, second_id = next_candidate(candidate, tmp_path, "second")
+    digest = gate.load(source / gate.MANIFEST)["models"]["model.bin"]
+    asset = deployed / "models" / digest
+    asset.write_bytes(b"corrupted")
+    assert run(second) == 1
+    assert gate.current(deployed) == first
+    assert run(second, "--recover", "--check-only") == 0
+    capsys.readouterr()
+    assert run(second, "--recover") == 0
+    assert json.loads(capsys.readouterr().out)["deployment"] == "RECOVERED"
+    assert gate.current(deployed) == second_id
+    release = deployed / "releases" / second_id
+    assert gate.load(release / gate.BUNDLE)["deployment"]["recovery"] is True
+    assert gate.sha(asset) == digest
+    assert not (release.parent / first).exists()
+    assert gate.main(["--installed", "--launch", "--check-only"]) == 0
+
+
+def test_check_only_is_read_only_and_success_switches_once(candidate, capsys):
+    _, root, deploy_root, commands = candidate
+    manifest = gate.load(root / gate.MANIFEST)
+    identity = gate.bundle_id(manifest)
+    assert set(manifest["models"]) == {"model.bin", "config.yaml", "tokenizer.json"}
+    before = gate.tree_hashes(root)
+    capsys.readouterr()
+    assert run(candidate, "--check-only") == 0
+    assert json.loads(capsys.readouterr().out) == {"result": "PASS", "bundle_id": identity}
+    assert not list(deploy_root.iterdir())
+    assert gate.tree_hashes(root) == before
+    assert ("merge-base", "--is-ancestor", COMMIT, TIP) in commands
+    assert run(candidate) == 0
+    assert json.loads(capsys.readouterr().out)["deployment"] == "INSTALLED"
+    assert gate.current(deploy_root) == identity
+    assert gate.verify_release(deploy_root, identity).is_file()
+
+
+@pytest.mark.parametrize("relative, reason", [
+    ("audio-next.exe", "Executable SHA-256"),
+    (f"runtime/{WORKER}/python.exe", "Worker files or SHA-256"),
+    (f"runtime/{WORKER}/manifest.json", "Worker manifest SHA-256"),
+    ("models/model.bin", "Model files or SHA-256"),
+    ("models/config.yaml", "Model files or SHA-256"),
+    ("models/tokenizer.json", "Model files or SHA-256"),
+    (gate.RECEIPT, "Acceptance receipt differs"),
+])
+def test_changed_artifact_blocks_install(candidate, capsys, relative, reason):
+    _, root, _, _ = candidate
+    path = root / relative
+    with path.open("ab") as stream:
+        stream.write(b" ")
+    assert run(candidate) == 1
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["result"] == "BLOCK"
+    assert reason in verdict["reason"]
+
+
+@pytest.mark.parametrize("relative", [gate.MANIFEST, gate.RECEIPT, "audio-next.exe",
+                                      f"runtime/{WORKER}/manifest.json", "models/model.bin"])
+def test_missing_file_blocks(candidate, capsys, relative):
+    _, root, _, _ = candidate
+    (root / relative).unlink()
+    assert run(candidate, "--check-only") == 1
+    assert json.loads(capsys.readouterr().out)["reason"]
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"exe_sha256": "0" * 64}, "Acceptance EXE SHA-256"),
+    ({"complete": False}, "did not complete"),
+    ({"exitCode": 1}, "failed"),
+    ({"stages": {}}, "stages are missing"),
+])
+def test_invalid_acceptance_summary(candidate, capsys, change, reason):
+    _, root, _, _ = candidate
+    receipt = root / gate.RECEIPT
+    write_json(receipt, gate.load(receipt) | change)
+    assert run(candidate, "--check-only") == 1
+    assert reason in json.loads(capsys.readouterr().out)["reason"]
+
+
+@pytest.mark.parametrize("status, reason, expected", [
+    ("FAIL", "Playback failed", "is FAIL"),
+    ("UNVERIFIED", "", "is UNVERIFIED"),
+    ("UNVERIFIED", "Stage interrupted", "is UNVERIFIED"),
+])
+def test_failed_or_unexplained_stage_blocks(candidate, capsys, status, reason, expected):
+    _, root, _, _ = candidate
+    receipt = root / gate.RECEIPT
+    data = gate.load(receipt)
+    data["stages"]["playback"] = {"status": status, "reason": reason}
+    write_json(receipt, data)
+    assert run(candidate, "--check-only") == 1
+    assert expected in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_commit_outside_recorded_main_blocks(candidate, monkeypatch, capsys):
+    original = gate.git
+
+    def git(repo, *args):
+        if args[0] == "merge-base":
+            raise subprocess.CalledProcessError(1, args)
+        return original(repo, *args)
+
+    monkeypatch.setattr(gate, "git", git)
+    assert run(candidate, "--check-only") == 1
+    assert "ancestor of the recorded main" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_candidate_cannot_replace_catalog_or_reference_external_acceptance(candidate, capsys):
+    _, root, _, _ = candidate
+    path = root / gate.MANIFEST
+    original = gate.load(path)
+    write_json(path, original | {"models": {}})
+    assert run(candidate, "--check-only") == 1
+    assert "source catalog" in json.loads(capsys.readouterr().out)["reason"]
+    original["acceptance"]["path"] = "../outside.json"
+    write_json(path, original)
+    assert run(candidate, "--check-only") == 1
+    assert "Acceptance receipt differs" in json.loads(capsys.readouterr().out)["reason"]
+
+
+@pytest.mark.parametrize("name", ["audio-next.exe", "models/model.bin"])
+def test_candidate_rejects_external_hardlink(candidate, tmp_path, capsys, name):
+    _, root, _, _ = candidate
+    path = root / name
+    outside = tmp_path / "external"
+    path.replace(outside)
+    path.hardlink_to(outside)
+    assert run(candidate, "--check-only") == 1
+    assert "independent file" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_candidate_junction_rejected(candidate, tmp_path, capsys):
+    _, root, _, _ = candidate
+    models = root / "models"
+    outside = models.replace(tmp_path / "external-models")
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(models))
+    else:
+        models.symlink_to(outside, target_is_directory=True)
+    assert run(candidate, "--check-only") == 1
+    assert "reparse point" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_installed_gate_binds_checkout(candidate, capsys):
+    path = Path(gate.__file__).with_name("gates-manifest.json")
+    installation = gate.load(path)
+    installation["repository_git_dir"] = str(path.parent)
+    write_json(path, installation)
+    assert run(candidate, "--check-only") == 1
+    assert "does not belong" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_unrecorded_acceptance_cannot_deploy(candidate, capsys):
+    _, root, _, _ = candidate
+    path = root / gate.MANIFEST
+    manifest = gate.load(path)
+    manifest["acceptance"] = {"path": gate.RECEIPT, "result": "PENDING"}
+    write_json(path, manifest)
+    assert run(candidate, "--check-only") == 1
+    assert "Acceptance receipt differs" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_prepare_acceptance_uses_the_same_bundle_layout(candidate, tmp_path, capsys):
+    _, root, _, _ = candidate
+    manifest = gate.load(root / gate.MANIFEST)
+    manifest["acceptance"] = {"path": gate.RECEIPT, "result": "PENDING"}
+    write_json(root / gate.MANIFEST, manifest)
+    destination = tmp_path / "acceptance"
+    destination.mkdir()
+    freeze.prepare_acceptance(root, destination)
+    exe = gate.verify_release(destination, gate.bundle_id(manifest))
+    assert capsys.readouterr().out.strip() == str(exe)
+    assert not (exe.parent / gate.RECEIPT).exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows deployment entry point")
+def test_powershell_deploy_blocks_changed_bundle_and_rolls_back(candidate, tmp_path, capsys):
+    repo, first, deployed, _ = candidate
+    private = tmp_path / "private gates"
+    home = private / "bin"
+    home.mkdir(parents=True)
+    shutil.copyfile(ROOT / "gates/deploy_gated.py", home / "gate.py")
+    installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
+    protected = home / "gates-manifest.json"
+    write_json(protected, installation)
+    catalog = gate.git(repo, "show", f"{COMMIT}:{gate.CATALOG}")
+    # Replace only Git responses and inject faults at the copy and pointer boundaries.
+    # The real CMD, PowerShell, gate and filesystem operations run in the child.
+    (home / "deploy_gated.py").write_text(f"""
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).parent))
+import gate
+
+def git(repo, *args):
+    if args[0] == "show":
+        return {catalog!r}
+    if args[0] == "merge-base":
+        assert args[2:] == ({COMMIT!r}, {TIP!r})
+        return b""
+    if args[1] == "--verify":
+        return args[2].split("^")[0].encode()
+    return str(repo).encode()
+
+gate.git = git
+fault = os.environ.get("TEST_FAULT")
+if fault == "swap":
+    copy = gate.copy_artifacts
+    def changed(source, staging, manifest, **kwargs):
+        (source / "runtime" / manifest["worker"]["name"] / "python.exe").write_bytes(b"changed")
+        copy(source, staging, manifest, **kwargs)
+    gate.copy_artifacts = changed
+elif fault == "switch":
+    switch = gate.switch
+    def denied(root, identity):
+        # A normal Windows file handle denies replacement until it is closed.
+        with (root / "current.txt").open("rb"):
+            switch(root, identity)
+    gate.switch = denied
+raise SystemExit(gate.main())
+""", encoding="utf-8")
+    launcher = home / "deploy-gated.cmd"
+    launcher.write_text((ROOT / "gates/deploy-gated.cmd").read_text().replace(
+        "__LSS_GATE_PYTHON__", sys.executable), encoding="utf-8")
+    shell = shutil.which("powershell")
+    script = ROOT / "scripts/deploy_local.ps1"
+
+    def invoke(*arguments, fault="", expected="PASS"):
+        env = dict(os.environ, LSS_DEPLOY_GATE_HOME=str(home), TEST_FAULT=fault)
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script), *arguments],
+                                env=env, capture_output=True, timeout=30,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        assert result.returncode == int(expected == "BLOCK"), (result.stdout, result.stderr)
+        verdict = json.loads(result.stdout)
+        assert verdict["result"] == expected
+        return verdict
+
+    def install(root, **kwargs):
+        return invoke("-Candidate", str(root), "-Repository", str(repo), **kwargs)
+
+    first_id = install(first)["bundle_id"]
+    first_release = deployed / "releases" / first_id
+    def release_hashes(release):
+        return {name: gate.sha(path) for name, path in gate.tree_files(release, shared=True)}
+
+    original = release_hashes(first_release)
+    second = tmp_path / "next & candidate"
+    shutil.copytree(first, second, ignore=shutil.ignore_patterns(gate.MANIFEST, gate.RECEIPT))
+    (second / "audio-next.exe").write_bytes(b"next executable")
+    next_worker_digest = "d" * 64
+    next_worker = "worker-" + next_worker_digest[:12]
+    runtime = (second / "runtime" / WORKER).rename(second / "runtime" / next_worker)
+    python = runtime / "python.exe"
+    python.write_bytes(b"next worker")
+    worker_manifest = runtime / "manifest.json"
+    worker_record = gate.load(worker_manifest)
+    worker_record.update(name=next_worker, runtime_sha256=next_worker_digest)
+    worker_record["sha256"]["python.exe"] = gate.sha(python)
+    write_json(worker_manifest, worker_record)
+    freeze.freeze(repo, second, COMMIT, next_worker, first_id)
+    frozen = gate.load(second / gate.MANIFEST)
+    second_id = approve(repo, second, installation)
+    capsys.readouterr()
+
+    assert "protected" in install(second, expected="BLOCK")["reason"]
+    write_json(protected, installation)
+    receipt = (second / gate.RECEIPT).read_bytes()
+    shutil.copyfile(first / gate.RECEIPT, second / gate.RECEIPT)
+    assert "Acceptance bundle differs" in install(second, expected="BLOCK")["reason"]
+    (second / gate.RECEIPT).write_bytes(receipt)
+    assert "Worker files" in install(second, fault="swap", expected="BLOCK")["reason"]
+    assert not (deployed / "releases" / second_id).exists()
+    python.write_bytes(b"next worker")
+    assert "WinError" in install(second, fault="switch", expected="BLOCK")["reason"]
+    assert gate.current(deployed) == first_id
+    assert release_hashes(first_release) == original
+    assert gate.bundle_id(frozen) == second_id
+    assert install(second)["bundle_id"] == second_id
+    assert gate.current(deployed) == second_id
+    assert invoke("-Launch", "-CheckOnly")["bundle_id"] == second_id
+
+    rollback = invoke("-Rollback", first_id)
+    assert rollback["result"] == "PASS"
+    assert gate.current(deployed) == first_id
+    assert invoke("-Launch", "-Diagnostic", "-CheckOnly")["bundle_id"] == first_id
+    assert release_hashes(first_release) == original
+    assert gate.verify_release(deployed, first_id) == first_release / "audio-next.exe"
+    assert gate.verify_release(deployed, second_id).is_file()
+    (first_release / "models/model.bin").write_bytes(b"changed after selection")
+    assert "Model files" in invoke("-Launch", "-CheckOnly", expected="BLOCK")["reason"]

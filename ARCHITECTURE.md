@@ -81,5 +81,5 @@ in place. The extraction request and response carry the worker protocol version.
 
 - The public guard checks publication candidates. CI classifies changes against the base policy, runs the required checks and reports one required `result`. Review receipts are bound to the reviewed revision and the B/C diff.
 - The application catalogue, derived audio and WebView2 data live in product state. Development records use `LSS_DEV_STATE`. Test fixtures use temporary paths and subprocesses receive explicit isolated roots. See `docs/dev/DATA_LIFECYCLE.md`.
-- Local deployment stages versioned executables and worker runtimes under `AN_DEPLOY_ROOT`. The release decision checks the exact executable, runtime, model requirements and rollback target. `scripts/deploy_local.ps1` switches the shortcut and current marker after staging.
+- Local deployment stores the executable, worker and models together under a bundle identity. The protected gate verifies the integrated source, the accepted bundle and the rollback target before atomically replacing the current pointer. Both launch shortcuts read that pointer, and running processes use their own bundle.
 - The separation worker and development jobs use the same named Windows GPU mutex. Run a worker that acquires its own lease directly.

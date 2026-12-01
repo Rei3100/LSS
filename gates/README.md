@@ -55,11 +55,17 @@ an ancestor followed only by class-A changes. The same account can post the
 record: this is an omission check, not forgery resistance. Bot mode retains the
 bot identity/completion and independent Claude record requirements in `CI.md`.
 
-Deployment retains the seven receipt conditions. Immediately before launching
-checkout code, `deploy()` additionally requires HEAD and `origin/main` to equal
-the candidate source commit and `git status --porcelain --untracked-files=all`
-to be empty. Package roots and children with symlink or Windows reparse-point
-attributes, including Python 3.11 junctions, cannot pass the frozen-package check.
+## Deployment gate
+
+The installed `deploy-gated.cmd --repo <checkout> --candidate <directory> --check-only`
+checks the integrated source against the protected main commit and returns a JSON
+verdict. Omitting `--check-only` copies and verifies the approved executable,
+worker and models before selecting them together. Rollback selects a retained,
+approved bundle.
+
+Follow [Prepare a local release](../docs/dev/DATA_LIFECYCLE.md#prepare-a-local-release)
+for installation and the acceptance, launch and rollback commands.
+
 ref 削除は内容送信がないため検査対象外。
 
 stdout は JSON 1件、stderr は件数・対象 OID・許可リスト digest の要約。

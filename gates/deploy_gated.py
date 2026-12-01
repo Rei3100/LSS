@@ -1,50 +1,40 @@
-"""Evaluate release evidence and launch prerequisites before deployment."""
-from __future__ import annotations
+"""Validate a frozen audio-next candidate before local deployment."""
 
 import argparse
-from dataclasses import dataclass
-from functools import cache
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import sys
-import time
-
-CONDITIONS = ("integrated_main", "frozen_candidate", "packaged_acceptance",
-              "independent_verification", "answer_key_non_regression",
-              "rollback_ready", "machine_idle", "checkout_head", "checkout_clean",
-              "deploy_base", "deploy_log", "launch_receipt", "pwsh")
-INTEGRATED_MAIN_ARGS = ("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
-CHECKOUT_STATUS_ARGS = ("status", "--porcelain", "--untracked-files=all")
-CHECK_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
+import tempfile
+import tomllib
 
 
-class InvalidField(ValueError):
-    pass
+CATALOG = "workers/separation/an_separation/models.toml"
+MANIFEST = "candidate.json"
+RECEIPT = "acceptance.json"
+BUNDLE = "bundle.json"
+BUNDLE_HASH = "bundle.sha256"
+RETAINED_RELEASES = 2
+LAUNCH_WORKER_HASH_MAX_BYTES = 1024 * 1024
+NATIVE_DROP_LIMIT = "CDP cannot generate a native Explorer drop"
+# Required stages emitted by tests/acceptance/run_acceptance.py.
+STAGES = frozenset("""
+    fixtures startup build_version app_logs tester_report volume import drop ime
+    playback zip_playback dpi_1.0 dpi_1.5 views listening now_playing tags
+    extraction real_extraction originals cleanup bundle_identity
+""".split())
+ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
 
 
-@dataclass(frozen=True)
-class LaunchPlan:
-    repo: Path
-    manifest_path: Path
-    manifest_digest: str
-    source_commit: str
-    package_dir: Path
-    deploy_base: Path
-    pwsh: Path
-
-
-def field(item, key, expected=(str,), *, absolute=False):
-    value = item[key]
-    if type(value) not in expected:
-        raise InvalidField(f"{key} has the wrong type")
-    if absolute and ("\0" in value or not Path(value).is_absolute()):
-        raise InvalidField(f"{key} must be an absolute path")
-    return value
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
 
 
 def sha(path):
@@ -52,336 +42,581 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def receipt_object(text):
-    item = json.loads(text)
-    if not isinstance(item, dict):
-        raise ValueError("Expected a receipt object")
-    return item
+def plain(path):
+    info = path.lstat()
+    require(not stat.S_ISLNK(info.st_mode) and
+            not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            f"Link or reparse point: {path}")
+    return info
+
+
+def root_path(path):
+    path = Path(os.path.abspath(path))
+    for part in (*reversed(path.parents), path):
+        require(stat.S_ISDIR(plain(part).st_mode), f"Expected directory: {part}")
+    return path
+
+
+def file_at(root, relative, *, shared=False):
+    require(isinstance(relative, str), "Expected a relative file path")
+    parts = relative.split("/")
+    require(all(part and part not in {".", ".."} and not part.endswith((".", " "))
+                and not any(char in part for char in '\\:<>"|?*')
+                and not any(ord(char) < 32 for char in part)
+                for part in parts), f"Unsafe relative path: {relative!r}")
+    path = root
+    for part in parts[:-1]:
+        path /= part
+        require(stat.S_ISDIR(plain(path).st_mode), f"Expected directory: {path}")
+    path /= parts[-1]
+    info = plain(path)
+    require(stat.S_ISREG(info.st_mode) and (shared or info.st_nlink == 1),
+            f"Expected regular {'shared' if shared else 'independent'} file: {path}")
+    return path
 
 
 def load(path):
-    return receipt_object(Path(path).read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def tree_files(root, *, shared=False):
+    pending = [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            mode = plain(path).st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            else:
+                name = path.relative_to(root).as_posix()
+                yield name, file_at(root, name, shared=shared)
+
+
+def tree_hashes(root):
+    return {name: sha(path) for name, path in tree_files(root)}
+
+
+def executable_on_path(name):
+    return next((found for item in os.get_exec_path() if Path(item).is_absolute()
+                 if (found := shutil.which(str(Path(item) / name)))), None)
 
 
 def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], check=True,
-                          capture_output=True, text=True, timeout=30).stdout.strip()
+    program = executable_on_path("git.exe" if os.name == "nt" else "git")
+    require(program, "Git was not found on PATH")
+    redirects = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_SHALLOW_FILE"}
+    environment = {name: value for name, value in os.environ.items() if name.upper() not in redirects}
+    environment.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_GRAFT_FILE=os.devnull)
+    return subprocess.run([program, "--no-replace-objects", "-C", str(repo), *args],
+                          env=environment, check=True, capture_output=True, timeout=30).stdout
 
 
-def link_like(path):
-    info = path.lstat()
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+def installed_source(repo, installation):
+    expected = Path(installation["repository_git_dir"])
+    require(expected.is_absolute(), "Installed gate has no absolute Git directory")
+    actual = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                  .decode("utf-8").strip())
+    require(actual.resolve(strict=True) == expected.resolve(strict=True),
+            "Checkout does not belong to the repository configured by the gate installer")
+    return installation["source_commit"]
 
 
-def has_reparse_ancestor(path):
-    return any(link_like(entry) for entry in (path, *path.parents))
-
-
-def path_entry_exists(path):
+def integrated_commit(repo, commit, trusted_main):
+    for oid in (commit, trusted_main):
+        require(isinstance(oid, str) and re.fullmatch("[0-9a-f]{40}", oid),
+                "Expected a full source commit")
+        require(git(repo, "rev-parse", "--verify", f"{oid}^{{commit}}").decode().strip() == oid,
+                "Source identity must be a commit")
     try:
-        path.lstat()
-    except FileNotFoundError:
-        return False
-    return True
+        git(repo, "merge-base", "--is-ancestor", commit, trusted_main)
+    except subprocess.CalledProcessError as error:
+        raise ValueError("Source commit must be an ancestor of the recorded main commit") from error
 
 
-def path_contains(parent, child):
-    # PowerShell compares entire path components without regard to case.
-    parent_prefix = os.path.normpath(parent).rstrip(os.sep) + os.sep
-    child_prefix = os.path.normpath(child).rstrip(os.sep) + os.sep
-    return child_prefix[:len(parent_prefix)].casefold() == parent_prefix.casefold()
-
-
-def require_safe_recovery(journal_path, managed):
-    previous = managed["previous"]
-    if not path_entry_exists(journal_path):
-        if path_entry_exists(previous):
-            raise InvalidField(".LSS.previous exists without a deployment journal")
-        return
-
-    try:
-        if link_like(journal_path) or not journal_path.is_file():
-            raise ValueError("Expected a regular journal file")
-        journal = load(journal_path)
-    except CHECK_ERRORS as error:
-        raise InvalidField("deployment journal is corrupt or unreadable") from error
-
-    phase = journal.get("phase")
-    if not isinstance(phase, str) or not phase:
-        raise InvalidField("deployment journal has an unknown or missing phase")
-    reason = f"deployment journal phase {phase!r}"
-    if phase != "stage_ready":
-        raise InvalidField(f"{reason} does not permit a new deployment")
-
-    version = journal.get("version")
-    runtime_entries = journal.get("runtime_entries")
-    if (type(version) is not int or version != 1 or not isinstance(runtime_entries, list) or
-            not all(isinstance(entry, str) for entry in runtime_entries)):
-        raise InvalidField(f"{reason} has an invalid journal payload")
-    try:
-        recorded = {key: Path(os.path.normpath(field(journal, key, absolute=True))) for key in managed}
-    except CHECK_ERRORS as error:
-        raise InvalidField(f"{reason} has invalid deployment paths") from error
-    if recorded != managed:
-        raise InvalidField(f"{reason} refers to different deployment paths")
-
-    # The first rename may finish before PowerShell records previous_saved.
-    if path_entry_exists(previous):
-        raise InvalidField(f"{reason} has an existing .LSS.previous")
-    target = managed["target"]
-    if not target.is_dir() or link_like(target):
-        raise InvalidField(f"{reason} lacks an intact installation")
-    staging = managed["staging"]
-    if path_entry_exists(staging) and (link_like(staging) or any(link_like(entry) for entry in staging.rglob("*"))):
-        raise InvalidField(f"{reason} has a reparse point in staging")
-
-
-def resolve_pwsh():
-    # Python 3.11 does not add PATHEXT when shutil.which receives an absolute path.
-    executable = "pwsh.exe" if os.name == "nt" else "pwsh"
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        directory = Path(entry)
-        if not directory.is_absolute():
-            continue
-        # An absolute command keeps shutil.which from adding the working directory on Windows.
-        found = shutil.which(str(directory / executable))
-        if found and Path(found).is_absolute():
-            path = Path(found).resolve()
-            if path.is_file():
-                return path
-    return None
-
-
-def evaluate(state, *, git_reader=git, now=None):
-    return preflight(state, git_reader=git_reader, now=now)[0]
-
-
-def preflight(state, *, git_reader=git, now=None):
-    """Missing, malformed, stale and contradictory evidence all fail closed."""
-    now = time.time() if now is None else now
-    checks = dict.fromkeys(CONDITIONS, False)
-    details = {}
-
-    def checked_value(name, action):
-        try:
-            return action()
-        except InvalidField as error:
-            details[name] = str(error)
-        except CHECK_ERRORS:
-            pass
-
-    def check(name, action):
-        value = checked_value(name, action)
-        checks[name] = bool(value)
-        return value
-
-    @cache
-    def checkout():
-        return Path(field(state, "repo", absolute=True)).resolve()
-
-    def checkout_path(value):
-        path = Path(value)
-        if not path.is_absolute():
-            path = checkout() / path
-        if not path.is_absolute():
-            raise ValueError("Path cannot be made absolute against the deployment checkout")
-        # Keep links visible to the reparse-point checks.
-        return Path(os.path.normpath(path))
-
-    try:
-        manifest_path = checkout_path(field(state, "manifest", absolute=True))
-        content = manifest_path.read_bytes()
-        manifest = receipt_object(content.decode("utf-8"))
-        manifest_digest = hashlib.sha256(content).hexdigest()
-    except InvalidField as error:
-        details["frozen_candidate"] = str(error)
-        manifest = {}
-    except CHECK_ERRORS:
-        manifest = {}
-
-    def receipt(key, *, candidate=True):
-        item = load(field(state, key, absolute=True))
-        if item.get("status") != "PASS":
-            raise ValueError("Receipt did not pass")
-        if candidate and any(item.get(k) != field(manifest, k)
-                             for k in ("source_commit", "exe_sha256", "tree_sha256")):
-            raise ValueError("Receipt identity mismatch")
-        return item
-
-    check("integrated_main", lambda: field(manifest, "source_commit") ==
-          git_reader(checkout(), *INTEGRATED_MAIN_ARGS))
-
-    package_dir = checked_value("frozen_candidate", lambda: checkout_path(field(manifest, "package_dir")))
-
-    def frozen(root):
-        commit = field(manifest, "source_commit")
-        exe_hash = field(manifest, "exe_sha256")
-        tree_hash = field(manifest, "tree_sha256")
-        build = load(field(state, "build_receipt", absolute=True))
-        if has_reparse_ancestor(root):
-            return False
-        rows = field(manifest, "files_sha256", (dict,))
-        actual = {}
-        for path in root.rglob("*"):
-            if link_like(path):
-                return False
-            if path.is_file():
-                actual[path.relative_to(root).as_posix()] = {"bytes": path.stat().st_size, "sha256": sha(path)}
-        tree = hashlib.sha256("".join(f"{k}\t{v['sha256']}\n" for k, v in sorted(actual.items())).encode()).hexdigest()
-        return (manifest["type"] == "lss_frozen_candidate_package" and
-                actual == rows and bool(actual) and
-                all(type(row["bytes"]) is int for row in rows.values()) and tree == tree_hash and
-                actual["LSS.exe"]["sha256"] == exe_hash and
-                build["status"] == "complete" and build["phase"] == "complete" and
-                build["commit"] == commit and build["exe_sha256"] == exe_hash and
-                checkout_path(field(build, "candidate")) == root)
-    check("frozen_candidate", lambda: package_dir is not None and frozen(package_dir))
-    check("packaged_acceptance", lambda: receipt("packaged_receipt")["scope"] == "real-machine-package")
-
-    def independent():
-        item = receipt("verification_receipt")
-        builder = field(receipt("packaged_receipt"), "builder")
-        verifier = field(item, "verifier")
-        return bool(builder) and bool(verifier) and verifier != builder
-    check("independent_verification", independent)
-
-    def answers():
-        item = receipt("answer_key_receipt")
-        current = load(field(state, "current_product", absolute=True))
-        answer_key = Path(field(state, "answer_key", absolute=True))
-        return (item["baseline_exe_sha256"] == field(current, "exe_sha256") and
-                item["answer_key_sha256"] == sha(answer_key) and
-                item["non_regression"] is True and bool(field(item, "user_benefit").strip()) and
-                (field(item, "change_kind") != "timing-only" or item.get("pcm_identical") is True))
-    check("answer_key_non_regression", answers)
-
-    base = checked_value("deploy_base", lambda: checkout_path(field(state, "deploy_base", absolute=True)))
-
-    def rollback():
-        if base is None:
-            return False
-        item = receipt("rollback_receipt", candidate=False)
-        current = load(field(state, "current_product", absolute=True))
-        deployed = base / "LSS" / "LSS.exe"
-        return (checkout_path(field(current, "deployed_executable")) == deployed and
-                checkout_path(field(item, "exe")) == deployed and
-                item["exe_sha256"] == field(current, "exe_sha256") == sha(deployed) and
-                item["startup_pass"] is True)
-    check("rollback_ready", rollback)
-
-    def idle():
-        item = receipt("idle_receipt")
-        observed_at = field(item, "observed_at", (int, float))
-        return (now - 60 <= observed_at <= now and item["product_running"] is False and
-                field(item, "other_gpu_jobs", (int,)) == 0 and item["user_heavy_use"] is False)
-    check("machine_idle", idle)
-
-    check("checkout_head", lambda: field(manifest, "source_commit") ==
-          git_reader(checkout(), "rev-parse", "HEAD"))
-    check("checkout_clean", lambda: not git_reader(checkout(), *CHECKOUT_STATUS_ARGS))
-
-    def deploy_base():
-        if base is None or not base.is_dir() or has_reparse_ancestor(base):
-            return False
-        managed = {"target": base / "LSS", "staging": base / ".LSS.staging", "previous": base / ".LSS.previous"}
-        if package_dir is not None:
-            for path in managed.values():
-                if path_contains(path, package_dir) or path_contains(package_dir, path):
-                    raise InvalidField(f"frozen package overlaps managed deployment path {path.name!r}")
-        require_safe_recovery(base / ".LSS-deploy.json", managed)
-        return True
-    check("deploy_base", deploy_base)
-
-    protected_roots = tuple(root for root in (package_dir, base) if root is not None)
-
-    def outside_deploy_paths(path, resolved):
-        return not any(path_contains(root, path) or path_contains(root.resolve(), resolved)
-                       for root in protected_roots)
-
-    def deploy_log():
-        requested = Path(field(state, "deploy_log", absolute=True))
-        path = requested.resolve()
-        if not outside_deploy_paths(requested, path) or not path.parent.is_dir():
-            return None
-        try:
-            info = path.stat()
-        except FileNotFoundError as error:
-            raise InvalidField("deploy_log must exist before running the gate") from error
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        os.close(os.open(path, os.O_WRONLY | os.O_APPEND))
-        return path
-    log = check("deploy_log", deploy_log)
-
-    def launch_receipt():
-        path = Path(field(state, "launch_receipt", absolute=True))
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        resolved = path.resolve()
-        return (outside_deploy_paths(path, resolved) and path.parent.is_dir() and
-                not path_entry_exists(path) and not path_entry_exists(temporary) and
-                log not in (resolved, temporary.resolve()))
-    check("launch_receipt", launch_receipt)
-    pwsh = check("pwsh", resolve_pwsh)
-    result = verdict(checks, details)
-    if result["result"] == "PASS":
-        return result, LaunchPlan(checkout(), manifest_path, manifest_digest,
-                                  manifest["source_commit"], package_dir, base, pwsh)
-    return result, None
-
-
-def verdict(checks, details=None):
-    result = {"result": "PASS" if all(checks.values()) else "BLOCK", "conditions": checks,
-              "failures": [name for name, passed in checks.items() if not passed]}
-    if details:
-        result["failure_details"] = details
+def required_models(repo, commit):
+    catalog = tomllib.loads(git(repo, "show", f"{commit}:{CATALOG}").decode("utf-8"))
+    result = {}
+    for model in catalog["models"].values():
+        config = model.get("config")
+        assets = [model, *model.get("assets", {}).values()]
+        if isinstance(config, dict):
+            assets.append(config)
+        for asset in assets:
+            path, digest = asset["path"], asset["sha256"]
+            require(re.fullmatch("[0-9a-f]{64}", digest), f"Invalid model hash: {path}")
+            require(result.setdefault(path, digest) == digest, f"Conflicting model hashes: {path}")
+    require(result, "Model catalog is empty")
     return result
 
 
-def deploy(state, plan):
-    repo = plan.repo
-    # Deployment executes checkout code: bind those bytes to the integrated candidate.
-    if git(repo, "rev-parse", "HEAD") != plan.source_commit:
-        raise ValueError("checkout_head: HEAD differs from the candidate source commit")
-    if git(repo, *INTEGRATED_MAIN_ARGS) != plan.source_commit:
-        raise ValueError("integrated_main: origin/main differs from the candidate source commit")
-    if git(repo, *CHECKOUT_STATUS_ARGS):
-        raise ValueError("checkout_clean: deployment checkout has local changes")
-    if sha(plan.manifest_path) != plan.manifest_digest:
-        raise ValueError("frozen_candidate: manifest changed after preflight")
-    legacy_launcher = repo / "deploy-to-freesoft.ps1"
-    if not legacy_launcher.is_file():
-        raise ValueError("This checkout has no legacy deployment launcher")
-    command = [sys.executable, "-B", str(repo / "scripts" / "hidden_run.py"),
-               "--log", state["deploy_log"], "--receipt", state["launch_receipt"],
-               "--cwd", str(repo), "--", str(plan.pwsh), "-NoProfile", "-NonInteractive", "-File",
-               str(legacy_launcher), "-BuildOutput", str(plan.package_dir),
-               "-DeployBase", str(plan.deploy_base), "-KeepPrevious"]
-    subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
+def verify_models(root, expected):
+    for name in expected:
+        file_at(root, name)
+    require(tree_hashes(root) == expected, "Model files or SHA-256 differ from the source catalog")
 
 
-def main(argv=None, *, deployer=deploy, git_reader=git):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--check-only", action="store_true")
-    parser.add_argument("--state", type=Path, default=None)
-    args = parser.parse_args(argv)
+def verify_worker(root, sizes=None):
+    manifest_file = file_at(root, "manifest.json")
+    manifest = load(manifest_file)
+    digest = manifest["runtime_sha256"]
+    require(re.fullmatch("[0-9a-f]{64}", digest), "Invalid worker runtime identity")
+    name = "worker-" + digest[:12]
+    require(root.name == name and manifest["name"] == name, "Worker directory name differs from manifest")
+    files = dict(tree_files(root))
+    files.pop("manifest.json")
+    expected = manifest["sha256"]
+    require("python.exe" in files and files.keys() == expected.keys(),
+            "Worker files or SHA-256 differ from worker manifest")
+    if sizes is not None:
+        require(files.keys() == sizes.keys(), "Deployment worker inventory differs")
+    for relative, path in files.items():
+        if sizes is not None:
+            size = sizes[relative]
+            require(path.stat().st_size == size, f"Worker files differ in size: {relative}")
+            if relative != "python.exe" and size > LAUNCH_WORKER_HASH_MAX_BYTES:
+                continue
+        require(sha(path) == expected[relative], "Worker files or SHA-256 differ from worker manifest")
+    manifest_hash = sha(manifest_file)
+    return {"name": name, "manifest_sha256": manifest_hash}
+
+
+def bundle(manifest):
+    return {key: manifest[key] for key in ("source_commit", "exe_sha256", "worker", "models")}
+
+
+def bundle_id(manifest):
+    return hashlib.sha256(json.dumps(bundle(manifest), sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def acceptance_record(root, manifest):
+    data = file_at(root, RECEIPT).read_bytes()
+    receipt = json.loads(data)
+    require(receipt["bundle_id"] == bundle_id(manifest), "Acceptance bundle differs from the candidate")
+    require(receipt["exe_sha256"] == manifest["exe_sha256"], "Acceptance EXE SHA-256 differs from the candidate")
+    require(receipt["complete"] is True and type(receipt["exitCode"]) is int and receipt["exitCode"] == 0,
+            "Acceptance run failed or did not complete")
+    stages = receipt["stages"]
+    require(isinstance(stages, dict) and STAGES <= stages.keys(), "Acceptance stages are missing")
+    for stage, record in stages.items():
+        # CDP cannot generate Explorer's native drop. Import and playback are required.
+        if stage == "drop" and record["status"] == "UNVERIFIED" and record.get("reason") == NATIVE_DROP_LIMIT:
+            continue
+        require(record["status"] == "PASS", f"Acceptance stage {stage} is {record['status']}")
+    revision = stages["build_version"]["details"]["revision"]
+    require(re.fullmatch("[0-9a-f]{7,40}", revision)
+            and manifest["source_commit"].startswith(revision),
+            "Accepted build revision differs from the source commit")
+    return {"path": RECEIPT, "result": "PASS", "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def verify_executable_and_worker(root, manifest, worker_sizes=None):
+    exe = file_at(root, "audio-next.exe")
+    require(sha(exe) == manifest["exe_sha256"], "Executable SHA-256 differs from candidate record")
+    worker = manifest["worker"]
+    require(re.fullmatch(r"worker-[0-9a-f]{12}", worker["name"]), "Invalid worker name")
+    runtime = root_path(root / "runtime" / worker["name"])
+    require(verify_worker(runtime, worker_sizes) == worker,
+            "Worker manifest SHA-256 differs from candidate record")
+    return exe, runtime
+
+
+def verify_artifacts(root, manifest):
+    exe, runtime = verify_executable_and_worker(root, manifest)
+    models = root_path(root / "models")
+    verify_models(models, manifest["models"])
+    return exe, runtime, models
+
+
+def release_directory(root, identity):
+    require(isinstance(identity, str) and re.fullmatch("[0-9a-f]{64}", identity),
+            "Expected a full release identity")
+    return root_path(root / "releases" / identity)
+
+
+def read_bundle(release, identity):
+    path = file_at(release, BUNDLE)
+    data = path.read_bytes()
+    marker = json.loads(data)
+    require(bundle_id(marker) == identity, "Retained release identity differs from its directory")
+    if "deployment" in marker:
+        expected = file_at(release, BUNDLE_HASH).read_text(encoding="ascii").strip()
+        require(hashlib.sha256(data).hexdigest() == expected, "Deployment record SHA-256 differs")
+    return marker
+
+
+def verify_release(root, identity, source_commit=None, *, full=True):
+    return verify_bundle_directory(release_directory(root, identity), identity, source_commit,
+                                   root, full=full)
+
+
+def verify_bundle_directory(release, identity, source_commit, root, *, full=True):
+    marker = read_bundle(release, identity)
+    require(source_commit is None or marker["source_commit"] == source_commit,
+            "Retained release source differs from the protected approval")
+    deployment = marker.get("deployment")
+    require(full or deployment is not None, "Release needs a verified deployment record before launch")
+    exe, runtime = verify_executable_and_worker(release, marker,
+                                                None if full else deployment["worker_sizes"])
+    models = root_path(release / "models")
+    expected = {BUNDLE, exe.name, "runtime", models.name}
+    if deployment is None:
+        verify_models(models, marker["models"])
+    else:
+        expected.add(BUNDLE_HASH)
+        sizes = deployment["model_sizes"]
+        require(sizes.keys() == marker["models"].keys(), "Deployment model inventory differs")
+        shared = deployment["shared_models"]
+        store = root_path(root / "models") if shared else None
+        files = dict(tree_files(models, shared=shared))
+        require(files.keys() == sizes.keys(), "Model files differ from deployment inventory")
+        checked = set()
+        for name, digest in marker["models"].items():
+            path = files[name]
+            require(path.stat().st_size == sizes[name], f"Model files differ in size: {name}")
+            if shared:
+                require(re.fullmatch("[0-9a-f]{64}", digest), "Invalid shared model identity")
+                asset = file_at(store, digest, shared=True)
+                require(path.samefile(asset), f"Model files do not reference the shared asset: {name}")
+            if full and (not shared or digest not in checked):
+                require(sha(path) == digest, f"Model files or SHA-256 differ: {name}")
+                checked.add(digest)
+    require({path.name for path in release.iterdir()} == expected
+            and list(runtime.parent.iterdir()) == [runtime], "Unexpected files in release")
+    return exe
+
+
+def approved(installation, identity):
+    approvals = installation["approved_receipts"]
+    require(identity in approvals, "Release has no protected build and acceptance approval")
+    record = approvals[identity]
+    require(re.fullmatch("[0-9a-f]{40}", record["source_commit"])
+            and re.fullmatch("[0-9a-f]{64}", record["acceptance_sha256"])
+            and record["independent_review"] is True, "Invalid protected approval")
+    return record
+
+
+def preflight(repo, root, deploy_root, installation):
+    root = root_path(root)
+    require(not root.is_relative_to(repo), "Keep frozen candidates outside the checkout")
+    manifest = load(file_at(root, MANIFEST))
+    require(type(manifest["schema"]) is int and manifest["schema"] == 2, "Unsupported candidate schema")
+    commit = manifest["source_commit"]
+    integrated_commit(repo, commit, installed_source(repo, installation))
+    require(manifest["models"] == required_models(repo, commit),
+            "Candidate model list differs from the source catalog")
+    verify_artifacts(root, manifest)
+    receipt = acceptance_record(root, manifest)
+    require(receipt == manifest["acceptance"], "Acceptance receipt differs from candidate record")
+    approval = approved(installation, bundle_id(manifest))
+    require(approval["source_commit"] == commit
+            and receipt["sha256"] == approval["acceptance_sha256"],
+            "Source or acceptance receipt differs from the protected approval")
+    require(not root.is_relative_to(deploy_root) and not deploy_root.is_relative_to(root),
+            "Candidate and deployment directories overlap")
+    return manifest
+
+
+def current(root):
+    path = root / "current.txt"
+    if os.path.lexists(path):
+        return file_at(root, path.name).read_text(encoding="utf-8-sig").strip()
+    return None
+
+
+def check_previous(root, rollback, installation):
+    require(rollback == current(root), "Rollback must match the currently selected release")
+    if rollback is not None:
+        approval = approved(installation, rollback)
+        verify_release(root, rollback, approval["source_commit"])
+
+
+def preserve_verified_release(root, identity):
+    release = release_directory(root, identity)
+    marker = read_bundle(release, identity)
+    if "deployment" not in marker:
+        write_deployment_record(release, marker, shared=False, recover=False)
+
+
+@contextmanager
+def deployment_lock(root):
+    path = root / ".deploy.lock"
+    if os.path.lexists(path):
+        file_at(root, path.name)
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def switch(root, identity):
+    if os.path.lexists(root / "current.txt"):
+        file_at(root, "current.txt")
+    with tempfile.NamedTemporaryFile(dir=root, prefix=".current-", delete=False) as stream:
+        stream.write((identity + "\n").encode("ascii"))
+        stream.flush()
+        os.fsync(stream.fileno())
     try:
-        path = args.state or Path(os.environ["LSS_PRIVATE_ROOT"]) / "run" / "deploy-gate.json"
-        state = load(path)
-        result, plan = preflight(state, git_reader=git_reader)
-    except CHECK_ERRORS:
-        result = verdict(dict.fromkeys(CONDITIONS, False))
-        plan = None
-    if plan is not None and not args.check_only:
+        os.replace(stream.name, root / "current.txt")
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def copy_file(original, target):
+    with original.open("rb") as incoming, target.open("xb") as outgoing:
+        shutil.copyfileobj(incoming, outgoing)
+
+
+def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
+    source = root_path(source)
+    runtime = f"runtime/{manifest['worker']['name']}"
+    worker = load(file_at(source, f"{runtime}/manifest.json"))
+    files = ["audio-next.exe", f"{runtime}/manifest.json",
+             *(f"{runtime}/{name}" for name in worker["sha256"])]
+    if store is None:
+        files.extend(f"models/{name}" for name in manifest["models"])
+    for name in files:
+        original = file_at(source, name)
+        target = staging / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copy_file(original, target)
+    if store is None:
+        (staging / BUNDLE).write_text(json.dumps(bundle(manifest)), encoding="utf-8")
+        return
+    verify_executable_and_worker(staging, manifest)
+    verified = set()
+    for name, digest in manifest["models"].items():
+        original = file_at(source, f"models/{name}")
+        asset = store / digest
+        if digest not in verified:
+            if os.path.lexists(asset):
+                file_at(store, digest, shared=True)
+                matches = sha(asset) == digest
+                require(matches or recover, f"Shared model SHA-256 differs: {digest}")
+            else:
+                matches = False
+            if not matches:
+                pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=store))
+                copy_file(original, pending / digest)
+                require(sha(pending / digest) == digest, f"Copied model SHA-256 differs: {name}")
+                (pending / digest).replace(asset)
+                pending.rmdir()
+            verified.add(digest)
+        target = staging / "models" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            deployer(state, plan)
-            result["deployment"] = "LAUNCHED"
-        except CHECK_ERRORS as error:
-            result["result"] = "BLOCK"
-            result["deployment"] = "REFUSED"
-            result["deployment_error"] = str(error)
+            os.link(asset, target)
+        except OSError as error:
+            raise ValueError(f"Deployment storage must support model hard links: {error}") from error
+    write_deployment_record(staging, manifest, shared=True, recover=recover)
+
+
+def write_deployment_record(release, manifest, *, shared, recover):
+    marker = bundle(manifest)
+    runtime = root_path(release / "runtime" / manifest["worker"]["name"])
+    marker["deployment"] = {
+        "shared_models": shared,
+        "recovery": recover,
+        "model_sizes": {
+            name: file_at(release, f"models/{name}", shared=shared).stat().st_size
+            for name in manifest["models"]
+        },
+        "worker_sizes": {
+            name: path.stat().st_size for name, path in tree_files(runtime)
+            if name != "manifest.json"
+        },
+    }
+    data = json.dumps(marker, sort_keys=True).encode("utf-8")
+    with tempfile.NamedTemporaryFile(dir=release, prefix=".bundle-", delete=False) as stream:
+        stream.write(data)
+    checksum = release / BUNDLE_HASH
+    try:
+        with checksum.open("x", encoding="ascii") as record:
+            record.write(hashlib.sha256(data).hexdigest() + "\n")
+        try:
+            os.replace(stream.name, release / BUNDLE)
+        except OSError:
+            checksum.unlink()
+            raise
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def retain(root, *identities):
+    """Run under the deployment lock, after switching the current pointer."""
+    kept = set(identities[:RETAINED_RELEASES]) - {None}
+    releases = root_path(root / "releases")
+    referenced = set()
+    for identity in kept:
+        marker = read_bundle(release_directory(root, identity), identity)
+        if marker["deployment"]["shared_models"]:
+            referenced.update(marker["models"].values())
+    directories = [
+        path for path in releases.iterdir() if path.name.startswith(".pending-") or (
+            re.fullmatch("[0-9a-f]{64}", path.name) and path.name not in kept)
+    ]
+    store = root / "models"
+    assets = []
+    if os.path.lexists(store):
+        for path in root_path(store).iterdir():
+            if path.name.startswith(".pending-"):
+                directories.append(path)
+            elif re.fullmatch("[0-9a-f]{64}", path.name) and path.name not in referenced:
+                assets.append(path)
+    warnings = []
+    for directory in directories:
+        try:
+            shutil.rmtree(root_path(directory))
+        except ERRORS as error:
+            warnings.append(str(error))
+    for asset in assets:
+        try:
+            file_at(store, asset.name, shared=True).unlink()
+        except ERRORS as error:
+            warnings.append(str(error))
+    return "\n".join(warnings) or None
+
+
+def finish_retention(root, identity, previous):
+    try:
+        return retain(root, identity, previous)
+    except ERRORS as error:
+        return str(error)
+
+
+def replace_release(staging, final):
+    if not os.path.lexists(final):
+        staging.rename(final)
+        return None
+    root_path(final)
+    backup = Path(tempfile.mkdtemp(prefix=".pending-replaced-", dir=final.parent))
+    saved = backup / "release"
+    final.rename(saved)
+    try:
+        staging.rename(final)
+    except OSError:
+        saved.rename(final)
+        raise
+    return saved
+
+
+def deploy(source, root, manifest, installation, *, recover=False):
+    identity = bundle_id(manifest)
+    with deployment_lock(root):
+        previous = None if recover else manifest["rollback_version"]
+        if not recover:
+            check_previous(root, previous, installation)
+            if previous is not None:
+                preserve_verified_release(root, previous)
+        releases = root / "releases"
+        releases.mkdir(exist_ok=True)
+        root_path(releases)
+        final = releases / identity
+        saved = None
+        if os.path.lexists(final) and not recover:
+            verify_release(root, identity, manifest["source_commit"])
+            preserve_verified_release(root, identity)
+        else:
+            store = root / "models"
+            store.mkdir(exist_ok=True)
+            store = root_path(store)
+            staging = Path(tempfile.mkdtemp(prefix=".pending-", dir=releases))
+            copy_artifacts(source, staging, manifest, store=store, recover=recover)
+            # The store bytes were already hashed before the links were made.
+            verify_bundle_directory(staging, identity, manifest["source_commit"], root, full=False)
+            saved = replace_release(staging, final)
+        try:
+            switch(root, identity)
+        except OSError:
+            if saved is not None:
+                final.rename(Path(tempfile.mkdtemp(prefix=".pending-", dir=releases)) / "release")
+                saved.rename(final)
+            raise
+        return finish_retention(root, identity, previous)
+
+
+def check_rollback(root, identity, installation):
+    previous = current(root)
+    for retained in dict.fromkeys((identity, previous)):
+        if retained is not None:
+            approval = approved(installation, retained)
+            verify_release(root, retained, approval["source_commit"])
+    return previous
+
+
+def main(argv=None):
+    request = os.environ.pop("AN_DEPLOY_REQUEST", None)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--repo", type=Path)
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--candidate", type=Path)
+    actions.add_argument("--rollback")
+    actions.add_argument("--launch", action="store_true")
+    parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--recover", action="store_true")
+    parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
+    result = {"result": "BLOCK"}
+    try:
+        if request is not None and argv is None and sys.argv[1:] == ["--installed"]:
+            arguments = json.loads(request)
+            require(isinstance(arguments, list) and all(isinstance(arg, str) for arg in arguments),
+                    "Invalid deployment request")
+            argv = ["--installed", *arguments]
+        args = parser.parse_args(argv)
+        require(args.installed, "Run the installed deployment gate")
+        require(args.launch or not args.diagnostic, "Use --diagnostic with --launch")
+        require(args.candidate is not None or not args.recover, "Use --recover with --candidate")
+        home = root_path(Path(__file__).absolute().parent)
+        installation = load(file_at(home, "gates-manifest.json"))
+        require(installation["schema_version"] == 2, "Install the current deployment gate")
+        root = root_path(installation["deploy_root"])
+        if args.launch:
+            identity = current(root)
+            approval = approved(installation, identity)
+            exe = verify_release(root, identity, approval["source_commit"], full=False)
+            result["bundle_id"] = identity
+            if not args.check_only:
+                subprocess.Popen([str(exe), *(["--diagnostic"] if args.diagnostic else [])],
+                                 cwd=exe.parent)
+        elif args.rollback is not None:
+            if args.check_only:
+                check_rollback(root, args.rollback, installation)
+            else:
+                with deployment_lock(root):
+                    previous = check_rollback(root, args.rollback, installation)
+                    for identity in dict.fromkeys((args.rollback, previous)):
+                        if identity is not None:
+                            preserve_verified_release(root, identity)
+                    switch(root, args.rollback)
+                    warning = finish_retention(root, args.rollback, previous)
+                    if warning:
+                        result["retention_warning"] = warning
+        else:
+            require(args.repo is not None, "Supply the candidate's repository")
+            manifest = preflight(root_path(args.repo), args.candidate, root, installation)
+            if args.check_only:
+                if not args.recover:
+                    check_previous(root, manifest["rollback_version"], installation)
+            else:
+                warning = deploy(args.candidate, root, manifest, installation, recover=args.recover)
+                result["deployment"] = "RECOVERED" if args.recover else "INSTALLED"
+                if warning:
+                    result["retention_warning"] = warning
+            result["bundle_id"] = bundle_id(manifest)
+        result["result"] = "PASS"
+    except ERRORS as error:
+        result["reason"] = (f"Missing required field: {error}" if isinstance(error, KeyError) else str(error))
+        if isinstance(error, subprocess.CalledProcessError):
+            result["reason"] = f"Command failed with exit code {error.returncode}"
     print(json.dumps(result))
-    return 0 if result["result"] == "PASS" else 1
+    return int(result["result"] != "PASS")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

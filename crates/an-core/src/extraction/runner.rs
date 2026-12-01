@@ -225,11 +225,18 @@ struct Worker {
 impl Worker {
     fn start(catalogue: &Catalogue) -> Result<Self> {
         let exe = env::current_exe().ok();
-        let configured_python = setting(catalogue, "AN_WORKER_PYTHON")?;
+        let (configured_python, configured_models) = if bundled_release(exe.as_deref()).is_some() {
+            (None, None)
+        } else {
+            (
+                setting(catalogue, "AN_WORKER_PYTHON")?,
+                setting(catalogue, "AN_MODELS_DIR")?,
+            )
+        };
         let deployed_python = configured_python.is_none();
         let (python, models) = worker_paths(
             configured_python,
-            setting(catalogue, "AN_MODELS_DIR")?,
+            configured_models,
             exe.as_deref(),
         )?;
         let mut command = Command::new(&python);
@@ -303,16 +310,42 @@ fn setting(catalogue: &Catalogue, name: &str) -> Result<Option<PathBuf>> {
         .map(PathBuf::from))
 }
 
+fn bundled_release(exe: Option<&Path>) -> Option<&Path> {
+    let release = exe?.parent()?;
+    let name = release.file_name()?.to_str()?;
+    (release.parent()?.file_name()? == "releases"
+        && name.len() == 64
+        && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(release)
+}
+
 fn worker_paths(
     python: Option<PathBuf>,
     models: Option<PathBuf>,
     exe: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf)> {
-    let releases = exe
+    if let Some(release) = bundled_release(exe) {
+        let marker: Value = serde_json::from_slice(&fs::read(release.join("bundle.json"))?)?;
+        let name = marker["worker"]["name"]
+            .as_str()
+            .filter(|name| {
+                name.strip_prefix("worker-").is_some_and(|suffix| {
+                    suffix.len() == 12 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            })
+            .ok_or("Invalid bundled worker name")?;
+        let python = release.join("runtime").join(name).join("python.exe");
+        let models = release.join("models");
+        if !python.is_file() || !models.is_dir() {
+            return Err("The bundled worker or models are missing".into());
+        }
+        return Ok((python, models));
+    }
+    let root = exe
         .and_then(Path::parent)
         .and_then(Path::parent)
-        .filter(|path| path.file_name().is_some_and(|name| name == "releases"));
-    let root = releases.and_then(Path::parent);
+        .filter(|path| path.file_name().is_some_and(|name| name == "releases"))
+        .and_then(Path::parent);
     let python = match python {
         Some(path) => path,
         None => {
@@ -363,6 +396,34 @@ fn worker_paths(
 #[cfg(test)]
 mod worker_path_tests {
     use super::*;
+
+    #[test]
+    fn bundled_release_uses_its_own_worker_and_models() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let releases = temp.path().join("releases");
+        for (digit, worker) in [("a", "worker-111111111111"), ("b", "worker-222222222222")] {
+            let release = releases.join(digit.repeat(64));
+            let python = release.join("runtime").join(worker).join("python.exe");
+            let models = release.join("models");
+            fs::create_dir_all(python.parent().unwrap())?;
+            fs::create_dir(&models)?;
+            fs::write(&python, [])?;
+            fs::write(
+                release.join("bundle.json"),
+                format!(r#"{{"worker":{{"name":"{worker}"}}}}"#),
+            )?;
+            let configured = Some(temp.path().join("external"));
+            assert_eq!(
+                worker_paths(
+                    configured.clone(),
+                    configured,
+                    Some(&release.join("audio-next.exe"))
+                )?,
+                (python, models)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn finds_deployed_paths_and_preserves_explicit_overrides() -> Result<()> {
