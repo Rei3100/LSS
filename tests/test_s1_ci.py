@@ -557,6 +557,10 @@ def test_examples_inside_other_blocks_are_not_records(tag, wrap):
     "```dev-review-record\n{\"a\": 1}\n```\n\n```dev-review-record\n{\"a\": 1}\n```",
     "```dev-review-record\n{\"a\": 1}\n```\u00a0",
     "```dev-review-record \n{\"a\": 1}\n```",
+    "    ```dev-review-record\n    {\"a\": 1}\n```",
+    "\t```dev-review-record\n{\"a\": 1}\n```",
+    "  ```dev-review-record\n{\"a\": 1}\n```",
+    " \n```dev-review-record\n{\"a\": 1}\n```",
 ])
 def test_only_a_comment_that_is_exactly_one_record_counts(body):
     assert ci.embedded_records(body, ci.RECORD_TAGS) == []

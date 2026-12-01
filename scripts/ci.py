@@ -100,7 +100,8 @@ def embedded_records(body, tags):
     """
     if isinstance(tags, str):
         tags = (tags,)
-    lines = body.replace("\r\n", "\n").strip(" \t\n").split("\n")
+    # Only blank lines around the block are dropped; an indented opening line is an example, not a record.
+    lines = body.replace("\r\n", "\n").strip("\n").split("\n")
     if len(lines) < 3 or lines[-1] != "```" or not lines[0].startswith("```"):
         return []
     if lines[0][3:] not in tags:
