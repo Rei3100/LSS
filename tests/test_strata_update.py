@@ -114,7 +114,7 @@ class FakeOps:
     def archive_sha(self, name):
         return self.archive
 
-    def gate(self, label, out):
+    def gate(self, label, out, candidate):
         self.calls.append('gate')
         return self._gate
 
@@ -155,32 +155,54 @@ def test_apply_reverts_when_smoke_fails(tmp_path):
 def test_gate_requires_both_launcher_marker_and_exit_code(monkeypatch, tmp_path, exit_code, marker_written):
     def launch(command, **kwargs):
         marker = tmp_path / command[command.index('--defer-marker') + 1]
+        gate_pin = Path(kwargs['env']['LSS_STRATA_PIN'])
+        assert json.loads(gate_pin.read_text()) == default_pin()
         if marker_written:
             marker.write_text(json.dumps({'reason': 'owner load'}), encoding='utf-8')
         return up.subprocess.CompletedProcess(command, exit_code)
 
     monkeypatch.setattr(up.subprocess, 'run', launch)
-    gate = up.Ops.gate(None, 'test', tmp_path)
+    gate = up.Ops.gate(None, 'test', tmp_path, default_pin())
     assert gate.get('deferred') == ({'reason': 'owner load'} if exit_code == 3 and marker_written else None)
     assert gate['smoke_passed'] is False
     assert up.regression(None, gate) == 'smoke failed'
 
 
-def test_apply_resumes_same_candidate_after_launcher_deferral(tmp_path):
-    ops = FakeOps(gate={'smoke_passed': False, 'exit': 3, 'deferred': {'reason': 'owner load'}})
-    code, receipt, saved, _ = run(tmp_path, ops)
-    assert code == 3 and receipt['status'] == 'deferred'
-    assert ops.calls == ['check', 'update', 'gate']
-    pending = saved[-1]
-    assert pending['engine'] == '0.1.54' and '0.1.54' not in pending.get('rejected', [])
+@pytest.mark.parametrize('gate_passes', [True, False])
+def test_apply_reinstalls_pending_candidate_with_previous_pin_active(monkeypatch, tmp_path, gate_passes):
+    monkeypatch.setenv('LSS_STRATA_PIN', str(tmp_path / 'strata-pin.json'))
+    previous = default_pin()
+    strata_pin.save(previous)
 
-    resumed = FakeOps()
-    resumed.installed_engine = lambda: '0.1.54'
-    code, receipt = up.do_apply(resumed, pending, directory=tmp_path, save=saved.append)
-    assert code == 0 and receipt['status'] == 'applied'
-    assert resumed.calls == ['gate']
-    assert saved[-1]['engine'] == pending['engine']
-    assert 'pending_gate' not in saved[-1]
+    class DeferredUpdate(FakeOps):
+        def gate(self, label, out, candidate):
+            assert strata_pin.load() == previous
+            assert candidate['engine'] == '0.1.54'
+            return super().gate(label, out, candidate)
+
+    ops = DeferredUpdate(gate={'smoke_passed': False, 'exit': 3, 'deferred': {'reason': 'owner load'}})
+    for expected_calls in (['check', 'update', 'gate', 'rollback'], ['update', 'gate', 'rollback']):
+        ops.calls.clear()
+        code, receipt = up.do_apply(ops, strata_pin.load(), directory=tmp_path)
+        assert code == 3 and receipt['status'] == 'deferred'
+        assert ops.calls == expected_calls
+        assert strata_pin.load() == previous
+    pending_path = tmp_path / 'pending-gate.json'
+    assert json.loads(pending_path.read_text())['candidate']['engine'] == '0.1.54'
+
+    resumed = DeferredUpdate(gate=None if gate_passes else {'smoke_passed': False})
+    code, receipt = up.do_apply(resumed, strata_pin.load(), directory=tmp_path)
+    assert not pending_path.exists()
+    if gate_passes:
+        assert (code, receipt['status']) == (0, 'applied')
+        assert resumed.calls == ['update', 'gate']
+        assert strata_pin.load()['engine'] == '0.1.54'
+        assert 'pending_gate' not in strata_pin.load()
+    else:
+        assert (code, receipt['status']) == (1, 'reverted')
+        assert resumed.calls == ['update', 'gate', 'rollback']
+        assert strata_pin.load()['engine'] == previous['engine']
+        assert strata_pin.load()['rejected'] == ['0.1.54']
 
 
 def test_apply_rejects_child_exit_three_without_launcher_marker(tmp_path):
@@ -216,7 +238,7 @@ def test_apply_is_idempotent_when_current(tmp_path):
 
 def test_apply_error_after_update_restores_previous_pin(tmp_path):
     ops = FakeOps()
-    ops.gate = lambda label, out: (_ for _ in ()).throw(RuntimeError('crash'))
+    ops.gate = lambda *args: (_ for _ in ()).throw(RuntimeError('crash'))
     code, receipt, saved, pin = run(tmp_path, ops)
     assert code == 1 and receipt['status'] == 'error' and receipt['reverted'] and saved[-1] == pin
 

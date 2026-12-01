@@ -407,7 +407,7 @@ def _run_reserved(args, command, environment) -> int:
 
     while True:
         wait_for_memory(args.purpose, log=report)
-        if pc_state.check(needs, report=report):
+        if "stopped" not in stop_details and pc_state.check(needs, report=report):
             return _deferred(args, "sustained owner load on requested resources", **stop_details)
         if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
             return deferred
@@ -421,7 +421,10 @@ def _run_reserved(args, command, environment) -> int:
             commit, ram = memory_headroom()
             if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
                 return deferred
-            if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB or not pc_state.clear_now(needs):
+            if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB:
+                continue
+            # Once the predecessor is stopped, its replacement has admission.
+            if "stopped" not in stop_details and not pc_state.clear_now(needs):
                 continue
             return _run_with_lease(args, command, environment_for_child)
 
