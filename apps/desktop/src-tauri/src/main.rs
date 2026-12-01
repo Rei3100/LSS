@@ -9,8 +9,9 @@ use std::{env, error::Error, path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 
 fn main() {
+    std::panic::set_hook(Box::new(|_| diagnostics::record_startup_error()));
     if run().is_err() {
-        diagnostics::record(diagnostics::Event::StartupError, None);
+        diagnostics::record_startup_error();
         std::process::exit(1);
     }
 }

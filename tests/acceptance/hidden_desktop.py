@@ -62,14 +62,14 @@ class HiddenDesktop:
         self.process = ProcessInfo()
         self.assigned = False
 
-    def launch(self, executable: Path, environment: dict[str, str]):
+    def launch(self, executable: Path, environment: dict[str, str], *, arguments=()):
         name = f"audio-next-acceptance-{uuid4().hex}"
         self.desktop = checked(self.create_desktop(name, None, None, 0, 0x10000000, None))
         self.job = checked(self.create_job(None, None))
         startup = StartupInfo(size=c.sizeof(StartupInfo), desktop=name, flags=1, show=4)
         entries = sorted(environment.items(), key=lambda item: item[0].upper())
         block = c.create_unicode_buffer("".join(f"{key}={value}\0" for key, value in entries) + "\0")
-        command = c.create_unicode_buffer(subprocess.list2cmdline([os.fspath(executable)]))
+        command = c.create_unicode_buffer(subprocess.list2cmdline([os.fspath(executable), *arguments]))
         # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW.
         checked(self.create_process(str(executable), command, None, None, False, 0x08000404,
                                     block, str(executable.parent), c.byref(startup), c.byref(self.process)))

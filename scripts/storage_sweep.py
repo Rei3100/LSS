@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from uuid import uuid4
 
 POLICY = json.loads(Path(__file__).with_name("storage_policy.json").read_text(encoding="utf-8"))["development_sweep"]
 
@@ -153,22 +154,30 @@ def storage_lock(parent):
                     yield True
 
 
-def ownership_record(path):
-    info = path.lstat()
+def ownership_identity(info):
     return f"pytest-basetemp-v1 {info.st_dev} {info.st_ino}\n".encode("ascii")
 
 
-def owned_output(parent, path):
+def ownership_record(path):
+    return ownership_identity(path.lstat())
+
+
+def verified_owner(parent, path):
     if parent.name != PYTEST_PARENT.name or not re.fullmatch(OWNED_PATTERN, path.name):
-        return False
+        return None
     marker = path / OWNER_MARKER
     try:
         info = marker.lstat()
     except FileNotFoundError:
-        return False
+        return None
     if linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 128:
-        return False
-    return marker.read_bytes() == ownership_record(path)
+        return None
+    record = marker.read_bytes()
+    return record if record == ownership_record(path) else None
+
+
+def owned_output(parent, path):
+    return verified_owner(parent, path) is not None
 
 
 def run_pytest(root, args):
@@ -193,12 +202,26 @@ def run_pytest(root, args):
 def delete_owned(parent, path, snapshot):
     with storage_lock(parent) as acquired:
         if not acquired:
-            return "active"
-        if (not real_directory(path) or path.resolve() in registered_worktrees()
-                or not owned_output(parent, path) or measure(path) != snapshot):
-            return "changed"
-        shutil.rmtree(path)
-        return "deleted"
+            return {"status": "active"}
+        if not real_directory(path) or path.resolve() in registered_worktrees():
+            return {"status": "changed"}
+        record = verified_owner(parent, path)
+        if record is None or measure(path) != snapshot:
+            return {"status": "changed"}
+
+        renamed = parent / f".storage-delete-{uuid4().hex}"
+        path.rename(renamed)
+        try:
+            info = renamed.lstat()
+            if (linked(info) or not stat.S_ISDIR(info.st_mode)
+                    or ownership_identity(info) != record or measure(renamed) != snapshot):
+                return {"status": "error", "error": "Renamed output changed",
+                        "renamed_path": str(renamed)}
+            shutil.rmtree(renamed)
+        except OSError:
+            return {"status": "error", "error": "Could not verify or remove renamed output",
+                    "renamed_path": str(renamed)}
+        return {"status": "deleted"}
 
 
 def inventory(*, root=None, now=None, apply=False):
@@ -243,11 +266,11 @@ def inventory(*, root=None, now=None, apply=False):
                                 and age >= rule["days"] and not has_link and not has_git
                                 and real_directory(path) and path.resolve() not in protected
                                 and owned_output(parent, path))
-                    status = "would_delete" if eligible else "kept"
+                    result = {"status": "would_delete" if eligible else "kept"}
                     if eligible and apply:
-                        status = delete_owned(parent, path, (size, newest, False, False))
+                        result = delete_owned(parent, path, (size, newest, False, False))
                     yield {"path": str(path), "bytes": size, "age_days": round(age, 2),
-                           "contains_link": has_link, "status": status}
+                           "contains_link": has_link, **result}
                 except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
                     yield {"path": str(path), "status": "error", "error": "Could not inspect or remove output"}
         except OSError:

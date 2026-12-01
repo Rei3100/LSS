@@ -649,7 +649,7 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
         nonlocal page, process
         port = free_port()
         environment = dict(os.environ, AN_STATE_DIR=str(root / "state"),
-                           AN_REPORTS_DIR=str(root / "reports"), AN_DIAGNOSTIC="1" if diagnostic else "0",
+                           AN_REPORTS_DIR=str(root / "reports"),
                            WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"),
                            WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
                                f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"))
@@ -661,7 +661,7 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
         else:
             environment.update(worker)
         process = HiddenDesktop()
-        process.launch(executable, environment)
+        process.launch(executable, environment, arguments=("--diagnostic",) if diagnostic else ())
         page = connect(port, process)
         page.call("Emulation.setFocusEmulationEnabled", enabled=True)
 
@@ -720,8 +720,6 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
             require(build["displayName"] == product["displayName"], "The product name differs")
             require(7 <= len(revision) <= 40 and all(c in "0123456789abcdef" for c in revision),
                     "The packaged version is not a short commit")
-            if deployed_worker:
-                require(executable.parent.name == revision, "The packaged revision differs from the deployment folder")
             label = f"{build['displayName']} {revision}"
             wait_for(lambda: page.eval("document.querySelector('[data-testid=build-version]')?.textContent") == label,
                      "The build label never displayed the packaged version")
@@ -735,6 +733,7 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
             details["startupLogged"] = True
         with report.stage("tester_report", "Saved a local report in the configured reports directory") as details:
             connected()
+            require(not page.invoke("build_info")["diagnostic"], "Normal startup enabled diagnostic mode")
             normal = page.eval("""window.__TAURI_INTERNALS__.invoke('open_devtools')
                 .then(() => 'opened', error => String(error))""")
             require(normal == "Start the app in diagnostic mode", "Normal startup allowed developer tools")

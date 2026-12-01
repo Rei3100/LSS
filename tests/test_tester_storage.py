@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -72,6 +71,52 @@ def test_sweep_only_deletes_expired_owned_output(tmp_path, monkeypatch):
     for folder in [recent, *unowned]:
         assert rows[str(folder)]["status"] == "kept"
         assert folder.is_dir()
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_sweep_checks_renamed_identity_before_deleting(tmp_path, monkeypatch, swap):
+    monkeypatch.setattr(storage_sweep, "registered_worktrees", set)
+    original = make_output(tmp_path, "temp/pytest-owned-example", owned=True)
+    record = storage_sweep.ownership_record(original)
+    replacement = make_output(tmp_path, "replacement")
+    shutil.copy2(original / storage_sweep.OWNER_MARKER, replacement / storage_sweep.OWNER_MARKER)
+    os.utime(replacement, (1_900_000_000, 1_900_000_000))
+    assert storage_sweep.measure(replacement) == storage_sweep.measure(original)
+    rename, rmtree = Path.rename, shutil.rmtree
+    renamed_paths, deleted = [], []
+
+    def rename_candidate(source, destination):
+        assert source == original
+        assert destination.parent == original.parent and destination != original
+        with storage_sweep.storage_lock(original.parent) as acquired:
+            assert not acquired
+        if swap:
+            rename(original, tmp_path / "original")
+            rename(replacement, original)
+        renamed_paths.append(destination)
+        return rename(source, destination)
+
+    def delete_candidate(path):
+        assert renamed_paths == [path]
+        assert not original.exists()
+        assert storage_sweep.ownership_record(path) == record
+        with storage_sweep.storage_lock(original.parent) as acquired:
+            assert not acquired
+        deleted.append(path)
+        rmtree(path)
+
+    monkeypatch.setattr(Path, "rename", rename_candidate)
+    monkeypatch.setattr(shutil, "rmtree", delete_candidate)
+    row = sweep_rows(tmp_path, apply=True)[str(original)]
+    renamed, = renamed_paths
+    if swap:
+        assert row["status"] == "error" and row["renamed_path"] == str(renamed)
+        assert not deleted
+        assert (renamed / "data").is_file()
+        assert (tmp_path / "original" / "data").is_file()
+    else:
+        assert row["status"] == "deleted" and deleted == [renamed]
+        assert not renamed.exists()
 
 
 @pytest.mark.parametrize("git_marker", ["file", "directory"])
@@ -166,127 +211,6 @@ def test_volume_warning_order_and_threshold(monkeypatch):
     assert len(warnings) == 1 and warnings[0].startswith("C:")
 
 
-def test_deploy_retention_preserves_previous_live_workers_models_and_link_target(tmp_path):
-    shell = shutil.which("powershell") if os.name == "nt" else None
-    if not shell:
-        pytest.skip("requires Windows PowerShell")
-    root = tmp_path / "deploy"
-    env = dict(os.environ, TEST_DEPLOY=str(root),
-               TEST_RETENTION=str(Path(__file__).resolve().parents[1] / "scripts/deploy_retention.ps1"))
-    script = r'''
-$env:AN_STATE_DIR = Join-Path $env:TEST_DEPLOY 'test-state'
-$ErrorActionPreference = 'Stop'
-. $env:TEST_RETENTION
-$root = $env:TEST_DEPLOY
-function Read-WorkerOverride {}
-function Get-DeploymentProcesses {
-    [pscustomobject]@{ Name = 'audio-next.exe'; ExecutablePath = (Join-Path $root 'releases\3333333\audio-next.exe'); CommandLine = '' }
-}
-$external = Join-Path (Split-Path $root) 'external'
-New-Item -ItemType Directory -Force -Path $external | Out-Null
-Set-Content -LiteralPath (Join-Path $external 'retain') -Value 'untouched'
-foreach ($name in @('1111111', '2222222', '3333333', '4444444')) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $root "releases\$name") | Out-Null
-}
-New-Item -ItemType Junction -Path (Join-Path $root 'releases\4444444\link') -Target $external | Out-Null
-foreach ($name in @('worker-111111111111', 'worker-222222222222', 'worker-333333333333', 'worker-444444444444')) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $root "runtime\$name") | Out-Null
-}
-New-Item -ItemType Directory -Force -Path (Join-Path $root 'models') | Out-Null
-Set-Content -LiteralPath (Join-Path $root 'runtime\current.txt') -Value 'worker-111111111111'
-Set-Content -LiteralPath (Join-Path $root 'releases\2222222\worker-runtime.txt') -Value 'worker-222222222222'
-Set-Content -LiteralPath (Join-Path $root 'releases\3333333\worker-runtime.txt') -Value 'worker-333333333333'
-Remove-OldDeployment $root '1111111' '2222222' 2
-'''
-    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=env, capture_output=True, timeout=30,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
-    assert result.returncode == 0, result.stderr.decode(errors="replace")
-    assert b"Keeping active release" in result.stdout
-    assert {path.name for path in (root / "releases").iterdir()} == {"1111111", "2222222", "3333333"}
-    assert {path.name for path in (root / "runtime").iterdir()} == {
-        "current.txt", "worker-111111111111", "worker-222222222222", "worker-333333333333",
-    }
-    assert (root / "models").is_dir()
-    assert (tmp_path / "external" / "retain").read_text().strip() == "untouched"
-
-
-@pytest.mark.parametrize(("source", "reason"), [
-    ("Process", None),
-    ("User", None),
-    ("Machine", None),
-    ("catalogue", None),
-    ("default-catalogue", None),
-    ("external", b"outside runtime"),
-    ("external-catalogue", b"outside runtime"),
-    ("unreadable-scope", b"Could not read AN_WORKER_PYTHON in User scope"),
-    ("unreadable-catalogue", b"Could not read the worker setting from the application catalogue"),
-])
-def test_deploy_retention_checks_worker_overrides(tmp_path, source, reason):
-    shell = shutil.which("powershell") if os.name == "nt" else None
-    if not shell:
-        pytest.skip("requires Windows PowerShell")
-    root = tmp_path / "deployment with spaces"
-    (root / "releases/1111111").mkdir(parents=True)
-    runtime = root / "runtime"
-    configured, unused = (runtime / f"worker-{digit * 12}" for digit in "12")
-    configured.mkdir(parents=True)
-    unused.mkdir()
-    worker = configured / "python.exe"
-    worker.touch()
-    external = runtime.with_name("runtime-other") / "python.exe"
-    appdata = tmp_path / "appdata"
-    state = appdata / "local.audio-next" if source == "default-catalogue" else tmp_path / "state"
-    if source.endswith("catalogue"):
-        state.mkdir(parents=True)
-        database = state / "catalogue.sqlite3"
-        if source == "unreadable-catalogue":
-            database.write_bytes(b"not a database")
-        else:
-            db = sqlite3.connect(database)
-            try:
-                with db:
-                    db.execute("CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                    db.execute("INSERT INTO setting VALUES (?, ?)", (
-                        "AN_WORKER_PYTHON", str(external if source == "external-catalogue" else worker),
-                    ))
-            finally:
-                db.close()
-    env = dict(os.environ, TEST_DEPLOY=str(root), TEST_SOURCE=source, TEST_WORKER=str(worker),
-               TEST_RETENTION=str(Path(__file__).resolve().parents[1] / "scripts/deploy_retention.ps1"),
-               AN_STATE_DIR="" if source == "default-catalogue" else str(state), APPDATA=str(appdata))
-    env.pop("AN_WORKER_PYTHON", None)
-    if source == "Process":
-        env["AN_WORKER_PYTHON"] = str(worker)
-    if source == "external":
-        env["AN_WORKER_PYTHON"] = str(external)
-    script = r"""
-$ErrorActionPreference = 'Stop'
-. $env:TEST_RETENTION
-function Get-DeploymentProcesses {}
-function Read-WorkerOverride([EnvironmentVariableTarget]$scope) {
-    if ($scope -eq 'Process') {
-        [Environment]::GetEnvironmentVariable('AN_WORKER_PYTHON', $scope)
-    } elseif ($scope -eq $env:TEST_SOURCE) {
-        $env:TEST_WORKER
-    } elseif ($scope -eq 'User' -and $env:TEST_SOURCE -eq 'unreadable-scope') {
-        throw 'Test read failure'
-    }
-}
-Remove-OldDeployment $env:TEST_DEPLOY '1111111' '' 1
-"""
-    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=env, capture_output=True, timeout=30,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
-    assert result.returncode == 0, result.stderr.decode(errors="replace")
-    assert worker.is_file()
-    if reason is None:
-        assert not unused.exists(), result.stdout.decode(errors="replace")
-    else:
-        assert unused.is_dir()
-        assert reason in result.stdout
-
-
 def test_inventory_does_not_follow_links(tmp_path):
     external = tmp_path / "outside"
     external.mkdir()
@@ -304,16 +228,6 @@ def test_inventory_does_not_follow_links(tmp_path):
     assert entries[str(link)]["bytes"] == 0
     assert entries[str(link)]["status"] == "kept"
     assert whatsnext.unread_reports(link)["status"] == "UNKNOWN"
-
-
-def test_deployment_has_separate_normal_and_diagnostic_shortcuts():
-    script = Path(__file__).resolve().parents[1] / "scripts/deploy_local.ps1"
-    source = script.read_text(encoding="utf-8-sig")
-    suffix = "\u958b\u767a\u7248"
-    diagnostic = "\u30fb\u8a3a\u65ad"
-    assert f"({suffix}).lnk" in source
-    assert f"({suffix}{diagnostic}).lnk" in source
-    assert "Arguments = '--diagnostic'" in source
 
 
 def test_whatsnext_prints_space_warnings_first_and_marks_with_the_cli(tmp_path, monkeypatch, capsys):

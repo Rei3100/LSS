@@ -21,8 +21,7 @@ const TAIL: usize = 300;
 static LOG: OnceLock<Log> = OnceLock::new();
 
 pub fn enabled() -> bool {
-    env::var("AN_DIAGNOSTIC").as_deref() == Ok("1")
-        || env::args_os().skip(1).any(|arg| arg == "--diagnostic")
+    env::args_os().skip(1).any(|arg| arg == "--diagnostic")
 }
 
 struct Log {
@@ -159,6 +158,25 @@ pub fn record(event: Event, number: Option<i64>) {
     if let Some(log) = LOG.get() {
         let _ = log.write(event, number);
     }
+}
+
+pub fn record_startup_error() {
+    let local_app_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if write_startup_error(LOG.get(), local_app_data.as_deref()).is_err() {
+        eprintln!("startup_error");
+    }
+}
+
+fn write_startup_error(log: Option<&Log>, local_app_data: Option<&Path>) -> io::Result<()> {
+    if log.is_some_and(|log| log.write(Event::StartupError, None).is_ok()) {
+        return Ok(());
+    }
+    let root = local_app_data
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
+    let directory = root.join("audio-next");
+    fs::create_dir_all(&directory)?;
+    fs::write(directory.join("startup-error.txt"), b"startup_error\n")
 }
 
 pub fn trace(event: Event, number: Option<i64>) {
@@ -337,6 +355,20 @@ fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_error_falls_back_before_initialization_and_when_state_is_unusable() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        fs::write(&state, b"not a directory").unwrap();
+        let log = Log { dir: state.join("logs"), diagnostic: false };
+        let event = temp.path().join("audio-next/startup-error.txt");
+        for unavailable in [None, Some(&log)] {
+            write_startup_error(unavailable, Some(temp.path())).unwrap();
+            assert_eq!(fs::read(&event).unwrap(), b"startup_error\n");
+            fs::remove_file(&event).unwrap();
+        }
+    }
 
     #[test]
     fn startup_returns_while_another_writer_holds_the_lock() {

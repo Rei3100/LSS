@@ -113,32 +113,38 @@ def test_restart_reuses_worker_mode_and_state_until_final_cleanup(tmp_path, monk
     monkeypatch.setattr(acceptance.shutil, "which", lambda name: name)
     monkeypatch.setenv("AN_WORKER_PYTHON", "inherited-python.exe")
     monkeypatch.setenv("AN_MODELS_DIR", "inherited-models")
+    monkeypatch.setenv("AN_DIAGNOSTIC", "1")
     for check in ("check_ime", "check_playback", "check_zip", "check_dpi", "check_tags",
                   "check_views", "check_listening", "check_now_playing"):
         monkeypatch.setattr(acceptance, check, Mock())
-    exe = tmp_path / "releases" / "abcd123" / "audio-next.exe"
+    exe = tmp_path / "releases" / "v1" / "audio-next.exe"
     exe.parent.mkdir(parents=True)
     exe.touch()
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     rows = [{"id": index, "title": title} for index, (_, title, _) in enumerate(TRACKS, 1)]
-    first, restarted = Mock(), Mock()
+    normal, first, restarted = Mock(), Mock(), Mock()
+    normal.invoke.side_effect = lambda command, **kwargs: {
+        "build_info": {"displayName": "audio-next", "revision": "abcd123", "diagnostic": False},
+    }[command]
+    normal.eval.side_effect = lambda expression: (
+        "Start the app in diagnostic mode" if "open_devtools" in expression else "audio-next abcd123"
+    )
     first.invoke.side_effect = lambda command, **kwargs: {
         "list_tracks": {"rows": rows}, "set_volume": None, "playback_state": {"volume": 0},
-        "build_info": {"displayName": "audio-next", "revision": "abcd123"},
+        "build_info": {"diagnostic": True},
     }[command]
     restarted.invoke.side_effect = lambda command, **kwargs: {
         "set_volume": None, "playback_state": {"volume": 0},
     }[command]
-    first.eval.return_value = "audio-next abcd123"
     restarted.eval.side_effect = lambda expression: (
         acceptance.EXTRACTION_REQUEST if "strong" in expression else
         "completed" if "job-row-7" in expression else "nav-jobs"
     )
-    monkeypatch.setattr("cdp.connect", Mock(side_effect=[first, restarted]))
-    monkeypatch.setattr("cdp.free_port", Mock(side_effect=[1234, 5678]))
-    desktop, second_desktop = Mock(), Mock()
-    monkeypatch.setattr("hidden_desktop.HiddenDesktop", Mock(side_effect=[desktop, second_desktop]))
+    monkeypatch.setattr("cdp.connect", Mock(side_effect=[normal, first, restarted]))
+    monkeypatch.setattr("cdp.free_port", Mock(side_effect=[1234, 3456, 5678]))
+    desktop, diagnostic_desktop, second_desktop = Mock(), Mock(), Mock()
+    monkeypatch.setattr("hidden_desktop.HiddenDesktop", Mock(side_effect=[desktop, diagnostic_desktop, second_desktop]))
     count = Mock(side_effect=[0, *([len(TRACKS)] * 10)])
     monkeypatch.setattr(acceptance, "library_count", count)
 
@@ -148,15 +154,18 @@ def test_restart_reuses_worker_mode_and_state_until_final_cleanup(tmp_path, monk
         details["jobState"] = "completed"
         return 7
 
-    def launch_again(executable, environment):
+    def launch_again(executable, environment, *, arguments):
         first.close.assert_called_once()
-        desktop.close.assert_called_once()
+        diagnostic_desktop.close.assert_called_once()
+        assert arguments == ()
         assert Path(environment["AN_STATE_DIR"]).is_dir()
         assert (Path(environment["AN_STATE_DIR"]).parent / "fixtures.zip").is_file()
 
     monkeypatch.setattr(acceptance, "check_extraction", finish_extraction)
     monkeypatch.setattr(acceptance, "import_library", Mock())
-    def launch_first(executable, environment):
+    def launch_first(executable, environment, *, arguments):
+        assert arguments == ()
+        assert environment["AN_DIAGNOSTIC"] == "1"
         logs = Path(environment["AN_STATE_DIR"]) / "logs"
         logs.mkdir()
         (logs / "app-0.jsonl").write_text(json.dumps({"event": "startup"}) + chr(10), encoding="utf-8")
@@ -167,6 +176,9 @@ def test_restart_reuses_worker_mode_and_state_until_final_cleanup(tmp_path, monk
     second_desktop.launch.side_effect = launch_again
     worker, models = tmp_path / "python.exe", tmp_path / "models"
     assert run(exe, evidence, worker, models, deployed_worker=deployed) == 0
+    normal.close.assert_called_once()
+    desktop.close.assert_called_once()
+    assert diagnostic_desktop.launch.call_args.kwargs["arguments"] == ("--diagnostic",)
     initial = desktop.launch.call_args.args[1]
     after = second_desktop.launch.call_args.args[1]
     for name, value in worker_environment(worker, models).items():
