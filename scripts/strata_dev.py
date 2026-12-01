@@ -422,13 +422,29 @@ def start_ready(home, model, profile):
     raise RuntimeError('Strata did not become healthy within 1200 seconds; inspect the private runtime logs')
 
 
-def worker(home, model, args):
+def require_ready_model(home, model, profile):
+    for filename, _digest, size in PROFILES[profile]['files']:
+        path = model.parent / filename
+        if not path.exists() or path.stat().st_size != size:
+            raise RuntimeError('Install the pinned Strata model first: python scripts/strata_dev.py install')
+    from dev_hot_paths import require_hot
+    require_hot(home, 'Strata runtime')
+    require_hot(model, 'Strata model')
+
+
+def memory_blocker(profile):
     from gpu_run import memory_headroom
     commit, ram = memory_headroom()
-    minimum_ram, minimum_commit = admission_requirements(args.profile)
+    minimum_ram, minimum_commit = admission_requirements(profile)
     # Q36 retains every expert on CPU; Coder's low-RAM route splits CPU/GPU.
     if ram < minimum_ram or commit < minimum_commit:
-        raise RuntimeError(f'Strata {args.profile} needs {minimum_ram} GB free RAM and {minimum_commit} GB commit headroom; available RAM={ram:.2f}, commit={commit:.2f} GB')
+        return (f'Strata {profile} needs {minimum_ram} GB free RAM and {minimum_commit} GB commit headroom'
+                f' (available RAM={ram:.2f}, commit={commit:.2f} GB)')
+
+
+def worker(home, model, args):
+    if reason := memory_blocker(args.profile):
+        raise RuntimeError(reason)
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', PORT))  # refuse an occupied port before acquiring ownership
     started = False
@@ -551,7 +567,6 @@ def main():
     parser.add_argument('--profile', choices=PROFILES, default='coder')
     parser.add_argument('--bench', help='after the smoke cases, run the generic coding bench under this label (results beside --out)')
     parser.add_argument('--bench-only', help='comma-separated bench task ids')
-    parser.add_argument('--defer-marker', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--duty', type=float, help='process duty within the recorded development load authorization')
     parser.add_argument('--variant', choices=['standard', 'quiet-exact', 'quiet-bounded', 'hardware-max'])
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
@@ -607,13 +622,7 @@ def main():
     elif args.worker:
         worker(home, model, args)
     else:
-        for filename, _digest, size in PROFILES[args.profile]['files']:
-            path = model.parent / filename
-            if not path.exists() or path.stat().st_size != size:
-                raise RuntimeError('Install the pinned Strata model first: python scripts/strata_dev.py install')
-        from dev_hot_paths import require_hot
-        require_hot(home, 'Strata runtime')
-        require_hot(model, 'Strata model')
+        require_ready_model(home, model, args.profile)
         command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata development',
                                 '--needs', 'cpu,disk', '--owned-job',
                                 '--duty', str(args.duty), '--protect', str(home), '--protect', str(model.parent), '--',
@@ -623,8 +632,6 @@ def main():
         if args.bench:
             command += ['--bench', args.bench] + (['--bench-only', args.bench_only] if args.bench_only else [])
         command[4:4] = performance_args()
-        if args.defer_marker is not None:
-            command[2:2] = ['--defer-marker', str(args.defer_marker)]
         if args.command == 'trial':
             command[4:4] = ['--cap-receipt', str(args.out / 'cap.json')]
             return supervise_trial(command, args.out)

@@ -105,3 +105,22 @@ def test_a_job_waits_for_memory_headroom_and_starts_once_it_is_there(monkeypatch
     gpu_run.wait_for_memory("job", log=lines.append)
     assert len(lines) == 1 and "job waits" in lines[0]
     assert next(readings, None) is None                      # returned at the first reading with headroom
+
+
+def test_stop_matching_reports_only_successful_taskkill_pids(monkeypatch):
+    from scripts import batch
+
+    monkeypatch.setattr(batch.os, "getpid", lambda: 1)
+    rows = [
+        {"ProcessId": pid, "ParentProcessId": 0, "CommandLine": "predecessor"}
+        for pid in (101, 102)
+    ]
+
+    def run(command, **kwargs):
+        if command[0] == "powershell":
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(rows))
+        assert command[0] == "taskkill"
+        return subprocess.CompletedProcess(command, int(command[2] == "101"))
+
+    monkeypatch.setattr(batch.subprocess, "run", run)
+    assert batch.stop_matching(["predecessor"]) == [102]

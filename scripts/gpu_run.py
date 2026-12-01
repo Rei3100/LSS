@@ -38,6 +38,10 @@ HOLDER = Path(os.path.expandvars(r"%LOCALAPPDATA%\LSS-dev\gpu-holder.json"))
 _BASE_INTERPRETER_ENV = "LSS_GPU_RUN_BASE_INTERPRETER"
 
 
+class _LeaseBusy(RuntimeError):
+    pass
+
+
 def _holder() -> str:
     try:
         row = json.loads(HOLDER.read_text(encoding="utf-8"))
@@ -326,6 +330,7 @@ def main(argv=None) -> int:
     parser.add_argument("--needs", type=pc_state.parse_needs, default=(),
                         help="additional heavy resources, comma-separated")
     parser.add_argument("--defer-marker", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--defer-if-lease-held", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-request", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--duty", type=float, default=0.25, help="fraction of each period the job runs (1 = no cap)")
     parser.add_argument("--period", type=float, default=1.0, help="suspend/resume cycle in seconds")
@@ -390,14 +395,15 @@ def _run_reserved(args, command, environment) -> int:
     needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *getattr(args, "needs", ()))))
     reported_wait = False
     stop_request = getattr(args, "stop_request", None)
+    request = json.loads(stop_request.read_text(encoding="utf-8")) if stop_request is not None else {}
     stop_details = {}
-    if stop_request is not None:
-        request = json.loads(stop_request.read_text(encoding="utf-8"))
-        if "stopped" in request:
-            stop_details["stopped"] = request["stopped"]
+    if request.get("stopped"):
+        stop_details["stopped"] = request["stopped"]
 
     def on_wait():
         nonlocal reported_wait
+        if getattr(args, "defer_if_lease_held", False):
+            raise _LeaseBusy
         if not reported_wait:
             print(f"[gpu_run] waiting for the GPU: held by {_holder()}", flush=True)
             reported_wait = True
@@ -407,24 +413,29 @@ def _run_reserved(args, command, environment) -> int:
 
     while True:
         wait_for_memory(args.purpose, log=report)
-        if "stopped" not in stop_details and pc_state.check(needs, report=report):
+        if not stop_details and pc_state.check(needs, report=report):
             return _deferred(args, "sustained owner load on requested resources", **stop_details)
         if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
             return deferred
         command, environment_for_child = dev_launch.prepare(command, environment)
-        if stop_request is not None and "stopped" not in stop_details:
+        if not stop_details and (patterns := request.pop("patterns", [])):
             from scripts.batch import stop_matching
 
-            stop_details["stopped"] = stop_matching(request["patterns"])
-            pc_state.write_state(stop_request, stop_details)
-        with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
+            if stopped := stop_matching(patterns):
+                stop_details["stopped"] = stopped
+                pc_state.write_state(stop_request, stop_details)
+        try:
+            lease = WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None)
+        except _LeaseBusy:
+            return _deferred(args, "GPU lease held", **stop_details)
+        with lease:
             commit, ram = memory_headroom()
             if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
                 return deferred
             if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB:
                 continue
             # Once the predecessor is stopped, its replacement has admission.
-            if "stopped" not in stop_details and not pc_state.clear_now(needs):
+            if not stop_details and not pc_state.clear_now(needs):
                 continue
             return _run_with_lease(args, command, environment_for_child)
 

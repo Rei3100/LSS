@@ -13,9 +13,9 @@ Rules (every one is a refusal, never a silent skip, and writes a receipt to `.st
   must equal the signed feed's SHA256 when the archive is kept on disk.
 - Gate: `strata_dev.py smoke --bench` (exact JSON/identifier controls plus the generic coding bench). Fewer previously
   passing tasks than the baseline minus the tolerance, a failed smoke or a decode-speed drop below 70% reverts with
-  `strata components rollback` and the previous pin. A launcher deferral (exit 3 with a marker) keeps the gate pending
-  in a separate record and restores the previous engine and pin until the next apply.
-- Nothing runs while the LSS GPU lease is held (exit 3, receipt `skipped`), so the updater never fights a job.
+  `strata components rollback` and the previous pin.
+- GPU lease, quiet mode, and sustained GPU, GPU memory, CPU and disk load are checked before the signed feed check
+  for `apply`. If the start is deferred (exit 3), Strata is unchanged. Update and validation share that GPU lease.
   The schedule is the user-level agent kit's task "Agent Kit DevTools Update" (every 15 min, at logon and at session
   start; `strata` entry of ~/.agent-kit/updaters.json runs `apply` and treats exit 3 as blocked).
 """
@@ -53,6 +53,7 @@ FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 GATE_TASKS = ('parse_duration,split_csv_line,merge_intervals,shortest_path,find_duplicate_files,safe_join,LRUCache,'
               'extract_semver,toposort,fix_rolling_average,write_test_slugify,longctx_add_trimmed_mean,longctx_fix_quantiles')
 SPEED_FLOOR = 0.70
+APPLY_EXIT = {'current': 0, 'dry-run': 0, 'applied': 0, 'refused': 2, 'deferred': DEFERRED}
 
 
 class Refused(RuntimeError):
@@ -102,6 +103,8 @@ def regression(baseline: dict | None, result: dict, tolerance=1) -> str | None:
         return 'smoke failed'
     if not result.get('ids_run'):
         return f"coding bench produced no result (gate exit {result.get('exit')})"
+    if result.get('exit', 0) != 0:
+        return f"validation failed (gate exit {result['exit']})"
     if baseline and baseline.get('ids_run'):
         common = set(baseline.get('ids_run') or []) & set(result.get('ids_run') or [])
         lost = sorted((set(baseline.get('passed_ids', [])) & common) - set(result.get('passed_ids', [])))
@@ -182,16 +185,37 @@ class Ops:
             probe.settimeout(1)
             return probe.connect_ex(('127.0.0.1', self.dev.PORT)) == 0
 
-    def run_update(self, tag: str, out: Path) -> dict:
-        """The official updater under the GPU lease (it test-starts the new engine on the GPU)."""
-        self.dev.recover_stale(self.home)  # a dead launch's record otherwise blocks the engine step as "serving"
-        worker = [sys.executable, str(Path(__file__).resolve()), '_update-worker', '--tag', tag, '--out', str(out)]
+    def run_admitted(self, pin: dict, out: Path, **options) -> tuple[int, dict]:
+        """Admit the update and its gate together, using the gate's configured process duty."""
+        request = out / 'request.json'
+        marker = out / 'start.defer.json'
+        result = out / 'result.json'
+        worker = [sys.executable, str(Path(__file__).resolve()), '_update-worker',
+                  '--request', str(request.resolve()), '--out', str(out.resolve())]
         command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--needs', 'cpu,disk',
-                   '--purpose', 'Strata update', '--owned-job', '--duty', '1',
-                   '--protect', str(self.home), '--protect', str(self.model.parent), '--', *worker]
-        code = subprocess.run(command, creationflags=FLAGS, stdin=subprocess.DEVNULL).returncode
-        report = json.loads(out.read_text(encoding='utf-8')) if out.exists() else {'ok': False, 'error': {'message': f'worker exit {code}'}}
-        return report
+                   '--purpose', 'Strata update', '--owned-job', '--defer-if-lease-held',
+                   '--duty', str(self.dev.study_duty()),
+                   *self.dev.performance_args(), '--defer-marker', str(marker.resolve()),
+                   '--protect', str(self.home), '--protect', str(self.model.parent), '--protect', str(out), '--', *worker]
+        write_state(request, {'pin_before': pin, 'options': options})
+        try:
+            code = subprocess.run(command, creationflags=FLAGS, stdin=subprocess.DEVNULL).returncode
+        finally:
+            request.unlink(missing_ok=True)
+        if result.exists():
+            return code, json.loads(result.read_text(encoding='utf-8'))
+        deferred = read_state(marker) if code == DEFERRED else None
+        marker.unlink(missing_ok=True)
+        if isinstance(deferred, dict) and deferred.get('reason'):
+            return DEFERRED, {'status': 'deferred', 'reason': deferred['reason']}
+        return 1, {'status': 'error', 'reason': f'update worker produced no result (exit {code})'}
+
+    def require_ready_model(self) -> None:
+        self.dev.require_ready_model(self.home, self.model, 'coder')
+
+    def run_update(self, tag: str) -> dict:
+        self.dev.recover_stale(self.home)  # a dead launch's record otherwise blocks the engine step as "serving"
+        return self.cli_json('update', '--output', 'json', '--wait', '0', '--feed', f'{REPO}/releases/download/{tag}')
 
     def archive_sha(self, name: str) -> str | None:
         for root in (self.home / 'components', self.home / 'downloads'):
@@ -201,22 +225,15 @@ class Ops:
         return None
 
     def gate(self, label: str, out: Path, candidate: dict) -> dict:
-        """Smoke + generic bench in ONE model load under the lease; returns the summary the comparison needs."""
+        """Smoke and bench run directly under the update worker's existing GPU lease."""
         smoke = out / 'smoke.json'
-        marker = out / f'gate-{uuid4().hex}.defer.json'
         gate_pin = (out / 'gate-pin.json').resolve()
         write_state(gate_pin, candidate)
-        code = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'strata_dev.py'), 'smoke', '--out', str(smoke), '--bench', label,
-                               '--bench-only', GATE_TASKS, '--defer-marker', str(marker)],
+        code = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'strata_dev.py'), 'smoke', '--worker',
+                               '--out', str(smoke), '--bench', label, '--bench-only', GATE_TASKS],
                               creationflags=FLAGS, stdin=subprocess.DEVNULL,
                               env={**os.environ, 'LSS_STRATA_PIN': str(gate_pin)}).returncode
         result = {'smoke_passed': False, 'exit': code}
-        deferred = read_state(marker) if code == DEFERRED else None
-        marker.unlink(missing_ok=True)
-        if code == DEFERRED:
-            if isinstance(deferred, dict) and deferred.get('reason'):
-                result['deferred'] = deferred
-            return result
         with contextlib.suppress(OSError, ValueError):
             result['smoke_passed'] = bool(json.loads(smoke.read_text(encoding='utf-8')).get('passed'))
         with contextlib.suppress(OSError, ValueError):
@@ -228,7 +245,7 @@ class Ops:
 
     def installed_engine(self) -> str | None:
         report = self.cli_json('components', 'engine', '--output', 'json')
-        return (report.get('engine') or report).get('version') if isinstance(report, dict) else None
+        return (report.get('engine') or {}).get('version') if report.get('ok') else None
 
 
 def bench_digest(bench: dict) -> dict:
@@ -271,119 +288,116 @@ def single_instance(directory: Path = RECEIPTS):
             lock.unlink()
 
 
-def pending_candidate(pin, directory):
-    record = read_state(directory / 'pending-gate.json')
-    if isinstance(record, dict) and record.get('pin_before') == pin:
-        return record['candidate']
-    return None
-
-
-def do_check(ops, pin, *, directory: Path = RECEIPTS, **options) -> dict:
-    if pin.get('pending_gate'):
-        return pin['pending_gate']
-    candidate = pending_candidate(pin, directory)
-    if candidate:
-        return candidate['pending_gate']
+def do_check(ops, pin, **options) -> dict:
     tag = ops.latest_tag()
     decision = decide(ops.check(tag), pin, **options)
     decision['tag'] = tag
     return decision
 
 
-def do_apply(ops, pin, *, directory: Path = RECEIPTS, allow_minor=False, force=False, tolerance=1, dry_run=False,
-             save=strata_pin.save) -> tuple[int, dict]:
+def do_apply(ops, pin, *, directory: Path = RECEIPTS, allow_minor=False, force=False, tolerance=1,
+             dry_run=False) -> tuple[int, dict]:
     started = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     receipt = {'command': 'apply', 'started_utc': started, 'pin_before': pin, 'status': 'running'}
     out = directory / f"{started.replace(':', '')}-{uuid4().hex}"
-    pending_path = directory / 'pending-gate.json'
     write_receipt(receipt, directory)
 
-    def finish(status, code, **extra):
+    def finish(code, status, **extra):
         receipt.update(status=status, **extra)
         write_receipt(receipt, directory)
         return code, receipt
 
-    previous = pin
-    needs_rollback = False
     try:
-        legacy_pending = pin.get('pending_gate')
-        decision = do_check(ops, pin, directory=directory, allow_minor=allow_minor, force=force)
-        receipt['decision'] = decision
-        if decision['action'] == 'current':
-            return finish('current', 0)
-        if decision['action'] == 'refuse':
-            return finish('refused', 2, reason=decision['reason'])
+        options = {'allow_minor': allow_minor, 'force': force, 'tolerance': tolerance}
         if dry_run:
-            return finish('dry-run', 0)
+            result = apply_update(ops, pin, out, dry_run=True, **options)
+            return finish(APPLY_EXIT.get(result['status'], 1), **result)
         if ops.lease_held() or ops.server_running():
-            return finish('skipped', 3, reason='GPU lease held or a Strata server is running')
-        out.mkdir(parents=True, exist_ok=True)
-        if legacy_pending:
-            if ops.installed_engine() != pin['engine']:
-                raise Refused('installed engine differs from the pending Strata pin')
-            candidate = pin
-            previous = pin['previous']
-            needs_rollback = True
-        else:
-            update = ops.run_update(decision['tag'], out / 'update.json')
-            receipt['update'] = update
-            if not update.get('ok'):
-                return finish('failed-update', 1, reason=str(update.get('error', update))[:500], reverted=False)
-            needs_rollback = True
-            kept = ops.archive_sha(decision['engine_archive'])
-            if kept is not None and kept != decision['engine_sha256']:
-                needs_rollback = False
-                ops.rollback()
-                return finish('reverted', 1, reason='installed engine archive hash differs from the signed feed', reverted=True)
-            control = (update.get('control') or {}).get('installed') or decision.get('control_offered') or pin['control']
-            candidate = step_pin(pin, decision, decision['tag'], str(control), pin.get('bench_baseline'))
-            candidate['pending_gate'] = decision
-        label = f"update-{decision['offered_engine']}"
-        gate = ops.gate(label, out, candidate)
-        receipt['gate'] = gate
-        if gate.get('exit') == DEFERRED and gate.get('deferred'):
-            write_state(pending_path, {'pin_before': previous, 'candidate': candidate})
-            needs_rollback = False
-            rolled = ops.rollback()
-            receipt['rollback'] = rolled
-            save(previous)
-            if not rolled.get('ok', True):
-                return finish('error', 1, reason='could not restore the previous Strata engine', reverted=False)
-            return finish('deferred', DEFERRED, reason=gate['deferred']['reason'])
-        why = regression(previous.get('bench_baseline'), gate, tolerance)
+            return finish(DEFERRED, 'deferred', reason='GPU lease held or a Strata server is running')
+        code, result = ops.run_admitted(pin, out, **options)
+        return finish(code, **result)
+    except Refused as exc:
+        return finish(2, 'refused', reason=str(exc))
+    except Exception as exc:  # unattended: retain the cause in the receipt
+        return finish(1, 'error', reason=f'{type(exc).__name__}: {exc}')
+
+
+def apply_update(ops, pin, out, *, allow_minor=False, force=False, tolerance=1,
+                 dry_run=False, save=strata_pin.save) -> dict:
+    """Apply one signed step after admission. Keep the normal pin until the gate passes."""
+    result = {}
+    changed = False
+
+    def revert(reason, rejected_pin=None):
+        nonlocal changed
+        changed = False  # a second rollback would switch back to the candidate
+        rolled = result['rollback'] = ops.rollback()
+        if not rolled.get('ok', True):
+            return dict(result, status='error', reason=f'{reason}; engine rollback failed', reverted=False)
+        if rejected_pin is not None:
+            save(rejected_pin)
+        return dict(result, status='reverted', reason=reason, reverted=True)
+
+    try:
+        decision = result['decision'] = do_check(ops, pin, allow_minor=allow_minor, force=force)
+        if decision['action'] == 'current':
+            return dict(result, status='current')
+        if decision['action'] == 'refuse':
+            return dict(result, status='refused', reason=decision['reason'])
+        if dry_run:
+            return dict(result, status='dry-run')
+        ops.require_ready_model()
+        update = result['update'] = ops.run_update(decision['tag'])
+        steps = {row['component']: row for row in update.get('results', [])}
+        changed = steps.get('engine', {}).get('changed') is True
+        installed = result['installed_engine_after'] = ops.installed_engine()
+        if installed is not None:
+            changed = installed != pin['engine']
+        if not update.get('ok'):
+            why = str(update.get('error', update))[:500]
+            return revert(why) if changed else dict(result, status='failed-update', reason=why, reverted=False)
+        if installed != decision['offered_engine']:
+            why = f"expected engine {decision['offered_engine']} after the update, found {installed}"
+            return revert(why) if changed else dict(result, status='failed-update', reason=why, reverted=False)
+        kept = ops.archive_sha(decision['engine_archive'])
+        if kept is not None and kept != decision['engine_sha256']:
+            return revert('installed engine archive hash differs from the signed feed')
+        control_step = steps.get('control', {})
+        control = control_step.get('installed_after') or control_step.get('installed_before') or control_step.get('installed')
+        control = control or (update.get('control') or {}).get('installed') or decision.get('control_installed') or pin['control']
+        candidate = step_pin(pin, decision, decision['tag'], str(control), pin.get('bench_baseline'))
+        gate = result['gate'] = ops.gate(f"update-{decision['offered_engine']}", out, candidate)
+        why = regression(pin.get('bench_baseline'), gate, tolerance)
         if why:
-            needs_rollback = False
-            rolled = ops.rollback()
-            save(strata_pin.revert(candidate))
-            pending_path.unlink(missing_ok=True)
-            receipt['rollback'] = rolled
-            return finish('reverted', 1, reason=why, reverted=True)
+            return revert(why, strata_pin.revert(candidate))
         baseline = {k: gate.get(k) for k in ('label', 'ids_run', 'passed_ids', 'decode_tok_s')}
         final = {**candidate, 'bench_baseline': baseline}
-        del final['pending_gate']
         save(final)
-        needs_rollback = False
-        pending_path.unlink(missing_ok=True)
-        return finish('applied', 0, pin_after=final)
+        return dict(result, status='applied', pin_after=final)
     except Refused as exc:
-        return finish('refused', 2, reason=str(exc))
-    except Exception as exc:  # unattended: leave a receipt, and put the previous version back if a step was begun
+        return dict(result, status='refused', reason=str(exc))
+    except Exception as exc:
         reverted = False
-        if needs_rollback:
+        if changed:
             with contextlib.suppress(Exception):
-                rolled = ops.rollback()
-                save(previous)
+                rolled = result['rollback'] = ops.rollback()
                 reverted = rolled.get('ok', True)
-        return finish('error', 1, reason=f'{type(exc).__name__}: {exc}', reverted=reverted)
+        return dict(result, status='error', reason=f'{type(exc).__name__}: {exc}', reverted=reverted)
 
 
-def update_worker(tag: str, out: Path) -> int:
-    import strata_dev
-    home, _model = strata_dev.paths('coder')
+def update_worker(request: Path, out: Path) -> int:
+    plan = json.loads(request.read_text(encoding='utf-8'))
     ops = Ops()
-    report = ops.cli_json('update', '--output', 'json', '--wait', '0', '--feed', f'{REPO}/releases/download/{tag}')
-    out.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    return 0 if report.get('ok') else 1
+    if ops.server_running():
+        reason = 'a Strata server is running'
+    else:
+        reason = ops.dev.memory_blocker('coder')
+    if reason:
+        result = {'status': 'deferred', 'reason': reason}
+    else:
+        result = apply_update(ops, plan['pin_before'], out, **plan['options'])
+    write_state(out / 'result.json', result)
+    return APPLY_EXIT.get(result['status'], 1)
 
 
 def main(argv=None) -> int:
@@ -393,11 +407,13 @@ def main(argv=None) -> int:
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--tolerance', type=int, default=1, help='previously passing bench tasks that may fail before reverting')
-    parser.add_argument('--tag')
+    parser.add_argument('--request', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--out', type=Path)
     args = parser.parse_args(argv)
     if args.command == '_update-worker':
-        return update_worker(args.tag, args.out)
+        if args.request is None or args.out is None:
+            parser.error('_update-worker requires --request and --out')
+        return update_worker(args.request, args.out)
     ops = Ops()
     if args.command == 'check':
         decision = do_check(ops, strata_pin.load(), allow_minor=args.allow_minor, force=args.force)
@@ -406,15 +422,21 @@ def main(argv=None) -> int:
     with single_instance():
         pin = strata_pin.load()
         if args.command == 'rollback':
+            try:
+                previous = strata_pin.revert(pin)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
             if ops.lease_held() or ops.server_running():
                 print('GPU lease held or a Strata server is running', file=sys.stderr)
-                return 3
+                return DEFERRED
             rolled = ops.rollback()
-            strata_pin.save(strata_pin.revert(pin))
-            (RECEIPTS / 'pending-gate.json').unlink(missing_ok=True)
+            ok = rolled.get('ok', True)
+            if ok:
+                strata_pin.save(previous)
             write_receipt({'command': 'rollback', 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                           'status': 'rolled-back', 'result': rolled})
-            return 0 if rolled.get('ok', True) else 1
+                           'status': 'rolled-back' if ok else 'failed-rollback', 'result': rolled})
+            return 0 if ok else 1
         code, receipt = do_apply(ops, pin, allow_minor=args.allow_minor, force=args.force, tolerance=args.tolerance,
                                  dry_run=args.dry_run)
         print(json.dumps({k: receipt.get(k) for k in ('status', 'reason', 'decision')}, indent=2))

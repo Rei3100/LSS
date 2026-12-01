@@ -152,8 +152,10 @@ def stop_matching(patterns: list[str]) -> list[int]:
         cmdline = row.get("CommandLine") or ""
         if row["ProcessId"] in protected or not any(re.search(p, cmdline) for p in patterns):
             continue
-        subprocess.run(["taskkill", "/PID", str(row["ProcessId"]), "/T", "/F"], capture_output=True, creationflags=NOWIN)
-        stopped.append(row["ProcessId"])
+        killed = subprocess.run(["taskkill", "/PID", str(row["ProcessId"]), "/T", "/F"],
+                                capture_output=True, creationflags=NOWIN)
+        if killed.returncode == 0:
+            stopped.append(row["ProcessId"])
     return stopped
 
 
@@ -310,7 +312,7 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
                 return rc
             marker.unlink()
             deferred = True
-            if "stopped" in result:
+            if result.get("stopped"):
                 row["stopped"] = result["stopped"]
             row["deferred"] = result["reason"]
             receipt["status"] = "deferred"
@@ -325,7 +327,7 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
         if stop_request:
             result = pc_state.read_state(stop_request)
             stop_request.unlink(missing_ok=True)
-            if result is not None and "stopped" in result:
+            if result and result.get("stopped"):
                 row["stopped"] = result["stopped"]
         if gpu:
             marker.unlink(missing_ok=True)
@@ -399,7 +401,8 @@ def _run_queue_owned(path: Path) -> int:
             if failure:
                 break
             if step.get("stop_first") and not step.get("gpu"):
-                row["stopped"] = stop_matching(step["stop_first"])
+                if stopped := stop_matching(step["stop_first"]):
+                    row["stopped"] = stopped
             command = list(step["cmd"])
             duty = float(step.get("duty", DEFAULT_DUTY))
             start = time.time()

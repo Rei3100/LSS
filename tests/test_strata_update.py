@@ -2,14 +2,15 @@
 import copy
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import strata_pin  # noqa: E402
 import strata_update as up  # noqa: E402
-import pytest
 
 SHA = 'ab' * 32
 
@@ -89,10 +90,12 @@ def test_regression_rules():
 
 
 class FakeOps:
-    def __init__(self, gate=None, held=False, update_ok=True, archive=None):
+    def __init__(self, gate=None, held=False, update_ok=True, archive=None, installed='0.1.54'):
         self.calls, self.held, self.update_ok = [], held, update_ok
         self._gate = gate or {'smoke_passed': True, 'ids_run': ['a', 'b'], 'passed_ids': ['a', 'b'], 'decode_tok_s': 40}
         self.archive = archive
+        self.installed = installed
+        self.saved = []
 
     def latest_tag(self):
         return 'v0.2.8'
@@ -107,9 +110,21 @@ class FakeOps:
     def server_running(self):
         return False
 
-    def run_update(self, tag, out):
+    def run_admitted(self, pin, out, **options):
+        result = up.apply_update(self, pin, out, save=self.saved.append, **options)
+        return up.APPLY_EXIT.get(result['status'], 1), result
+
+    def require_ready_model(self):
+        pass
+
+    def run_update(self, tag):
         self.calls.append('update')
-        return {'ok': self.update_ok, 'control': {'installed': '0.1.54'}, 'error': {'message': 'no'}}
+        return {'ok': self.update_ok, 'error': {'message': 'no'},
+                'results': [{'component': 'control', 'installed': '0.1.53', 'installed_after': '0.1.54'}]}
+
+    def installed_engine(self):
+        self.calls.append('installed')
+        return self.installed
 
     def archive_sha(self, name):
         return self.archive
@@ -124,15 +139,16 @@ class FakeOps:
 
 
 def run(tmp_path, ops, **kwargs):
-    saved = []
     pin = {**default_pin(), 'bench_baseline': {'ids_run': ['a', 'b'], 'passed_ids': ['a', 'b'], 'decode_tok_s': 40}}
-    code, receipt = up.do_apply(ops, pin, directory=tmp_path, save=saved.append, **kwargs)
-    return code, receipt, saved, pin
+    code, receipt = up.do_apply(ops, pin, directory=tmp_path, **kwargs)
+    return code, receipt, ops.saved, pin
 
 
 def test_apply_success_moves_pin_one_step_and_keeps_previous(tmp_path):
-    code, receipt, saved, pin = run(tmp_path, FakeOps())
+    ops = FakeOps()
+    code, receipt, saved, pin = run(tmp_path, ops)
     assert code == 0 and receipt['status'] == 'applied'
+    assert ops.calls == ['check', 'update', 'installed', 'gate']
     final = saved[-1]
     assert final['engine'] == '0.1.54' and final['control'] == '0.1.54' and final['release_tag'] == 'v0.2.8'
     assert final['previous']['engine'] == '0.1.52' and final['bench_baseline']['ids_run'] == ['a', 'b']
@@ -151,76 +167,115 @@ def test_apply_reverts_when_smoke_fails(tmp_path):
     assert code == 1 and receipt['reason'] == 'smoke failed' and saved[-1]['engine'] == '0.1.52'
 
 
-@pytest.mark.parametrize('exit_code, marker_written', [(3, True), (3, False), (1, True)])
-def test_gate_requires_both_launcher_marker_and_exit_code(monkeypatch, tmp_path, exit_code, marker_written):
+def test_gate_uses_the_existing_lease_and_candidate_pin(monkeypatch, tmp_path):
     def launch(command, **kwargs):
-        marker = tmp_path / command[command.index('--defer-marker') + 1]
+        assert Path(command[1]).name == 'strata_dev.py'
+        assert command[2:4] == ['smoke', '--worker']
         gate_pin = Path(kwargs['env']['LSS_STRATA_PIN'])
         assert json.loads(gate_pin.read_text()) == default_pin()
-        if marker_written:
-            marker.write_text(json.dumps({'reason': 'owner load'}), encoding='utf-8')
-        return up.subprocess.CompletedProcess(command, exit_code)
+        return up.subprocess.CompletedProcess(command, 3)
 
     monkeypatch.setattr(up.subprocess, 'run', launch)
     gate = up.Ops.gate(None, 'test', tmp_path, default_pin())
-    assert gate.get('deferred') == ({'reason': 'owner load'} if exit_code == 3 and marker_written else None)
-    assert gate['smoke_passed'] is False
-    assert up.regression(None, gate) == 'smoke failed'
+    assert gate == {'smoke_passed': False, 'exit': 3}
 
 
-@pytest.mark.parametrize('gate_passes', [True, False])
-def test_apply_reinstalls_pending_candidate_with_previous_pin_active(monkeypatch, tmp_path, gate_passes):
-    monkeypatch.setenv('LSS_STRATA_PIN', str(tmp_path / 'strata-pin.json'))
-    previous = default_pin()
-    strata_pin.save(previous)
-
-    class DeferredUpdate(FakeOps):
-        def gate(self, label, out, candidate):
-            assert strata_pin.load() == previous
-            assert candidate['engine'] == '0.1.54'
-            return super().gate(label, out, candidate)
-
-    ops = DeferredUpdate(gate={'smoke_passed': False, 'exit': 3, 'deferred': {'reason': 'owner load'}})
-    for expected_calls in (['check', 'update', 'gate', 'rollback'], ['update', 'gate', 'rollback']):
-        ops.calls.clear()
-        code, receipt = up.do_apply(ops, strata_pin.load(), directory=tmp_path)
-        assert code == 3 and receipt['status'] == 'deferred'
-        assert ops.calls == expected_calls
-        assert strata_pin.load() == previous
-    pending_path = tmp_path / 'pending-gate.json'
-    assert json.loads(pending_path.read_text())['candidate']['engine'] == '0.1.54'
-
-    resumed = DeferredUpdate(gate=None if gate_passes else {'smoke_passed': False})
-    code, receipt = up.do_apply(resumed, strata_pin.load(), directory=tmp_path)
-    assert not pending_path.exists()
-    if gate_passes:
-        assert (code, receipt['status']) == (0, 'applied')
-        assert resumed.calls == ['update', 'gate']
-        assert strata_pin.load()['engine'] == '0.1.54'
-        assert 'pending_gate' not in strata_pin.load()
-    else:
-        assert (code, receipt['status']) == (1, 'reverted')
-        assert resumed.calls == ['update', 'gate', 'rollback']
-        assert strata_pin.load()['engine'] == previous['engine']
-        assert strata_pin.load()['rejected'] == ['0.1.54']
-
-
-def test_apply_rejects_child_exit_three_without_launcher_marker(tmp_path):
-    ops = FakeOps(gate={'smoke_passed': False, 'exit': 3})
+def test_apply_rolls_back_when_validation_exits_three(tmp_path):
+    ops = FakeOps(gate={'smoke_passed': True, 'ids_run': ['a'], 'exit': 3})
     code, receipt, saved, _ = run(tmp_path, ops)
     assert code == 1 and receipt['status'] == 'reverted'
     assert 'rollback' in ops.calls and saved[-1]['rejected'] == ['0.1.54']
 
 
-def test_apply_skips_when_gpu_lease_is_held_and_changes_nothing(tmp_path):
+def test_apply_defers_when_gpu_lease_is_held_and_changes_nothing(tmp_path):
     ops = FakeOps(held=True)
     code, receipt, saved, _ = run(tmp_path, ops)
-    assert code == 3 and receipt['status'] == 'skipped' and not saved and 'update' not in ops.calls
+    assert code == 3 and receipt['status'] == 'deferred' and not saved and ops.calls == []
+
+
+@pytest.mark.parametrize('blocker', ['owner_load', 'busy_lease', 'ram'])
+def test_apply_defers_before_checking_the_feed_or_updating(monkeypatch, tmp_path, blocker):
+    from scripts import gpu_run, pc_state
+    from workers.separation.an_separation import gpu_lease
+
+    ops = FakeOps()
+    ops.home, ops.model = tmp_path, tmp_path / 'model' / 'coder.gguf'
+    ops.dev = SimpleNamespace(study_duty=lambda: 0.1, performance_args=list)
+    ops.run_admitted = up.Ops.run_admitted.__get__(ops)
+    monkeypatch.setattr(up, 'Ops', lambda: ops)
+    # The real worker saves the normal pin after validation.
+    pin_path = tmp_path / 'pin.json'
+    monkeypatch.setenv('LSS_STRATA_PIN', str(pin_path))
+    strata_pin.save(strata_pin.DEFAULT_PIN)
+    monkeypatch.setattr(gpu_run, 'wait_for_memory', lambda *args, **kwargs: None)
+    monkeypatch.setattr(gpu_run, '_check_quiet_mode', lambda *args, **kwargs: None)
+
+    def check(needs, **kwargs):
+        assert set(needs) == {'gpu', 'gpu-memory', 'cpu', 'disk'}
+        return pc_state.DEFERRED if blocker == 'owner_load' else 0
+
+    def acquire(device, *, on_wait, checkpoint):
+        assert blocker == 'busy_lease'
+        on_wait()
+        pytest.fail('update waited for the busy GPU lease')
+
+    monkeypatch.setattr(pc_state, 'check', check)
+    monkeypatch.setattr(gpu_lease, 'WindowsMutexLease', lambda: SimpleNamespace(acquire=acquire))
+    launch_count = 0
+    ops.dev.memory_blocker = lambda profile: 'low RAM' if launch_count == 1 and blocker == 'ram' else None
+
+    def launch(command, **kwargs):
+        nonlocal launch_count
+        launch_count += 1
+        marker = Path(command[command.index('--defer-marker') + 1])
+        needs = pc_state.parse_needs(command[command.index('--needs') + 1])
+        worker = command[command.index('--') + 3:]
+        if launch_count == 1 and blocker != 'ram':
+            args = SimpleNamespace(purpose='Strata update', needs=needs, defer_marker=marker,
+                                   defer_if_lease_held='--defer-if-lease-held' in command)
+            code = gpu_run._run_reserved(args, worker, {})
+        else:
+            code = up.main(worker)
+        return up.subprocess.CompletedProcess(command, code)
+
+    monkeypatch.setattr(up.subprocess, 'run', launch)
+    code, receipt = up.do_apply(ops, strata_pin.load(), directory=tmp_path)
+    assert (code, receipt['status']) == (3, 'deferred')
+    assert ops.calls == [] and strata_pin.load() == strata_pin.DEFAULT_PIN
+    assert not list(tmp_path.rglob('gate-pin.json'))
+    code, receipt = up.do_apply(ops, strata_pin.load(), directory=tmp_path)
+    assert (code, receipt['status']) == (0, 'applied')
+    assert ops.calls == ['check', 'update', 'installed', 'gate']
+    assert strata_pin.load()['engine'] == '0.1.54'
 
 
 def test_apply_failed_update_keeps_pin(tmp_path):
-    code, receipt, saved, _ = run(tmp_path, FakeOps(update_ok=False))
+    code, receipt, saved, _ = run(tmp_path, FakeOps(update_ok=False, installed='0.1.52'))
     assert code == 1 and receipt['status'] == 'failed-update' and not saved
+
+
+@pytest.mark.parametrize('installed', ['0.1.52', None, '0.1.55'])
+def test_apply_requires_the_offered_engine_even_when_the_updater_returns_ok(tmp_path, installed):
+    ops = FakeOps(installed=installed)
+    code, receipt, saved, _ = run(tmp_path, ops)
+    assert code == 1 and receipt['installed_engine_after'] == installed
+    assert 'expected engine 0.1.54' in receipt['reason']
+    assert not saved and 'gate' not in ops.calls
+    assert ('rollback' in ops.calls) == (installed == '0.1.55')
+
+
+@pytest.mark.parametrize('previous_absent', [False, True])
+def test_manual_rollback_without_previous_refuses_before_switching(monkeypatch, capsys, previous_absent):
+    ops = FakeOps()
+    monkeypatch.setattr(up, 'Ops', lambda: ops)
+    monkeypatch.setattr(up, 'single_instance', nullcontext)
+    pin = copy.deepcopy(strata_pin.DEFAULT_PIN)
+    if previous_absent:
+        del pin['previous']
+    monkeypatch.setattr(strata_pin, 'load', lambda: pin)
+    assert up.main(['rollback']) == 2
+    assert 'no previous version' in capsys.readouterr().err
+    assert ops.calls == []
 
 
 def test_apply_reverts_on_archive_hash_mismatch(tmp_path):
@@ -240,7 +295,7 @@ def test_apply_error_after_update_restores_previous_pin(tmp_path):
     ops = FakeOps()
     ops.gate = lambda *args: (_ for _ in ()).throw(RuntimeError('crash'))
     code, receipt, saved, pin = run(tmp_path, ops)
-    assert code == 1 and receipt['status'] == 'error' and receipt['reverted'] and saved[-1] == pin
+    assert code == 1 and receipt['status'] == 'error' and receipt['reverted'] and not saved
 
 
 def test_dry_run_changes_nothing(tmp_path):

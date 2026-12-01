@@ -324,7 +324,7 @@ def test_failed_memory_api_is_an_explicit_error(monkeypatch):
     assert exc.value.winerror == 5
 
 
-@pytest.mark.parametrize("defer_at", ["load", "quiet", "lease", "lease_load"])
+@pytest.mark.parametrize("defer_at", ["load", "quiet", "lease", "lease_load", "no_match"])
 def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path, defer_at):
     import dev_quiet_mode
 
@@ -350,13 +350,18 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
         "quiet": (0,),
         "lease": (0,),
         "lease_load": (0,),
+        "no_match": (0, pc_state.DEFERRED, 0),
     }[defer_at])
     monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
     monkeypatch.setattr(gpu_run, "HOLDER", tmp_path / "holder.json")
     monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or next(loads))
-    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("clear") or defer_at != "lease_load")
+    def clear(needs):
+        events.append("clear")
+        return defer_at != "lease_load" and (defer_at != "no_match" or "retry" in events)
+
+    monkeypatch.setattr(pc_state, "clear_now", clear)
     monkeypatch.setattr(gpu_run.subprocess, "Popen", lambda *args, **kwargs: events.append("start"))
     monkeypatch.setattr(gpu_run, "_run_capped", lambda *args, **kwargs: 0)
 
@@ -365,7 +370,7 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
         assert patterns == ["predecessor"]
         held = False
         events.append("stop")
-        return [101]
+        return [] if defer_at == "no_match" else [101]
 
     def launch(command, *args, **kwargs):
         return gpu_run.main(command[2:])
@@ -376,6 +381,7 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
         assert seconds == (30 if defer_at in ("quiet", "lease") else pc_state.SAMPLE_INTERVAL)
         assert events == {
             "load": ["check"], "quiet": [], "lease": ["check", "stop", "lease"],
+            "no_match": ["check", "stop", "lease", "clear", "check"],
         }[defer_at]
         if stopped_before_retry:
             assert row["stopped"] == [101]
@@ -399,8 +405,10 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
         "quiet": ["retry", "check", "stop", "lease", "start"],
         "lease": ["check", "stop", "lease", "retry", "lease", "start"],
         "lease_load": ["check", "stop", "lease", "start"],
+        "no_match": ["check", "stop", "lease", "clear", "check", "retry",
+                     "check", "stop", "lease", "clear", "start"],
     }[defer_at]
-    assert row == {"stopped": [101]}
+    assert row == ({} if defer_at == "no_match" else {"stopped": [101]})
     assert not list(tmp_path.glob("receipt.*"))
 
 
