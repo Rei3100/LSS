@@ -19,8 +19,9 @@ the PR base SHA for PR events, or the pushed SHA for main pushes. `LSS_CI_REPO`
 points to the head checkout, used only for Git objects, files and diffs as data.
 The head checkout runs first so its cleanup cannot remove `_trusted`.
 Classification, publication, gate tests and documentation checks run on Ubuntu.
-B/C changes also run two Windows jobs. The separation worker uses Python 3.11,
-`pip install ".[test]"` and pytest with synthetic inputs. The desktop runs
+B/C changes also run two Windows jobs. The separation worker uses Python 3.11 in `workers/separation`:
+`python -m pip install ".[test]"` then `python -m pytest -q` with synthetic
+inputs, as the `test-worker` job in `.github/workflows/ci.yml` runs them. The desktop runs
 `npm ci`, `npm run build` and `npm test` in the desktop package, followed by
 `cargo test --workspace --locked` and
 `cargo clippy --workspace --all-targets --locked -- -D warnings` at the root.

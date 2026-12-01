@@ -25,7 +25,7 @@ The product capability is selected through `../dev-loop/SKILL.md` before draftin
 
 Start the job in the background and keep working on the next piece (design, the next judge, review of the previous diff). Delegating and then waiting idle costs more than writing it.
 
-**A busy GPU is not a reason to change who drafts.** `strata_task.py` waits for the GPU lease by itself, so a product run, a GPU test or an installed-EXE scoring run only delays the draft. Decide by the questions above, then by timing: when other work can proceed meanwhile (the usual case: you are waiting on that same GPU job), queue the draft and continue; write it yourself only when the result blocks the next step, nothing else can proceed, and the GPU stays busy longer than writing it would take. Long GPU chains (several product runs of about 17 minutes each) are the time to queue judged drafts behind them, not to absorb those drafts into the cloud model. Work too large for Strata's context goes to the next option in that Delegation section.
+**A busy GPU is not a reason to change who drafts.** `strata_task.py` waits for the GPU lease by itself, so a product run, a GPU test or an installed-EXE scoring run only delays the draft. Decide by the questions above, then by timing: when other work can proceed meanwhile (the usual case: you are waiting on that same GPU job), queue the draft and continue; write it yourself only when the result blocks the next step, nothing else can proceed, and the GPU stays busy longer than writing it would take. Long GPU chains (several long product runs) are the time to queue judged drafts behind them, not to absorb those drafts into the cloud model. Work too large for Strata's context goes to the next option in that Delegation section.
 
 ## Run
 
