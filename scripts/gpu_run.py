@@ -392,6 +392,7 @@ def _run_reserved(args, command, environment) -> int:
     stop_request = getattr(args, "stop_request", None)
     request = json.loads(stop_request.read_text(encoding="utf-8")) if stop_request is not None else {}
     stop_details = {}
+    admitted = bool(request.get("admitted"))
     if request.get("stopped"):
         stop_details["stopped"] = request["stopped"]
 
@@ -405,8 +406,9 @@ def _run_reserved(args, command, environment) -> int:
         print(line, file=sys.stderr, flush=True)
 
     while True:
-        if not stop_details and pc_state.check(needs, report=report):
+        if not stop_details and not admitted and pc_state.check(needs, report=report):
             return _deferred(args, "sustained owner load on requested resources", **stop_details)
+        admitted = False
         if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
             return deferred
         if not stop_details and (patterns := request.pop("patterns", [])):

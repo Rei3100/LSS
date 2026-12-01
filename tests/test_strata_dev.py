@@ -261,10 +261,25 @@ def test_a_deferred_launch_waits_and_retries(monkeypatch):
     from pc_state import DEFERRED
     strata_dev = strata
 
-    codes = iter([DEFERRED, DEFERRED, 0])
+    import json as json_module
+    reasons = iter(["sustained owner load on requested resources", "sustained owner load", None])
     sleeps = []
-    monkeypatch.setattr(strata_dev.subprocess, "call", lambda *args, **kwargs: next(codes))
+
+    def call(command, **kwargs):
+        reason = next(reasons)
+        if reason is None:
+            return 0
+        marker = Path(command[command.index("--defer-marker") + 1])
+        marker.write_text(json_module.dumps({"reason": reason}), encoding="utf-8")
+        return DEFERRED
+
+    monkeypatch.setattr(strata_dev.subprocess, "call", call)
     monkeypatch.setattr(strata_dev.time, "sleep", sleeps.append)
-    assert strata_dev.call_until_started(["unused"]) == 0
+    assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == 0
     assert sleeps == [60, 60]
+    # Quiet mode is not waited out: the deferral returns to the caller, as before.
+    reasons = iter(["quiet mode"])
+    sleeps.clear()
+    assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
+    assert sleeps == []
 

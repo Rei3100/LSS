@@ -428,12 +428,23 @@ def call_until_started(command):
     Callers such as the Strata updater's validation expect a run, not a deferral, as the
     launch formerly waited for the GPU lease.
     """
-    from pc_state import DEFERRED
-    while (code := subprocess.call(command, creationflags=FLAGS, stdin=subprocess.DEVNULL,
-                                   stdout=sys.stdout, stderr=sys.stderr)) == DEFERRED:
-        print("[strata_dev] start deferred for the owner's load; retrying in 60 s", file=sys.stderr, flush=True)
-        time.sleep(60)
-    return code
+    from pc_state import DEFERRED, read_state
+    marker = ROOT / '.cache' / f'strata-launch-{os.getpid()}.defer.json'
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    command = [*command[:2], '--defer-marker', str(marker), *command[2:]]
+    try:
+        while True:
+            marker.unlink(missing_ok=True)
+            code = subprocess.call(command, creationflags=FLAGS, stdin=subprocess.DEVNULL,
+                                   stdout=sys.stdout, stderr=sys.stderr)
+            reason = (read_state(marker) or {}).get('reason', '') if code == DEFERRED else ''
+            # Only the owner's load is waited out; quiet mode and other refusals return as before.
+            if not reason.startswith('sustained owner load'):
+                return code
+            print("[strata_dev] start deferred for the owner's load; retrying in 60 s", file=sys.stderr, flush=True)
+            time.sleep(60)
+    finally:
+        marker.unlink(missing_ok=True)
 
 
 def worker(home, model, args):

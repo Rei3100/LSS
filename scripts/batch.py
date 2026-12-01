@@ -31,7 +31,8 @@ BelowNormal priority and the shared CPU parallelism limit. The CPU `duty` defaul
 suspend/resume cap. GPU steps may declare additional resources with a comma-separated `needs` string.
 Every step starts only while the PC has memory headroom (`gpu_run.wait_for_memory`). `stop_first` stops
 matching processes and their children before the step starts, excluding this runner and its launcher chain.
-For GPU steps the stop runs after initial admission and before waiting for the lease.
+For GPU steps the stop runs after admission (quiet mode, then owner load) and before the storage reservation,
+the memory wait and the lease.
 """
 from __future__ import annotations
 
@@ -51,6 +52,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 from pathlib import Path
 
@@ -278,6 +280,29 @@ def run_queue(path: Path) -> int:
         lock.__exit__(None, None, None)
 
 
+def _stop_predecessor_when_admitted(step, marker, stop_request):
+    """Stop the predecessor once the step is admitted; return DEFERRED if it is not, else None."""
+    try:
+        from . import pc_state
+    except ImportError:
+        import pc_state
+    import gpu_run
+
+    if (pc_state.read_state(stop_request) or {}).get("stopped"):
+        return None
+    admission = SimpleNamespace(purpose=step["name"], defer_marker=marker)
+    extra = pc_state.parse_needs(step["needs"]) if step.get("needs") else ()
+    needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *extra)))
+    if (deferred := gpu_run._check_quiet_mode(admission)) is not None:
+        return deferred
+    if pc_state.check(needs, report=lambda line: print(line, file=sys.stderr, flush=True)):
+        return gpu_run._deferred(admission, "sustained owner load on requested resources")
+    stopped = stop_matching(step["stop_first"])
+    # gpu_run skips its first owner-load check for an admitted step; a stopped predecessor ends it.
+    pc_state.write_state(stop_request, {"stopped": stopped} if stopped else {"admitted": True})
+    return None
+
+
 def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, save):
     try:
         from . import pc_state
@@ -297,7 +322,7 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
     deferred = False
     try:
         if stop_request:
-            pc_state.write_state(stop_request, {"patterns": step["stop_first"]})
+            pc_state.write_state(stop_request, {})
         while True:
             if deferred:
                 pending.unlink(missing_ok=True)
@@ -305,10 +330,14 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
                 receipt["status"] = None
                 save()
                 deferred = False
-            rc = run_command(command, cwd, log, duty, storage_gb=step.get("storage_gb"),
-                             storage_paths=[str(_resolve(base, p)) for p in step.get("storage_paths", [])],
-                             archive_paths=[str(_resolve(base, p)) for p in step.get("archive_paths", [])],
-                             wait_memory=not gpu)
+            # The predecessor stops before this step reserves storage or memory, but only once the
+            # owner's load and quiet mode admit the step; gpu_run then defers only for quiet mode.
+            rc = _stop_predecessor_when_admitted(step, marker, stop_request) if stop_request else None
+            if rc is None:
+                rc = run_command(command, cwd, log, duty, storage_gb=step.get("storage_gb"),
+                                 storage_paths=[str(_resolve(base, p)) for p in step.get("storage_paths", [])],
+                                 archive_paths=[str(_resolve(base, p)) for p in step.get("archive_paths", [])],
+                                 wait_memory=not gpu)
             result = pc_state.read_state(marker) if gpu and rc == pc_state.DEFERRED else None
             if result is None:
                 return rc

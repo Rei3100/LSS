@@ -683,3 +683,17 @@ def test_a_batch_gpu_step_leaves_the_memory_wait_to_gpu_run(monkeypatch, tmp_pat
                                  wait_memory=wait_memory) == 0
         assert waited == ([True] if wait_memory else [])
 
+
+
+def test_gpu_batch_stops_predecessor_before_reserving_storage(monkeypatch, tmp_path):
+    events = []
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or 0)
+    monkeypatch.setattr(batch, "stop_matching", lambda patterns: events.append("stop") or [101])
+    # The outer storage reservation happens inside run_command; the predecessor's reservation is gone by then.
+    monkeypatch.setattr(batch, "run_command", lambda *args, **kwargs: events.append("reserve and run") or 0)
+    row = {}
+    step = {"name": "gpu", "gpu": True, "stop_first": ["predecessor"], "storage_gb": 10}
+    assert batch._run_step(step, ["unused"], tmp_path, tmp_path / "log", 0.3, tmp_path,
+                           tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
+    assert events == ["check", "stop", "reserve and run"]
+    assert row == {"stopped": [101]}
