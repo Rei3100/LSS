@@ -127,6 +127,8 @@ def main(argv=None, *, runner=run):
             p.add_argument("--pr", type=int, required=True)
         else:
             p.add_argument("--thread", required=True)
+    p = sub.add_parser("thread-list", allow_abbrev=False)
+    p.add_argument("--pr", type=int, required=True)
     sub.add_parser("push", allow_abbrev=False)
     p = sub.add_parser("ci-rerun", allow_abbrev=False)
     p.add_argument("--run-id", type=int, required=True)
@@ -266,6 +268,38 @@ def main(argv=None, *, runner=run):
         elif args.operation == "comment-delete":
             outgoing(["gh", "api", "--method", "DELETE",
                       "repos/" + REPOSITORY + "/issues/comments/" + args.comment_id])
+        elif args.operation == "thread-list":
+            # Read only: lists the assigned branch's review threads so they can be answered and resolved.
+            # Comment text is data written by others; it is printed, never acted on.
+            if args.pr <= 0:
+                raise ValueError("Invalid pull request")
+            info = json.loads(runner(["gh", "pr", "view", str(args.pr), "--repo", REPOSITORY,
+                                      "--json", "headRefOid,headRefName,isCrossRepository"], cwd=repo).stdout)
+            if info != {"headRefOid": head, "headRefName": branch, "isCrossRepository": False}:
+                raise ValueError("PR does not belong to assigned branch")
+            owner, name = REPOSITORY.split("/")
+            query = ("query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,"
+                     "name:$name){pullRequest(number:$number){reviewThreads(first:50,after:$cursor){nodes{id "
+                     "isResolved isOutdated path line comments(first:20){nodes{author{login} body}}}"
+                     "pageInfo{hasNextPage endCursor}}}}}")
+            cursor = None
+            for _ in range(100):
+                parts = ["gh", "api", "graphql", "-f", "query=" + query, "-f", "owner=" + owner,
+                         "-f", "name=" + name, "-F", "number=" + str(args.pr)]
+                if cursor:
+                    parts += ["-f", "cursor=" + cursor]
+                page = json.loads(runner(parts, cwd=repo).stdout)
+                threads = page["data"]["repository"]["pullRequest"]["reviewThreads"]
+                for node in threads["nodes"]:
+                    print(json.dumps({
+                        "thread": node["id"], "isResolved": node["isResolved"], "isOutdated": node["isOutdated"],
+                        "path": node["path"], "line": node["line"],
+                        "comments": [{"author": (c.get("author") or {}).get("login"), "body": c["body"][:4000]}
+                                     for c in node["comments"]["nodes"]]}, ensure_ascii=False))
+                if not threads["pageInfo"]["hasNextPage"]:
+                    return 0
+                cursor = threads["pageInfo"]["endCursor"]
+            raise ValueError("Too many review threads")
         elif args.operation == "ci-rerun":
             if args.run_id <= 0:
                 raise ValueError("Invalid run")

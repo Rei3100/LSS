@@ -238,6 +238,34 @@ def test_rerun_requires_current_head(publication, capsys):
     assert gh.main(["--dry-run", "ci-rerun", "--run-id", "12"], runner=runner) == 1
 
 
+def test_thread_list_reads_only_the_assigned_branch_threads(publication, capsys):
+    runner, calls, replies = publication
+    pages = [{"nodes": [{"id": "PRRT_a", "isResolved": False, "isOutdated": True, "path": "x.py", "line": 3,
+                         "comments": {"nodes": [{"author": {"login": "bot"}, "body": "P1 do something"}]}}],
+              "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
+             {"nodes": [{"id": "PRRT_b", "isResolved": True, "isOutdated": False, "path": "y.py", "line": None,
+                         "comments": {"nodes": [{"author": None, "body": "ok"}]}}],
+              "pageInfo": {"hasNextPage": False, "endCursor": None}}]
+
+    def listing(argv, *, cwd, input=None):
+        if argv[:3] == ["gh", "api", "graphql"] and any("reviewThreads" in x for x in argv):
+            calls.append((argv, input))
+            return SimpleNamespace(stdout=json.dumps({"data": {"repository": {"pullRequest": {
+                "reviewThreads": pages[sum("reviewThreads" in " ".join(c[0]) for c in calls) - 1]}}}}))
+        return runner(argv, cwd=cwd, input=input)
+
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["thread"] for row in rows] == ["PRRT_a", "PRRT_b"]
+    assert rows[0]["comments"] == [{"author": "bot", "body": "P1 do something"}]
+    assert rows[1]["comments"][0]["author"] is None
+    graphql = [c[0] for c in calls if c[0][:3] == ["gh", "api", "graphql"]]
+    assert "cursor=c1" in graphql[1]
+    assert not any("mutation" in " ".join(argv) for argv, _ in calls)
+    replies["pr_branch"] = "codex/other"
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing) == 1
+
+
 def test_resolve_records_reason_before_resolution(publication, tmp_path, capsys):
     runner, _, _ = publication
     reason = tmp_path / "reason.txt"
