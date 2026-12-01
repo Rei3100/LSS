@@ -22,7 +22,7 @@ def module(name):
     return value
 
 
-gh = module("lss_gh")
+gh = module("gated_gh")
 HEAD = "a" * 40
 
 

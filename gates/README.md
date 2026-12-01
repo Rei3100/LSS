@@ -23,11 +23,11 @@ Python の絶対パスを設定する（引数を含めない）。Git for Windo
 pre-push は stdin の送信 OID を使い、新規の各コミットと tip を検査する。
 One ref update is allowed: `refs/heads/main`, or an agent branch under
 `refs/heads/codex/` or `refs/heads/claude/` with the same name pattern as
-`lss_gh.py`. Every allowed branch receives the full content and ancestor scan.
+`gated_gh.py`. Every allowed branch receives the full content and ancestor scan.
 Deletes, tags and all other refs are blocked. The publication wrapper verifies
 the fetch URL and every effective push URL against the fixed repository forms.
 
-`lss_gh.py` inspects outgoing titles, labels and bodies before sending them to the
+`gated_gh.py` inspects outgoing titles, labels and bodies before sending them to the
 fixed repository. It supports issue creation, comments, reason-first closure and
 label changes; PR comments, draft creation, draft/ready changes and reason-first
 closure; and deletion of individual issue/PR comments. PR creation and state
@@ -36,13 +36,13 @@ deletion also work from main without `LSS_AGENT_BRANCH`. Only
 `issue-comment --allow-canary-test` permits a body consisting of exactly one canary token; private
 literal hits still block. See `ENTRY_POINTS.md` for the operation inputs.
 
-`lss_gh.py review-record` reads a JSON object binding `base_sha`,
+`gated_gh.py review-record` reads a JSON object binding `base_sha`,
 `review_head_sha`, `diff_digest`, `engine` (`"claude"` or `"codex"`),
 `complete: true`, a nonempty `summary`, `findings_p0p1` (integer >= 0) and
 `unresolved_p0p1` (integer). Booleans are not integer counts. The input uses
 `review_head_sha` and `diff_digest`, not `head_sha` or `bc_diff_digest`.
 It validates the current head and posts these same fields in a fenced
-`lss-review-record` block accepted by the CI collector and review gate.
+`dev-review-record` block accepted by the CI collector and review gate.
 
 The trusted review policy explicitly selects `"bot"` or `"local-records"` mode;
 missing or unknown modes block integration. In local-records mode each

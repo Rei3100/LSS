@@ -141,8 +141,9 @@ foreach ($file in $files) {
         $process.WaitForExit()
         if ($process.ExitCode -ne 0) { throw 'Cannot read gate blob' }
     } finally { $process.Dispose() }
-    if ($file.path -in @('lss-gh.cmd', 'deploy-gated.cmd')) {
-        $text = [IO.File]::ReadAllText($destination).Replace('__LSS_GATE_PYTHON__', $pythonPath)
+    if ($file.path -like '*.cmd') {
+        # Entry points from before the rename carry the former marker.
+        $text = [IO.File]::ReadAllText($destination).Replace('__DEVENV_GATE_PYTHON__', $pythonPath).Replace('__LSS_GATE_PYTHON__', $pythonPath)
         [IO.File]::WriteAllText($destination, $text, [Text.UTF8Encoding]::new($false))
     }
     $manifest.files += @{path=$file.path; source_blob=$file.blob; sha256=(Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()}

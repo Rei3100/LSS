@@ -39,7 +39,7 @@ variable. Set
 guard's default. Missing configuration, guard errors and command failures block.
 No denylist content or rejected body is printed.
 
-The installed `lss-gh.cmd` accepts exactly these operations:
+The installed `gated-gh.cmd` (and, until the old permissions are removed, `lss-gh.cmd`, which runs the same script) accepts exactly these operations:
 
 | Operation | Inputs and scope |
 | --- | --- |

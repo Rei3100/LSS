@@ -16,7 +16,7 @@
     {
       "path": "docs/PRODUCT.md",
       "class": "product_contract",
-      "sha256": "6886c740d1d3c34882c8877f860a3b7b68aea810387e7858c9dc98617530c596"
+      "sha256": "0cb3c4de77234d55479f438955053c24a6b828e9dd9fc814e42751bff27cd44f"
     },
     {
       "path": "docs/scripts/check_docs.ps1",
@@ -31,7 +31,7 @@
     {
       "path": "docs/dev/CI.md",
       "class": "development",
-      "sha256": "50d0092ca71b1e203e54475e2bf678477fa7f4f6db83e412617f5ed38dc41967"
+      "sha256": "0ed2572aebbb8b885f206d8556a6b1824e97e17fe2b6263e01210fb5484dfba1"
     },
     {
       "path": "docs/dev/CORPUS_AND_EVIDENCE.md",

@@ -140,9 +140,11 @@ def check(root: Path = ROOT, environ=None) -> dict:
                 try:
                     upstream = subprocess.run(["git", "-C", str(root), "show", "origin/main:gates/" + name],
                         check=True, capture_output=True, timeout=10).stdout
-                    if name in ("lss-gh.cmd", "deploy-gated.cmd"):
-                        upstream = upstream.decode("utf-8-sig").replace(
-                            "__LSS_GATE_PYTHON__", manifest["python"]).encode("utf-8")
+                    if name.endswith(".cmd"):
+                        text = upstream.decode("utf-8-sig")
+                        for marker in ("__DEVENV_GATE_PYTHON__", "__LSS_GATE_PYTHON__"):
+                            text = text.replace(marker, manifest["python"])
+                        upstream = text.encode("utf-8")
                     checks["gate_main_hashes"] = ("PASS" if checks.get("gate_main_hashes", "PASS") == "PASS"
                         and hashlib.sha256(upstream).hexdigest() == digest else "FAIL")
                 except (OSError, subprocess.SubprocessError):

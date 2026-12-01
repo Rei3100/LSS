@@ -132,8 +132,9 @@ behavior and GitHub administrative facts remain `UNKNOWN` pending their own chec
 By default the installer writes `bin/gates-manifest.json` under `LSS_PRIVATE_ROOT` with
 `schema_version: 2` and a `files` array of `path`, `source_blob` and `sha256`.
 Every listed file is checked against its installed hash and
-`origin/main:gates/<path>` when available. For `lss-gh.cmd` and `deploy-gated.cmd`,
-the upstream comparison substitutes `__LSS_GATE_PYTHON__` with the manifest's
+`origin/main:gates/<path>` when available. For each `.cmd` entry point,
+the upstream comparison substitutes `__DEVENV_GATE_PYTHON__` (and the former
+`__LSS_GATE_PYTHON__`) with the manifest's
 `python` value, exactly as installation does. Paths cannot escape `bin`.
 A missing manifest is `UNKNOWN`; malformed manifests and mismatches are `FAIL`.
 No installer or copy is invoked. `origin/main` must already exist locally; the

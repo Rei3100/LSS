@@ -668,7 +668,7 @@ raise SystemExit(gate.main())
 """, encoding="utf-8")
     launcher = home / "deploy-gated.cmd"
     launcher.write_text((ROOT / "gates/deploy-gated.cmd").read_text().replace(
-        "__LSS_GATE_PYTHON__", sys.executable), encoding="utf-8")
+        "__DEVENV_GATE_PYTHON__", sys.executable), encoding="utf-8")
     shell = shutil.which("powershell")
     script = ROOT / "scripts/deploy_local.ps1"
 
