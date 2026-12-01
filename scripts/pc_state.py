@@ -247,8 +247,8 @@ def storage_rates(before, after, elapsed):
     return tuple(total / elapsed for total in totals)
 
 
-def development_pids(processes=()):
-    """Read the current membership of launcher-owned Windows Jobs."""
+def development_pids(processes=(), roots=()):
+    """Read the current membership of launcher-owned Windows Jobs, plus the trees of `roots`."""
     try:
         from .strata_process_job import job_members
     except ImportError:
@@ -267,11 +267,13 @@ def development_pids(processes=()):
         parent_age = ages.get(parent)
         if age is not None and parent_age is not None and age <= parent_age:
             children[parent].append(row["IDProcess"])
+    registered = []
     for path in state_directory().glob("process-*.json"):
         root = read_state(path)
-        if not isinstance(root, dict) or observe(root) != "RUNNING":
-            continue
-        pending = [root["pid"]]
+        if isinstance(root, dict) and observe(root) == "RUNNING":
+            registered.append(root["pid"])
+    for root_pid in (*registered, *roots):
+        pending = [root_pid]
         seen = set()
         while pending:
             pid = pending.pop()
@@ -350,12 +352,12 @@ def gpu_load(instances, owner, *, memory):
     return (peak / GIB if memory else min(100, peak)), incomplete
 
 
-def sample_load(timeout=RATE_WINDOW):
+def sample_load(timeout=RATE_WINDOW, exclude=()):
     if os.name != "nt":
         return dict.fromkeys(RESOURCES)
     try:
         data = read_counters(min(RATE_WINDOW, timeout))
-        data["development"] = development_pids(data.get("processes", ()))
+        data["development"] = development_pids(data.get("processes", ()), roots=exclude)
         return owner_load(data)
     except (OSError, ValueError):
         return dict.fromkeys(RESOURCES)
@@ -403,17 +405,22 @@ def observe_load():
     return load
 
 
-def check(needs, *, wait=False, timeout=WAIT_TIMEOUT, report=print):
-    """Check sustained contention, using a fresh sample to confirm cached history."""
+def check(needs, *, wait=False, timeout=WAIT_TIMEOUT, report=print, exclude=()):
+    """Check sustained contention, using a fresh sample to confirm cached history.
+
+    `exclude` names process trees the caller is about to stop; they do not count as the owner's load,
+    and an observation that leaves them out is not shared with other callers.
+    """
     deadline = time.monotonic() + timeout if wait else math.inf
     previous = saved_observation()
     previous_conflicts = set()
     retried = set()
     while (remaining := deadline - time.monotonic()) > 0:
-        load = sample_load(remaining)
+        load = sample_load(remaining, exclude) if exclude else sample_load(remaining)
         now = time.monotonic()
         current = observation(load, now, previous)
-        publish_observation(current)
+        if not exclude:
+            publish_observation(current)
         previous = current
         high = set(needs) & current["since"].keys()
         conflicts = {name for name in high if now - current["since"][name] >= SUSTAINED_SECONDS}

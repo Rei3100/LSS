@@ -138,6 +138,17 @@ def _resolve(base: Path, value: str) -> Path:
 
 def stop_matching(patterns: list[str]) -> list[int]:
     """Stop (with children) every process whose command line matches a pattern, except this runner and its parents."""
+    stopped = []
+    for pid in matching_pids(patterns):
+        killed = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                capture_output=True, creationflags=NOWIN)
+        if killed.returncode == 0:
+            stopped.append(pid)
+    return stopped
+
+
+def matching_pids(patterns: list[str]) -> list[int]:
+    """Processes whose command line matches a pattern, except this runner and its parents."""
     out = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
          "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"],
@@ -149,16 +160,9 @@ def stop_matching(patterns: list[str]) -> list[int]:
     while pid and pid not in protected:  # this runner and its launcher chain
         protected.add(pid)
         pid = parent.get(pid, 0)
-    stopped = []
-    for row in rows:
-        cmdline = row.get("CommandLine") or ""
-        if row["ProcessId"] in protected or not any(re.search(p, cmdline) for p in patterns):
-            continue
-        killed = subprocess.run(["taskkill", "/PID", str(row["ProcessId"]), "/T", "/F"],
-                                capture_output=True, creationflags=NOWIN)
-        if killed.returncode == 0:
-            stopped.append(row["ProcessId"])
-    return stopped
+    return [row["ProcessId"] for row in rows
+            if row["ProcessId"] not in protected
+            and any(re.search(p, row.get("CommandLine") or "") for p in patterns)]
 
 
 def marker_failure(marker: Path) -> str | None:
@@ -295,7 +299,10 @@ def _stop_predecessor_when_admitted(step, marker, stop_request):
     needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *extra)))
     if (deferred := gpu_run._check_quiet_mode(admission)) is not None:
         return deferred
-    if pc_state.check(needs, report=lambda line: print(line, file=sys.stderr, flush=True)):
+    # The predecessor is development work this step replaces, even when an older launcher left it
+    # unregistered, so its load is not the owner's.
+    if pc_state.check(needs, report=lambda line: print(line, file=sys.stderr, flush=True),
+                      exclude=matching_pids(step["stop_first"])):
         return gpu_run._deferred(admission, "sustained owner load on requested resources")
     stopped = stop_matching(step["stop_first"])
     # gpu_run skips its first owner-load check for an admitted step; a stopped predecessor ends it.

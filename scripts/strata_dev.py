@@ -442,7 +442,12 @@ def call_until_started(command):
             if not reason.startswith('sustained owner load'):
                 return code
             print("[strata_dev] start deferred for the owner's load; retrying in 60 s", file=sys.stderr, flush=True)
-            time.sleep(60)
+            try:
+                time.sleep(60)
+            except KeyboardInterrupt:
+                # The caller treats the deferral as a failed start and runs its own rollback.
+                print('[strata_dev] interrupted while waiting; the start stays deferred', file=sys.stderr, flush=True)
+                return code
     finally:
         marker.unlink(missing_ok=True)
 

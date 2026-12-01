@@ -282,4 +282,12 @@ def test_a_deferred_launch_waits_and_retries(monkeypatch):
     sleeps.clear()
     assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
     assert sleeps == []
+    # Ctrl+C during the wait returns the deferral, so the caller's failure handling (rollback) runs.
+    reasons = iter(["sustained owner load on requested resources"])
+
+    def interrupted(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(strata_dev.time, "sleep", interrupted)
+    assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
 

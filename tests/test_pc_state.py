@@ -396,6 +396,7 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
     monkeypatch.setattr(storage_budget, "reserve",
                         lambda *args, **kwargs: nullcontext(SimpleNamespace(child_env=dict)))
     monkeypatch.setattr(batch, "stop_matching", stop)
+    monkeypatch.setattr(batch, "matching_pids", lambda patterns: [101])
     monkeypatch.setattr(batch, "run_command", launch)
     monkeypatch.setattr(batch.time, "sleep", pause)
     step = {"name": "gpu", "gpu": True, "stop_first": ["predecessor"]}
@@ -687,7 +688,10 @@ def test_a_batch_gpu_step_leaves_the_memory_wait_to_gpu_run(monkeypatch, tmp_pat
 
 def test_gpu_batch_stops_predecessor_before_reserving_storage(monkeypatch, tmp_path):
     events = []
-    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or 0)
+    excluded = []
+    monkeypatch.setattr(pc_state, "check",
+                        lambda *args, **kwargs: events.append("check") or excluded.append(kwargs["exclude"]) or 0)
+    monkeypatch.setattr(batch, "matching_pids", lambda patterns: [101])
     monkeypatch.setattr(batch, "stop_matching", lambda patterns: events.append("stop") or [101])
     # The outer storage reservation happens inside run_command; the predecessor's reservation is gone by then.
     monkeypatch.setattr(batch, "run_command", lambda *args, **kwargs: events.append("reserve and run") or 0)
@@ -696,4 +700,13 @@ def test_gpu_batch_stops_predecessor_before_reserving_storage(monkeypatch, tmp_p
     assert batch._run_step(step, ["unused"], tmp_path, tmp_path / "log", 0.3, tmp_path,
                            tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
     assert events == ["check", "stop", "reserve and run"]
+    # The predecessor, registered or not, is left out of the owner's load before it is stopped.
+    assert excluded == [[101]]
     assert row == {"stopped": [101]}
+
+
+def test_excluded_roots_and_their_children_are_development(monkeypatch):
+    readings = [{"IDProcess": 901, "ElapsedTime": 10},
+                {"IDProcess": 902, "CreatingProcessID": 901, "ElapsedTime": 2},
+                {"IDProcess": 903, "ElapsedTime": 30}]
+    assert pc_state.development_pids(readings, roots=[901]) & {901, 902, 903} == {901, 902}
