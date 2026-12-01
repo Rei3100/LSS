@@ -194,12 +194,20 @@ def state_root(home):
     return home if ACTIVE_VARIANT == 'standard' else home / 'variants' / ACTIVE_VARIANT
 
 
-def admission_requirements(profile):
-    if profile in FLASH_NEXT and ACTIVE_VARIANT == 'hardware-max':
+def launch_variant(profile, command='smoke'):
+    """The variant a launch uses when no --variant is given."""
+    if profile in FLASH_NEXT and development_policy().get('preferred_variant'):
+        return preferred_variant()
+    return 'quiet-exact' if command == 'trial' else 'standard'
+
+
+def admission_requirements(profile, variant=None):
+    variant = ACTIVE_VARIANT if variant is None else variant
+    if profile in FLASH_NEXT and variant == 'hardware-max':
         return study_admission()
-    if profile == 'coder' and ACTIVE_VARIANT == 'quiet-bounded':
+    if profile == 'coder' and variant == 'quiet-bounded':
         return 10, 26
-    if profile == 'coder' and ACTIVE_VARIANT == 'quiet-exact':
+    if profile == 'coder' and variant == 'quiet-exact':
         # Fixed 6 GiB CPU expert budget plus buffers; commit also covers WDDM.
         return 12, 28
     minimum = PROFILES[profile]['free_gb']
@@ -432,10 +440,11 @@ def require_ready_model(home, model, profile):
     require_hot(model, 'Strata model')
 
 
-def memory_blocker(profile):
+def memory_blocker(profile, variant=None):
+    """Why a launch of this profile and variant would not fit in memory now, or None."""
     from gpu_run import memory_headroom
     commit, ram = memory_headroom()
-    minimum_ram, minimum_commit = admission_requirements(profile)
+    minimum_ram, minimum_commit = admission_requirements(profile, variant)
     # Q36 retains every expert on CPU; Coder's low-RAM route splits CPU/GPU.
     if ram < minimum_ram or commit < minimum_commit:
         return (f'Strata {profile} needs {minimum_ram} GB free RAM and {minimum_commit} GB commit headroom'
@@ -571,8 +580,7 @@ def main():
     parser.add_argument('--variant', choices=['standard', 'quiet-exact', 'quiet-bounded', 'hardware-max'])
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    ACTIVE_VARIANT = args.variant or (preferred_variant() if args.profile in FLASH_NEXT and development_policy().get('preferred_variant')
-                                     else ('quiet-exact' if args.command == 'trial' else 'standard'))
+    ACTIVE_VARIANT = args.variant or launch_variant(args.profile, args.command)
     allowed_duty = study_duty()
     args.duty = allowed_duty if args.duty is None else args.duty
     if not 0 < args.duty <= allowed_duty:

@@ -222,7 +222,8 @@ def test_apply_defers_before_checking_the_feed_or_updating(monkeypatch, tmp_path
     monkeypatch.setattr(pc_state, 'check', check)
     monkeypatch.setattr(gpu_lease, 'WindowsMutexLease', lambda: SimpleNamespace(acquire=acquire))
     launch_count = 0
-    ops.dev.memory_blocker = lambda profile: 'low RAM' if launch_count == 1 and blocker == 'ram' else None
+    ops.dev.memory_blocker = lambda profile, variant=None: 'low RAM' if launch_count == 1 and blocker == 'ram' else None
+    ops.dev.launch_variant = lambda profile, command='smoke': 'hardware-max'
 
     def launch(command, **kwargs):
         nonlocal launch_count
@@ -309,3 +310,11 @@ def test_gate_without_bench_result_reverts_and_empty_baseline_is_no_baseline():
     assert 'no result' in strata_update.regression(None, {'smoke_passed': True, 'exit': 120})
     empty = {'label': None, 'ids_run': None, 'passed_ids': None, 'decode_tok_s': None}
     assert strata_update.regression(empty, {'smoke_passed': True, 'ids_run': ['a'], 'passed_ids': ['a']}) is None
+
+
+def test_update_admission_uses_the_validation_launch_requirements(monkeypatch):
+    import strata_dev
+    monkeypatch.setattr(strata_dev, "ACTIVE_VARIANT", "standard")
+    monkeypatch.setattr(strata_dev, "study_admission", lambda: (99, 99))
+    assert strata_dev.admission_requirements("coder", "hardware-max") == (99, 99)
+    assert strata_dev.admission_requirements("coder") != (99, 99)

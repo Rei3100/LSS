@@ -391,7 +391,8 @@ def update_worker(request: Path, out: Path) -> int:
     if ops.server_running():
         reason = 'a Strata server is running'
     else:
-        reason = ops.dev.memory_blocker('coder')
+        # Admit with the requirements of the validation launch, which runs without --variant.
+        reason = ops.dev.memory_blocker('coder', ops.dev.launch_variant('coder', 'smoke'))
     if reason:
         result = {'status': 'deferred', 'reason': reason}
     else:
