@@ -1,5 +1,6 @@
 """Exercise the freeze and deployment gate with synthetic local artifacts."""
 
+from contextlib import ExitStack
 import importlib.util
 import json
 import os
@@ -7,6 +8,7 @@ import shutil
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -131,13 +133,64 @@ def test_launch_does_not_read_models(candidate, monkeypatch):
 
     def launch(command, *, cwd):
         assert Path(command[0]) == cwd / "audio-next.exe"
-        return launched.append(command)
+        assert_locked()
+        launched.append(command)
+        return SimpleNamespace(pid=123, poll=lambda: None)
+
+    def assert_locked():
+        with pytest.raises(OSError), gate.deployment_lock(candidate[2]):
+            pytest.fail("Launch released the deployment lock too early")
+
+    def current(root):
+        assert_locked()
+        return read_current(root)
+
+    def enumerate_process(pid):
+        assert pid == 123
+        assert_locked()
+        visibility.append(pid)
+        return [Path(launched[0][0])] if len(visibility) == 2 else []
 
     launched = []
+    visibility = []
+    read_current = gate.current
     monkeypatch.setattr(Path, "open", no_model_reads)
+    monkeypatch.setattr(gate, "current", current)
+    monkeypatch.setattr(gate, "running_executables", enumerate_process)
     monkeypatch.setattr(gate.subprocess, "Popen", launch)
     assert gate.main(["--installed", "--launch"]) == 0
     assert len(launched) == 1
+    assert len(visibility) == 2
+    with gate.deployment_lock(candidate[2]):
+        pass
+
+
+@pytest.mark.parametrize("release_lock", [True, False])
+def test_launch_retries_busy_deployment_lock(candidate, monkeypatch, capsys, release_lock):
+    assert run(candidate) == 0
+    capsys.readouterr()
+    root = candidate[2]
+    elapsed = 0
+
+    with ExitStack() as held:
+        held.enter_context(gate.deployment_lock(root))
+
+        def sleep(delay):
+            nonlocal elapsed
+            elapsed += delay
+            if release_lock:
+                held.close()
+
+        monkeypatch.setattr(gate.time, "monotonic", lambda: elapsed)
+        monkeypatch.setattr(gate.time, "sleep", sleep)
+        assert gate.main(["--installed", "--launch", "--check-only"]) == int(not release_lock)
+    verdict = json.loads(capsys.readouterr().out)
+    if release_lock:
+        assert 0 < elapsed < 2
+        assert verdict["bundle_id"] == gate.current(root)
+    else:
+        assert elapsed == 2
+        assert "Deployment is in progress; try launching again shortly" in verdict["reason"]
 
 
 def test_rollback_hashes_model_even_when_launch_accepts_its_size(candidate, capsys):
@@ -330,6 +383,25 @@ def test_recover_replaces_corrupt_current_and_repairs_shared_model(candidate, tm
     assert gate.sha(asset) == digest
     assert not (release.parent / first).exists()
     assert gate.main(["--installed", "--launch", "--check-only"]) == 0
+
+
+@pytest.mark.parametrize("contents", [b"", b"invalid identity", b"\xff", b"0" * 64])
+def test_recover_replaces_invalid_current_pointer(candidate, tmp_path, capsys, contents):
+    assert run(candidate) == 0
+    root = candidate[2]
+    second, second_id = next_candidate(candidate, tmp_path, "second")
+    pointer = root / "current.txt"
+    pointer.write_bytes(contents)
+    capsys.readouterr()
+    for options in (("--check-only",), ()):
+        assert run(second, *options) == 1
+        assert "use --recover" in json.loads(capsys.readouterr().out)["reason"]
+    assert run(second, "--recover", "--check-only") == 0
+    assert pointer.read_bytes() == contents
+    capsys.readouterr()
+    assert run(second, "--recover") == 0
+    assert json.loads(capsys.readouterr().out)["deployment"] == "RECOVERED"
+    assert gate.current(root) == second_id
 
 
 def test_check_only_is_read_only_and_success_switches_once(candidate, capsys):

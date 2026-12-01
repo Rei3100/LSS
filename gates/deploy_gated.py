@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 
@@ -324,21 +326,35 @@ def current(root):
     return None
 
 
+def verified_current(root, installation):
+    identity = current(root)
+    if identity is not None:
+        require(re.fullmatch("[0-9a-f]{64}", identity), "Invalid current release identity")
+        approval = approved(installation, identity)
+        verify_release(root, identity, approval["source_commit"])
+    return identity
+
+
 def check_previous(root, rollback, installation):
-    require(rollback == current(root), "Rollback must match the currently selected release")
-    if rollback is not None:
-        approval = approved(installation, rollback)
-        verify_release(root, rollback, approval["source_commit"])
+    if os.path.lexists(root / "current.txt"):
+        file_at(root, "current.txt")
+    try:
+        identity = verified_current(root, installation)
+    except ERRORS as error:
+        raise ValueError(f"Current release failed verification; use --recover: {error}") from error
+    require(rollback == identity, "Rollback must match the currently selected release")
 
 
 def check_recovery(root, installation):
-    identity = current(root)
-    require(identity is not None, "No current release to recover; use normal deployment")
-    approval = approved(installation, identity)
+    # Recovery can replace corrupt contents only at a safe pointer file.
+    require(os.path.lexists(root / "current.txt"),
+            "No current release to recover; use normal deployment")
+    file_at(root, "current.txt")
     try:
-        verify_release(root, identity, approval["source_commit"])
+        identity = verified_current(root, installation)
     except ERRORS:
         return
+    require(identity is not None, "No current release to recover; use normal deployment")
     raise ValueError("Current release passed verification; use normal deployment")
 
 
@@ -350,18 +366,29 @@ def preserve_verified_release(root, identity):
 
 
 @contextmanager
-def deployment_lock(root):
+def deployment_lock(root, *, wait=0):
     path = root / ".deploy.lock"
     if os.path.lexists(path):
         file_at(root, path.name)
     with path.open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if not wait or error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("Deployment is in progress; try launching again shortly") from error
+                time.sleep(min(0.1, remaining))
         yield
 
 
@@ -471,25 +498,46 @@ def clean_pending(root):
     return warnings
 
 
-def running_executables():
+def running_executables(pid=None):
     if os.name != "nt":
         paths = []
-        for path in Path("/proc").glob("[0-9]*/exe"):
+        pattern = f"{pid:d}/exe" if pid is not None else "[0-9]*/exe"
+        for path in Path("/proc").glob(pattern):
             try:
                 paths.append(Path(os.readlink(path)))
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
         return paths
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    processes = "Get-Process" if pid is None else f"Get-Process -Id {pid:d} -ErrorAction SilentlyContinue"
     output = subprocess.check_output(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
          "$ErrorActionPreference = 'Stop'; "
          "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
          "ConvertTo-Json -Compress -InputObject @("
-         "Get-Process | ForEach-Object { if ($_.Path) { $_.Path } })"],
+         f"{processes} | ForEach-Object {{ if ($_.Path) {{ $_.Path }} }})"],
         creationflags=subprocess.CREATE_NO_WINDOW, encoding="utf-8", timeout=30,
     )
     return [Path(path) for path in json.loads(output)]
+
+
+def launch_verified(exe, diagnostic):
+    process = subprocess.Popen([str(exe), *(["--diagnostic"] if diagnostic else [])],
+                               cwd=exe.parent)
+    deadline = time.monotonic() + 2
+    try:
+        while process.poll() is None:
+            if exe in running_executables(process.pid):
+                return
+            if process.poll() is not None:
+                return
+            require(time.monotonic() < deadline, "Launched process did not appear in the process list")
+            time.sleep(0.05)
+    except ERRORS:
+        # Keep the lock until an unconfirmed process can no longer use this release.
+        process.kill()
+        process.wait()
+        raise
 
 
 def retain(root, *identities):
@@ -636,13 +684,13 @@ def main(argv=None):
         require(installation["schema_version"] == 2, "Install the current deployment gate")
         root = root_path(installation["deploy_root"])
         if args.launch:
-            identity = current(root)
-            approval = approved(installation, identity)
-            exe = verify_release(root, identity, approval["source_commit"], full=False)
-            result["bundle_id"] = identity
-            if not args.check_only:
-                subprocess.Popen([str(exe), *(["--diagnostic"] if args.diagnostic else [])],
-                                 cwd=exe.parent)
+            with deployment_lock(root, wait=2):
+                identity = current(root)
+                approval = approved(installation, identity)
+                exe = verify_release(root, identity, approval["source_commit"], full=False)
+                result["bundle_id"] = identity
+                if not args.check_only:
+                    launch_verified(exe, args.diagnostic)
         elif args.rollback is not None:
             if args.check_only:
                 check_rollback(root, args.rollback, installation)
