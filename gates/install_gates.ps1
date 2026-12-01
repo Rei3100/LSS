@@ -11,14 +11,6 @@ param(
     [string]$NormalUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
 $ErrorActionPreference = 'Stop'
-if (-not $DeployRoot) {
-    # The product's release layout names the variable that holds its deployment root.
-    $layoutPath = Join-Path $PSScriptRoot 'deploy-layout.json'
-    if (Test-Path -LiteralPath $layoutPath -PathType Leaf) {
-        $variable = (Get-Content -Raw -LiteralPath $layoutPath | ConvertFrom-Json).environment.deploy_root
-        if ($variable -cmatch '^[A-Z][A-Z0-9_]*$') { $DeployRoot = [Environment]::GetEnvironmentVariable($variable) }
-    }
-}
 if (-not $Target) { throw 'Set LSS_DEPLOY_GATE_HOME, LSS_PRIVATE_ROOT or -Target' }
 if (-not $Repository) { $Repository = Split-Path -Parent $PSScriptRoot }
 $targetPath = [IO.Path]::GetFullPath($Target)
@@ -30,15 +22,33 @@ $plan = [ordered]@{ trusted_main=$TrustedMain; repository=$Repository; target=$t
     python=$pythonPath; source='gates/'; manifest='gates-manifest.json';
     acl='Administrators and SYSTEM: FullControl; normal user: ReadAndExecute';
     normal_user_sid=$NormalUserSid; elevation_required=$true; mutates=(-not $WhatIfPreference) }
-if ($WhatIfPreference) { $plan | ConvertTo-Json; return }
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Elevation required; no files were changed'
+if (-not $WhatIfPreference) {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Elevation required; no files were changed'
+    }
+    if (-not $PSCmdlet.ShouldProcess($targetPath, 'Install integrated gate copy and protect ACL')) { return }
 }
-if (-not $PSCmdlet.ShouldProcess($targetPath, 'Install integrated gate copy and protect ACL')) { return }
-if ($TrustedMain -cnotmatch '^[0-9a-f]{40}$' -or -not $DeployRoot -or -not $ApprovalFile) {
-    throw 'Supply -TrustedMain verified out of band, -DeployRoot and -ApprovalFile.'
+if (-not $WhatIfPreference -or $TrustedMain) {
+    if ($TrustedMain -cnotmatch '^[0-9a-f]{40}$') { throw 'Supply -TrustedMain verified out of band.' }
+    $commit = (& git --no-replace-objects -C $Repository rev-parse --verify "$TrustedMain`^{commit}")
+    if ($LASTEXITCODE -ne 0 -or $commit -cne $TrustedMain) { throw 'Trusted main commit is unavailable' }
+    if (-not $DeployRoot) {
+        $layout = & git --no-replace-objects -C $Repository cat-file blob "${commit}:gates/deploy-layout.json"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot read the trusted deployment layout' }
+        $variable = (($layout -join "`n") | ConvertFrom-Json).environment.deploy_root
+        if ($variable -isnot [string] -or $variable -cnotmatch '^[A-Z][A-Z0-9_]*$') {
+            throw 'Invalid deployment root environment variable in the trusted layout'
+        }
+        $DeployRoot = [Environment]::GetEnvironmentVariable($variable)
+    }
 }
+if ($WhatIfPreference) {
+    $plan.deploy_root = $DeployRoot
+    $plan | ConvertTo-Json
+    return
+}
+if (-not $DeployRoot -or -not $ApprovalFile) { throw 'Supply -DeployRoot (or its configured variable) and -ApprovalFile.' }
 $deployPath = [IO.Path]::GetFullPath($DeployRoot)
 if (-not (Test-Path -LiteralPath $deployPath -PathType Container)) { throw 'Deployment root must exist.' }
 $approvals = Get-Content -LiteralPath $ApprovalFile -Raw | ConvertFrom-Json -AsHashtable
@@ -68,8 +78,6 @@ while ($cursor) {
     if ($parent -eq $cursor) { break }
     $cursor = $parent
 }
-$commit = (& git --no-replace-objects -C $Repository rev-parse --verify "$TrustedMain`^{commit}")
-if ($LASTEXITCODE -ne 0 -or $commit -cne $TrustedMain) { throw 'Trusted main commit is unavailable' }
 foreach ($record in $approvals.Values) {
     & git --no-replace-objects -C $Repository merge-base --is-ancestor $record.source_commit $commit
     if ($LASTEXITCODE -ne 0) { throw 'Approved build is outside the trusted main history' }
