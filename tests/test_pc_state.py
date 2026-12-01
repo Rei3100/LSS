@@ -314,10 +314,32 @@ def test_gpu_revalidates_after_acquiring_and_waits_outside(monkeypatch):
     # Owner load is checked before the memory wait, and again with the lease held, by the same
     # sustained-load rule.
     assert events == ["check", "wait memory", "acquire", "fresh memory", "check", "run", "release"]
+    # The check with the lease held takes one sample and does not wait.
+    once = []
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: once.append(kwargs.get("once", False))
+                        or events.append("check") or next(readings))
+    readings = iter((0, pc_state.DEFERRED))
     # Sustained load found with the lease held defers instead of looping.
     events.clear()
     assert gpu_run._run_reserved(SimpleNamespace(purpose="test"), ["unused"], {}) == pc_state.DEFERRED
     assert events == ["check", "wait memory", "acquire", "fresh memory", "check", "release"]
+    assert once == [False, True]
+
+
+def test_a_single_sample_check_admits_alternating_load(monkeypatch):
+    loads = iter([{"gpu": 90.0, "cpu": 0.0}, {"gpu": 0.0, "cpu": 90.0}] * 10)
+
+    def sample(*args):
+        load = pc_state.Load()
+        load.update({name: 0.0 for name in pc_state.RESOURCES})
+        load.update(next(loads))
+        return load
+
+    monkeypatch.setattr(pc_state, "sample_load", sample)
+    monkeypatch.setattr(pc_state, "saved_observation", lambda: {})
+    monkeypatch.setattr(pc_state, "publish_observation", lambda current: None)
+    monkeypatch.setattr(pc_state.time, "sleep", lambda seconds: pytest.fail("a single-sample check must not wait"))
+    assert pc_state.check(("gpu", "cpu"), report=lambda line: None, once=True) == 0
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows API")

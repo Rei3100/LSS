@@ -446,8 +446,12 @@ def observe_load():
     return load
 
 
-def check(needs, *, wait=False, timeout=WAIT_TIMEOUT, report=print):
-    """Check sustained contention, using a fresh sample to confirm cached history."""
+def check(needs, *, wait=False, timeout=WAIT_TIMEOUT, report=print, once=False):
+    """Check sustained contention, using a fresh sample to confirm cached history.
+
+    With `once`, a single sample decides: sustained load defers, anything else admits. A caller
+    holding a shared lock uses it so that the check cannot keep the lock while load alternates.
+    """
     deadline = time.monotonic() + timeout if wait else math.inf
     previous = saved_observation()
     previous_conflicts = set()
@@ -465,6 +469,8 @@ def check(needs, *, wait=False, timeout=WAIT_TIMEOUT, report=print):
                    + " (" + format_load(load) + ")")
         if conflicts and not wait:
             return DEFERRED
+        if once:
+            return 0
         incomplete = (set(needs) & getattr(load, "incomplete", set())) - high
         pending = high | (incomplete - retried)
         retried = incomplete
