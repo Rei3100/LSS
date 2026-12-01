@@ -160,6 +160,11 @@ def registered_job(name, *, storage=False):
     return registered_work("job", {"name": name, "storage": storage})
 
 
+def retain_job(name, *, storage=False):
+    write_state(state_directory() / f"job-{uuid4().hex}.json",
+                {"name": name, "storage": storage, "retained": True})
+
+
 def registered_process():
     try:
         from .process_state import identity
@@ -187,10 +192,22 @@ def registered_work(kind, value):
 
 
 def registered_jobs():
+    try:
+        from .strata_process_job import job_members
+    except ImportError:
+        from strata_process_job import job_members
+
     for path in state_directory().glob("job-*.json"):
         registration = read_state(path)
         if isinstance(registration, dict) and isinstance(registration.get("name"), str):
-            yield registration["name"], registration.get("storage") is True
+            name = registration["name"]
+            if registration.get("retained") is True and not job_members(name):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            yield name, registration.get("storage") is True
 
 
 def job_storage():

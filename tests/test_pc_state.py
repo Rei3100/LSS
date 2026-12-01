@@ -12,7 +12,10 @@ from workers.separation.an_separation import gpu_lease
 
 @pytest.fixture(autouse=True)
 def local_state(monkeypatch, tmp_path):
+    import dev_quiet_mode
+
     monkeypatch.setattr(pc_state, "state_directory", lambda: tmp_path / "pc-load")
+    monkeypatch.setattr(dev_quiet_mode, "POLICY", tmp_path / "quiet.json")
 
 
 @pytest.fixture
@@ -321,6 +324,61 @@ def test_failed_memory_api_is_an_explicit_error(monkeypatch):
     assert exc.value.winerror == 5
 
 
+@pytest.mark.parametrize("quiet, delay", [(False, pc_state.SAMPLE_INTERVAL), (True, 30)])
+def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path, quiet, delay):
+    import dev_quiet_mode
+
+    events = []
+
+    @contextmanager
+    def acquire(*args, **kwargs):
+        events.append("lease")
+        yield
+
+    if quiet:
+        pc_state.write_state(dev_quiet_mode.POLICY, {"schema": 1, "enabled": True})
+    loads = iter((0,) if quiet else (pc_state.DEFERRED, 0))
+    monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
+    monkeypatch.setattr(gpu_run, "HOLDER", tmp_path / "holder.json")
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: next(loads))
+    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("clear") or True)
+    monkeypatch.setattr(gpu_run.subprocess, "Popen", lambda *args, **kwargs: events.append("start"))
+    monkeypatch.setattr(gpu_run, "_run_capped", lambda *args, **kwargs: 0)
+
+    def stop(patterns):
+        assert patterns == ["predecessor"]
+        events.append("stop")
+        return [101]
+
+    def launch(command, *args, **kwargs):
+        return gpu_run.main(command[2:])
+
+    def pause(seconds):
+        assert seconds == delay
+        assert events == []
+        events.append("retry")
+        dev_quiet_mode.POLICY.unlink(missing_ok=True)
+
+    import storage_budget
+    from contextlib import nullcontext
+
+    monkeypatch.setenv(storage_budget.TOKEN_ENV, "test")
+    monkeypatch.setattr(storage_budget, "reserve",
+                        lambda *args, **kwargs: nullcontext(SimpleNamespace(child_env=dict)))
+    monkeypatch.setattr(batch, "stop_matching", stop)
+    monkeypatch.setattr(batch, "run_command", launch)
+    monkeypatch.setattr(batch.time, "sleep", pause)
+    step = {"name": "gpu", "gpu": True, "stop_first": ["predecessor"]}
+    row = {}
+    assert batch._run_step(step, ["unused"], tmp_path, tmp_path / "log", 0.3, tmp_path,
+                           tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
+    assert events == ["retry", "lease", "clear", "stop", "start"]
+    assert row == {"stopped": [101]}
+    assert not list(tmp_path.glob("receipt.*"))
+
+
 @pytest.mark.parametrize("required, child_code", [(True, 0), (False, 3), (True, 3)])
 def test_batch_retries_only_launcher_deferral_and_reports_pending(monkeypatch, tmp_path, required, child_code):
     import sys
@@ -349,10 +407,12 @@ def test_batch_retries_only_launcher_deferral_and_reports_pending(monkeypatch, t
     ]}))
     calls = []
 
-    def run_command(command, *args, **kwargs):
+    def run_command(command, cwd, log, duty, **kwargs):
         if "--defer-marker" not in command:
+            assert duty == 0.3
             calls.append("next")
             return 0
+        assert duty == 1.0
         calls.append("infer")
         assert whatsnext.deferred_batches() == []
         assert command[command.index("--needs") + 1] == "cpu,disk"
@@ -432,6 +492,95 @@ def test_live_job_attribution_survives_parent_exit():
             assert child.pid not in members
     finally:
         job.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+@pytest.mark.parametrize("scenario", ["worker-exit", "watch-timeout", "watch-start-failure"])
+def test_in_process_gpu_job_attributes_child_after_launcher_exits(tmp_path, monkeypatch, scenario):
+    import _winapi
+    import subprocess
+    import sys
+
+    monkeypatch.setenv(strata_process_job.WATCH_TIMEOUT_ENV, "3" if scenario == "watch-timeout" else "15")
+    pid_file = tmp_path / "pid"
+    stop_file = tmp_path / "stop"
+    script = tmp_path / "launch.py"
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import os, sys, time\nfrom pathlib import Path\n"
+        "Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+        "for _ in range(150):\n"
+        "    if Path(sys.argv[2]).exists():\n        break\n"
+        "    time.sleep(0.1)\n", encoding="utf-8")
+    script.write_text(
+        "import subprocess, sys, time\nfrom pathlib import Path\n"
+        "with open(sys.argv[2] + '.log', 'w') as log:\n"
+        "    child = subprocess.Popen([sys.executable, *sys.argv[1:]], "
+        "creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL, stdout=log, stderr=log)\n"
+        "for _ in range(50):\n"
+        "    if Path(sys.argv[2]).exists():\n        break\n"
+        "    if child.poll() is not None:\n        raise RuntimeError(Path(sys.argv[2] + '.log').read_text())\n"
+        "    time.sleep(0.1)\n", encoding="utf-8")
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        f"import sys\nsys.path.insert(0, {str(gpu_run.ROOT)!r})\n"
+        f"holder = {str(tmp_path / 'holder')!r}\nstate = {str(tmp_path / 'pc-load')!r}\n"
+        f"scenario = {scenario!r}\n"
+        + """
+from pathlib import Path
+from scripts import gpu_run, pc_state, strata_process_job
+
+start_watcher = strata_process_job._start_job_watcher
+def report_watcher(*args):
+    watcher = start_watcher(*args)
+    print(watcher.pid, flush=True)
+    return watcher
+
+strata_process_job._start_job_watcher = report_watcher
+if scenario == "watch-start-failure":
+    strata_process_job.__file__ = str(Path(state) / "missing-watcher.py")
+gpu_run.HOLDER = Path(holder)
+pc_state.state_directory = lambda: Path(state)
+gpu_run._check_quiet_mode = lambda args: None
+gpu_run._run_reserved = gpu_run._run_with_lease
+gpu_run.__file__ = __file__
+sys.exit(gpu_run.main())
+""", encoding="utf-8")
+    watcher_handle = worker_handle = None
+    try:
+        root = subprocess.run([sys.executable, str(driver), "--purpose", "test", "--in-process", "--",
+                               sys.executable, str(script), str(worker), str(pid_file), str(stop_file)],
+                              capture_output=True, text=True, timeout=10,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+        if scenario == "watch-start-failure":
+            assert root.returncode != 0
+            assert "Job watcher did not open" in root.stderr
+            assert not pid_file.exists()
+            assert list((tmp_path / "pc-load").glob("job-*.json")) == []
+            return
+        assert root.returncode == 0, root.stderr
+        watcher_pid = int(root.stdout)
+        worker_pid = int(pid_file.read_text())
+        watcher_handle = _winapi.OpenProcess(0x100000, False, watcher_pid)  # SYNCHRONIZE
+        worker_handle = _winapi.OpenProcess(0x100000, False, worker_pid)
+        monkeypatch.setattr(pc_state, "state_directory", lambda: tmp_path / "pc-load")
+        assert {worker_pid, watcher_pid} <= pc_state.development_pids()
+        if scenario == "watch-timeout":
+            assert _winapi.WaitForSingleObject(watcher_handle, 5000) == _winapi.WAIT_OBJECT_0
+            assert _winapi.WaitForSingleObject(worker_handle, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        stop_file.touch()
+        try:
+            if worker_handle is not None:
+                assert _winapi.WaitForSingleObject(worker_handle, 5000) == _winapi.WAIT_OBJECT_0
+            if watcher_handle is not None:
+                assert _winapi.WaitForSingleObject(watcher_handle, 5000) == _winapi.WAIT_OBJECT_0
+                assert list(pc_state.registered_jobs()) == []
+        finally:
+            for handle in (worker_handle, watcher_handle):
+                if handle is not None:
+                    _winapi.CloseHandle(handle)
+
 
 def test_registered_process_uses_creation_identity_and_child_age(monkeypatch):
     from scripts import process_state

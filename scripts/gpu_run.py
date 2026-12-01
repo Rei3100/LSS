@@ -35,6 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 HOLDER = Path(os.path.expandvars(r"%LOCALAPPDATA%\LSS-dev\gpu-holder.json"))
+_BASE_INTERPRETER_ENV = "LSS_GPU_RUN_BASE_INTERPRETER"
 
 
 def _holder() -> str:
@@ -83,6 +84,26 @@ def _run_in_process(command: list[str], script: Path) -> int:
         return 0
     finally:
         sys.argv = old_argv
+
+
+def _relaunch_in_process(argv):
+    if os.name != "nt" or os.environ.pop(_BASE_INTERPRETER_ENV, None) == "1":
+        return None
+    executable = getattr(sys, "_base_executable", None)
+    if not executable or Path(executable).resolve() == Path(sys.executable).resolve():
+        return None
+
+    # The Windows venv redirector places Python in a kill-on-close Job.
+    # Start outside that Job before adding our own Job to the hierarchy.
+    # Preserve the venv's executable identity and package search path.
+    from scripts import dev_launch, storage_budget
+
+    environment = os.environ.copy()
+    environment["__PYVENV_LAUNCHER__"] = sys.executable
+    environment[_BASE_INTERPRETER_ENV] = "1"
+    return subprocess.run([executable, str(Path(__file__).resolve()), *argv],
+                          env=environment, **storage_budget.streams(),
+                          creationflags=dev_launch.creation_flags()).returncode
 
 
 def _tree(root: int) -> list[int]:
@@ -305,6 +326,7 @@ def main(argv=None) -> int:
     parser.add_argument("--needs", type=pc_state.parse_needs, default=(),
                         help="additional heavy resources, comma-separated")
     parser.add_argument("--defer-marker", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--stop-request", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--duty", type=float, default=0.25, help="fraction of each period the job runs (1 = no cap)")
     parser.add_argument("--period", type=float, default=1.0, help="suspend/resume cycle in seconds")
     parser.add_argument("--attach", type=int, help="cap an already running process tree (no lease) until it exits")
@@ -317,18 +339,16 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.attach:
         return _run_capped(_Attached(args.attach), args.duty, args.period)
-    from dev_quiet_mode import GPUDeferred, require_gpu_allowed
-    try:
-        require_gpu_allowed()
-    except GPUDeferred as exc:
-        print(str(exc), file=sys.stderr)
-        return _deferred(args, str(exc))
+    if (deferred := _check_quiet_mode(args)) is not None:
+        return deferred
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("give the command after --")
     if args.in_process:
         args.script = _validate_in_process_command(command)
-    if args.in_process:  # same process, same interpreter: no storage-budget relaunch
+        relaunched = _relaunch_in_process(sys.argv[1:] if argv is None else argv)
+        if relaunched is not None:
+            return relaunched
         return _run_reserved(args, command, os.environ.copy())
     # Admission happens before taking the GPU lease, so a disk wait cannot monopolize the GPU.
     import storage_budget
@@ -343,11 +363,22 @@ def main(argv=None) -> int:
         return _run_reserved(args, command, storage.child_env())
 
 
-def _deferred(args, reason):
+def _check_quiet_mode(args):
+    from dev_quiet_mode import GPUDeferred, require_gpu_allowed
+
+    try:
+        require_gpu_allowed()
+    except GPUDeferred as exc:
+        print(str(exc), file=sys.stderr)
+        details = {} if exc.retry_seconds is None else {"retry_seconds": exc.retry_seconds}
+        return _deferred(args, str(exc), **details)
+
+
+def _deferred(args, reason, **details):
     from scripts import pc_state
 
     if getattr(args, "defer_marker", None) is not None:
-        pc_state.write_state(args.defer_marker, {"reason": reason})
+        pc_state.write_state(args.defer_marker, {"reason": reason, **details})
     return pc_state.DEFERRED
 
 
@@ -376,6 +407,8 @@ def _run_reserved(args, command, environment) -> int:
             commit, ram = memory_headroom()
             if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB or not pc_state.clear_now(needs):
                 continue
+            if (deferred := _check_quiet_mode(args)) is not None:
+                return deferred
             return _run_with_lease(args, command, environment_for_child)
 
 
@@ -392,8 +425,20 @@ def _run_with_lease(args, command, environment):
         HOLDER.write_text(json.dumps(holder, ensure_ascii=False), encoding="utf-8")
         owned = None
         try:
+            stop_request = getattr(args, "stop_request", None)
+            if stop_request is not None:
+                from scripts.batch import stop_matching
+
+                request = json.loads(stop_request.read_text(encoding="utf-8"))
+                pc_state.write_state(stop_request, {"stopped": stop_matching(request["patterns"])})
             if args.in_process:
-                with pc_state.registered_process(), dev_launch.in_process_policy(environment):
+                if os.name == "nt":
+                    from scripts.strata_process_job import in_process_job
+
+                    stack.enter_context(in_process_job())
+                else:
+                    stack.enter_context(pc_state.registered_process())
+                with dev_launch.in_process_policy(environment):
                     return _run_in_process(command, args.script)
             exe = str(Path(shutil.which(command[0]) or command[0]).resolve())
             if os.name == "nt" and args.owned_job:

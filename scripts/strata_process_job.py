@@ -1,8 +1,14 @@
 """Windows Job ownership for a hidden, bounded subprocess tree."""
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
+import math
 import os
+from pathlib import Path
 import subprocess
+import sys
+from threading import Thread
+import time
 import uuid
 
 try:
@@ -12,6 +18,8 @@ except ImportError:
 
 JOB_ENV = "LSS_OWNED_PROCESS_JOB"
 STORAGE_JOB_ENV = "LSS_DEV_STORAGE_JOB"
+WATCH_TIMEOUT_ENV = "LSS_IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
+DEFAULT_WATCH_TIMEOUT = 86400
 
 
 class _Basic(ctypes.Structure):
@@ -68,7 +76,7 @@ class OwnedProcessJob:
 
     Methods raise on containment or signalling errors. A closed job cannot be reused.
     """
-    def __init__(self):
+    def __init__(self, *, kill_on_close=True):
         if os.name != "nt":
             raise OSError("Windows Job Objects are required")
         self._k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -103,10 +111,11 @@ class OwnedProcessJob:
             self._handle = None
             raise RuntimeError("Owned Job name collision")
         self._started = False
+        self._kill_on_close = kill_on_close
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
         info = _Extended()
-        info.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; no breakaway
+        info.basic.flags = 0x2000 if kill_on_close else 0  # no breakaway
         if not k.SetInformationJobObject(self._handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
             error = ctypes.get_last_error()
             self.close()
@@ -176,12 +185,64 @@ class OwnedProcessJob:
     def close(self):
         if self._handle:
             handle, self._handle = self._handle, None
-            # Closing the last handle kills the job; explicit termination handles inherited handles too.
-            terminated = self._k.TerminateJobObject(handle, 1)
+            # Explicit termination also handles inherited handles for owned subprocess jobs.
+            terminated = not self._kill_on_close or self._k.TerminateJobObject(handle, 1)
             error = ctypes.get_last_error() if not terminated else 0
             self._k.CloseHandle(handle)
             if error:
                 raise ctypes.WinError(error)
+
+
+def _start_job_watcher(name, timeout):
+    # Run the base interpreter directly so Popen tracks the watcher itself.
+    executable = getattr(sys, "_base_executable", None) or sys.executable
+    # A hidden console can leave a console host in the Job for the watcher's lifetime.
+    detached = 0x00000008  # DETACHED_PROCESS
+    watcher = subprocess.Popen(
+        [executable, "-B", str(Path(__file__).resolve()), name, str(timeout)],
+        creationflags=detached | dev_launch.CPU.priority, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    ready = []
+    with watcher.stdout:
+        reader = Thread(target=lambda: ready.append(watcher.stdout.readline()))
+        reader.start()
+        try:
+            reader.join(timeout=5)
+            if not ready or ready[0].rstrip(b"\r\n") != b"ready":
+                raise RuntimeError(f"Job watcher did not open {name}")
+        except BaseException:
+            watcher.kill()
+            watcher.wait()
+            reader.join()
+            raise
+    return watcher
+
+
+@contextmanager
+def in_process_job():
+    """Track the current interpreter and descendants that outlive it."""
+    from . import pc_state
+
+    timeout = float(os.environ.get(WATCH_TIMEOUT_ENV, DEFAULT_WATCH_TIMEOUT))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"{WATCH_TIMEOUT_ENV} must be a finite positive number")
+    job = OwnedProcessJob(kill_on_close=False)
+    previous = os.environ.get(STORAGE_JOB_ENV)
+    try:
+        job._k.GetCurrentProcess.restype = wintypes.HANDLE
+        if not job._k.AssignProcessToJobObject(job._handle, job._k.GetCurrentProcess()):
+            raise ctypes.WinError(ctypes.get_last_error())
+        _start_job_watcher(job.name, timeout)
+        pc_state.retain_job(job.name, storage=job.storage_job == job.name)
+        if job.storage_job is not None:
+            os.environ[STORAGE_JOB_ENV] = job.storage_job
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(STORAGE_JOB_ENV, None)
+        else:
+            os.environ[STORAGE_JOB_ENV] = previous
+        job.close()
 
 
 def _members(kernel, handle):
@@ -201,17 +262,21 @@ def _members(kernel, handle):
             raise RuntimeError("Job process list exceeded safety limit")
 
 
-def inspect_job(name, *, storage=False):
-    """Read live Job membership and optionally its local storage byte counts."""
-    if os.name != "nt" or not name.startswith(("Local\\LSS-Owned-", "Local\\LSS-Storage-")):
-        return [], None
+def _open_job_for_query(name):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.OpenJobObjectW.restype = wintypes.HANDLE
     kernel.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
                                                 wintypes.DWORD, ctypes.c_void_p]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = kernel.OpenJobObjectW(0x0004, False, name)  # JOB_OBJECT_QUERY
+    return kernel, kernel.OpenJobObjectW(0x0004, False, name)  # JOB_OBJECT_QUERY
+
+
+def inspect_job(name, *, storage=False):
+    """Read live Job membership and optionally its local storage byte counts."""
+    if os.name != "nt" or not name.startswith(("Local\\LSS-Owned-", "Local\\LSS-Storage-")):
+        return [], None
+    kernel, handle = _open_job_for_query(name)
     if not handle:
         return [], None
     try:
@@ -229,3 +294,41 @@ def inspect_job(name, *, storage=False):
 
 def job_members(name):
     return inspect_job(name)[0]
+
+
+def _process_running(pid):
+    import _winapi
+
+    try:
+        handle = _winapi.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+    except OSError as exc:
+        return exc.winerror != 87  # ERROR_INVALID_PARAMETER: PID has exited
+    try:
+        return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _watch_job(name, timeout):
+    kernel, handle = _open_job_for_query(name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        deadline = time.monotonic() + timeout
+        pid = os.getpid()
+        if pid not in _members(kernel, handle):
+            raise RuntimeError(f"Watcher is outside its Job: {name}")
+        print("ready", flush=True)
+        while True:
+            remaining = deadline - time.monotonic()
+            # Open handles can keep exited processes in the Job's PID list.
+            if remaining <= 0 or not any(
+                    member != pid and _process_running(member) for member in _members(kernel, handle)):
+                break
+            time.sleep(min(0.25, remaining))
+    finally:
+        kernel.CloseHandle(handle)
+
+
+if __name__ == "__main__":
+    _watch_job(sys.argv[1], float(sys.argv[2]))

@@ -613,7 +613,8 @@ def main():
         from dev_hot_paths import require_hot
         require_hot(home, 'Strata runtime')
         require_hot(model, 'Strata model')
-        command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata development', '--owned-job',
+        command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata development',
+                                '--needs', 'cpu,disk', '--owned-job',
                                 '--duty', str(args.duty), '--protect', str(home), '--protect', str(model.parent), '--',
                                 sys.executable, str(Path(__file__).resolve()), args.command, '--worker',
                                 '--profile', args.profile, '--out', str(args.out), '--duty', str(args.duty),

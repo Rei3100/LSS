@@ -18,7 +18,9 @@ POLICY = dev_state_root() / 'dev_quiet_mode.json'
 
 
 class GPUDeferred(RuntimeError):
-    pass
+    def __init__(self, message, *, retry_seconds=30):
+        super().__init__(message)
+        self.retry_seconds = retry_seconds
 
 
 def utc_now():
@@ -52,7 +54,8 @@ def require_gpu_allowed():
                 raise GPUDeferred('Invalid explicit GPU pause deadline; development deferred') from exc
             if utc_now() >= deadline.astimezone(timezone.utc):
                 return
-        raise GPUDeferred('Sleep quiet mode: new GPU development is deferred; CPU checks remain available')
+        raise GPUDeferred('Sleep quiet mode: new GPU development is deferred; CPU checks remain available',
+                          retry_seconds=30 if until is None else None)
 
 
 def quiet_requested():

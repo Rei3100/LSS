@@ -27,9 +27,11 @@ whose `after` marker holds `status failed` runs none of its steps: it records th
 `status failed after <marker>` and exits non-zero.
 
 GPU steps are wrapped in `scripts/gpu_run.py --purpose <name>` (lease, BelowNormal priority, its own load cap). CPU steps get
-BelowNormal priority and the shared CPU parallelism limit. An explicit `duty` below 1 additionally applies the
-suspend/resume cap. GPU steps may declare additional resources with a comma-separated `needs` string. Every step starts only while the PC has memory headroom (`gpu_run.wait_for_memory`). `stop_first` pauses a lower-priority chain: processes whose command line matches are stopped
-(with their children) before the step starts; this runner is never stopped.
+BelowNormal priority and the shared CPU parallelism limit. The CPU `duty` defaults to 0.3 and applies the
+suspend/resume cap. GPU steps may declare additional resources with a comma-separated `needs` string.
+Every step starts only while the PC has memory headroom (`gpu_run.wait_for_memory`). `stop_first` stops
+matching processes and their children before the step starts, excluding this runner and its launcher chain.
+For GPU steps the stop runs after admission and lease acquisition.
 """
 from __future__ import annotations
 
@@ -55,7 +57,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 PERIOD = 4.0
-DEFAULT_DUTY = 1.0
+DEFAULT_DUTY = 0.3
 POLL = float(os.environ.get("LSS_BATCH_POLL", "5"))  # seconds between checks for `after` markers
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -281,14 +283,18 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
 
     gpu = step.get("gpu")
     marker = receipt_path.with_name(f"{receipt_path.stem}.{uuid4().hex}.defer.json")
+    stop_request = marker.with_suffix(".stop.json") if gpu and step.get("stop_first") else None
     if gpu:
         command = [sys.executable, str(HERE / "gpu_run.py"), "--purpose", step["name"],
                    "--defer-marker", str(marker),
+                   *(["--stop-request", str(stop_request)] if stop_request else []),
                    *(["--needs", step["needs"]] if "needs" in step else []), "--", *command]
         duty = 1.0
     pending = pc_state.state_directory() / f"pending-{uuid4().hex}.json" if gpu else None
     deferred = False
     try:
+        if stop_request:
+            pc_state.write_state(stop_request, {"patterns": step["stop_first"]})
         while True:
             if deferred:
                 pending.unlink(missing_ok=True)
@@ -312,8 +318,13 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
                                               "step": step["name"], "reason": result["reason"]})
             except OSError as exc:
                 print(f"Could not index deferred step {step['name']}: {exc}", file=sys.stderr)
-            time.sleep(pc_state.SAMPLE_INTERVAL)
+            time.sleep(result.get("retry_seconds", pc_state.SAMPLE_INTERVAL))
     finally:
+        if stop_request:
+            result = pc_state.read_state(stop_request)
+            stop_request.unlink(missing_ok=True)
+            if result is not None and "stopped" in result:
+                row["stopped"] = result["stopped"]
         if gpu:
             marker.unlink(missing_ok=True)
         if deferred:
@@ -385,7 +396,7 @@ def _run_queue_owned(path: Path) -> int:
                     break
             if failure:
                 break
-            if step.get("stop_first"):
+            if step.get("stop_first") and not step.get("gpu"):
                 row["stopped"] = stop_matching(step["stop_first"])
             command = list(step["cmd"])
             duty = float(step.get("duty", DEFAULT_DUTY))

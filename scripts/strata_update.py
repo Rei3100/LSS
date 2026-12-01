@@ -183,7 +183,8 @@ class Ops:
         """The official updater under the GPU lease (it test-starts the new engine on the GPU)."""
         self.dev.recover_stale(self.home)  # a dead launch's record otherwise blocks the engine step as "serving"
         worker = [sys.executable, str(Path(__file__).resolve()), '_update-worker', '--tag', tag, '--out', str(out)]
-        command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata update', '--owned-job', '--duty', '1',
+        command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--needs', 'cpu,disk',
+                   '--purpose', 'Strata update', '--owned-job', '--duty', '1',
                    '--protect', str(self.home), '--protect', str(self.model.parent), '--', *worker]
         code = subprocess.run(command, creationflags=FLAGS, stdin=subprocess.DEVNULL).returncode
         report = json.loads(out.read_text(encoding='utf-8')) if out.exists() else {'ok': False, 'error': {'message': f'worker exit {code}'}}
