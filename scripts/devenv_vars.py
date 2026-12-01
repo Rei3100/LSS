@@ -106,7 +106,8 @@ def _normal(name: str, value: str) -> object:
     if name in PATHS:
         return _path(value)
     if name in PATH_LISTS:
-        return tuple(_path(item) for item in value.split(os.pathsep) if item)
+        # Readers strip each item of a list, so the comparison does too.
+        return tuple(_path(item.strip()) for item in value.split(os.pathsep) if item.strip())
     return value
 
 
@@ -120,8 +121,9 @@ def main(argv=None) -> int:
     """Print a variable's value, for procedures that need it before Python runs."""
     import sys
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1 or args[0] not in NAMES:
-        print("usage: devenv_vars.py NAME (without DEVENV_ or LSS_)", file=sys.stderr)
+    # Only locations are printed; keys and job identities stay inside the processes that use them.
+    if len(args) != 1 or args[0] not in PATHS:
+        print("usage: devenv_vars.py NAME, where NAME is one of " + ", ".join(sorted(PATHS)), file=sys.stderr)
         return 2
     try:
         value = get(args[0])

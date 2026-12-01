@@ -42,7 +42,9 @@ Usage is allocated within each five-hour window, not spent in a hurry. Codex may
 The brief states purpose, inputs, write scope, output and stop condition. Reading jobs run with `-s read-only`. Codex cannot run this checkout's git; Claude runs tests, reviews and commits. PowerShell 7:
 
 ```powershell
-$run = "$(python scripts/devenv_vars.py PRIVATE_ROOT)/run/restart"; $job = 'job'
+$root = python scripts/devenv_vars.py PRIVATE_ROOT
+if ($LASTEXITCODE -ne 0 -or -not $root) { throw 'The private root is not available' }
+$run = "$root/run/restart"; $job = 'job'
 Get-Content -Raw -LiteralPath "$run/$job.txt" | codex exec -c 'model_reasoning_effort="high"' -C <worktree> --json -o "$run/$job.last.md" - > "$run/$job.events.jsonl"
 ```
 

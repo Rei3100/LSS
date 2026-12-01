@@ -555,9 +555,13 @@ def main(argv=None):
     if not command:
         parser.error("give the command after --")
     try:
-        # An explicit policy replaces the inherited one, but disagreeing inherited names still stop.
-        inherited = _policy()
-        policy = _tiers().load_policy(args.policy) if args.policy else inherited
+        if args.policy:
+            # The explicit policy replaces the inherited one, which is not read; disagreeing names still stop.
+            devenv_vars.get("STORAGE_POLICY_JSON")
+            devenv_vars.get("STORAGE_POLICY")
+            policy = _tiers().load_policy(args.policy)
+        else:
+            policy = _policy()
         with reserve(args.required_gb, [str(Path.cwd()), *args.protect], args.purpose, policy,
                      wait=not args.no_wait, archive_paths=args.archive, _allow_nudge=args.policy is None) as reservation:
             code = run(command, reservation)

@@ -178,3 +178,29 @@ def test_an_explicit_policy_does_not_hide_disagreeing_inherited_names(monkeypatc
     monkeypatch.setenv("DEVENV_STORAGE_POLICY_JSON", '{"a": 1}')
     monkeypatch.setenv("LSS_STORAGE_POLICY_JSON", '{"a": 2}')
     assert storage_budget.main(["run", "--policy", str(tmp_path / "p.json"), "--", "cmd"]) == 2
+
+
+def test_list_items_that_differ_only_by_surrounding_spaces_agree():
+    value = os.pathsep.join(["/x/a", "/x/b"])
+    spaced = os.pathsep.join([" /x/a ", "/x/b"])
+    assert devenv_vars.get("PROTECTED_STATE_ROOTS",
+                           {"DEVENV_PROTECTED_STATE_ROOTS": value, "LSS_PROTECTED_STATE_ROOTS": spaced}) == value
+
+
+def test_the_command_line_prints_locations_only(capsys):
+    assert devenv_vars.main(["STRATA_API_KEY"]) == 2
+    assert devenv_vars.main(["OWNED_PROCESS_JOB"]) == 2
+
+
+def test_an_explicit_policy_does_not_read_a_broken_inherited_policy(monkeypatch, tmp_path):
+    import storage_budget
+    for name in ("STORAGE_POLICY", "STORAGE_RESERVATION", "STORAGE_POLICY_JSON"):
+        monkeypatch.delenv("DEVENV_" + name, raising=False)
+        monkeypatch.delenv("LSS_" + name, raising=False)
+    monkeypatch.setenv("LSS_STORAGE_POLICY_JSON", "not json")
+    loaded = []
+    monkeypatch.setattr(storage_budget, "_tiers", lambda: type("T", (), {
+        "load_policy": staticmethod(lambda path: loaded.append(path) or (_ for _ in ()).throw(SystemExit(7)))})())
+    with pytest.raises(SystemExit) as stop:
+        storage_budget.main(["run", "--policy", str(tmp_path / "p.json"), "--", "cmd"])
+    assert stop.value.code == 7 and loaded == [tmp_path / "p.json"]
