@@ -381,13 +381,42 @@ def test_recover_replaces_corrupt_current_and_repairs_shared_model(candidate, tm
     release = deployed / "releases" / second_id
     assert gate.load(release / gate.BUNDLE)["deployment"]["recovery"] is True
     assert gate.sha(asset) == digest
-    # The release selected before recovery is kept as the rollback candidate.
+    # Recovery keeps the previously selected release.
     assert (release.parent / first).is_dir()
     assert gate.main(["--installed", "--launch", "--check-only"]) == 0
 
 
-@pytest.mark.parametrize("contents", [b"", b"invalid identity", b"\xff", b"0" * 64])
-def test_recover_replaces_invalid_current_pointer(candidate, tmp_path, capsys, contents):
+def test_recover_preserves_stopped_rollback_release(candidate, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(gate, "running_executables", lambda: [])
+    assert run(candidate) == 0
+    root = candidate[2]
+    rollback_id = gate.current(root)
+    current, current_id = next_candidate(candidate, tmp_path, "current")
+    assert run(current) == 0
+    recovery, recovery_id = next_candidate(candidate, tmp_path, "recovery")
+    releases = root / "releases"
+    (releases / current_id / "audio-next.exe").write_bytes(b"corrupted")
+
+    capsys.readouterr()
+    assert run(recovery, "--recover") == 0
+    assert (releases / rollback_id).is_dir()
+    assert gate.current(root) == recovery_id
+    result = json.loads(capsys.readouterr().out)
+    assert result["retention_warning"] == "Retention skipped: the current release failed verification"
+    assert gate.main(["--installed", "--rollback", rollback_id, "--check-only"]) == 0
+
+    update, update_id = next_candidate(candidate, tmp_path, "update")
+    assert run(update) == 0
+    assert {path.name for path in releases.iterdir()} == {recovery_id, update_id}
+
+
+@pytest.mark.parametrize(("contents", "reason"), [
+    (b"", "current.txt contains an invalid release ID"),
+    (b"invalid identity", "current.txt contains an invalid release ID"),
+    (b"\xff", "current.txt could not be decoded as UTF-8"),
+    (b"0" * 64, "the current release failed verification"),
+])
+def test_recover_replaces_invalid_current_pointer(candidate, tmp_path, capsys, contents, reason):
     assert run(candidate) == 0
     root = candidate[2]
     second, second_id = next_candidate(candidate, tmp_path, "second")
@@ -401,7 +430,9 @@ def test_recover_replaces_invalid_current_pointer(candidate, tmp_path, capsys, c
     assert pointer.read_bytes() == contents
     capsys.readouterr()
     assert run(second, "--recover") == 0
-    assert json.loads(capsys.readouterr().out)["deployment"] == "RECOVERED"
+    result = json.loads(capsys.readouterr().out)
+    assert result["deployment"] == "RECOVERED"
+    assert result["retention_warning"] == f"Retention skipped: {reason}"
     assert gate.current(root) == second_id
     # Nothing was known to be safe to remove, so the first release stays.
     first = gate.bundle_id(gate.load(candidate[1] / gate.MANIFEST))
@@ -424,7 +455,7 @@ def test_unreadable_current_pointer_stops_recovery(candidate, tmp_path, capsys, 
     capsys.readouterr()
     for options in (("--check-only",), ()):
         assert run(second, "--recover", *options) == 1
-        assert "retry later" in json.loads(capsys.readouterr().out)["reason"]
+        assert "Could not read current.txt; retry later" in json.loads(capsys.readouterr().out)["reason"]
     monkeypatch.setattr(Path, "read_bytes", original)
     assert gate.current(root) == first
     assert (root / "releases" / first).is_dir()

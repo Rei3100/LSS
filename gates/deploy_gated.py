@@ -346,12 +346,7 @@ def check_previous(root, rollback, installation):
 
 
 def check_recovery(root, installation):
-    """Allow recovery only when the readable selection is broken.
-
-    Returns the identity that was selected before recovery, so its release is
-    kept, or None when the selection names no usable identity. A selection that
-    cannot be read at all (for example a sharing violation) stops recovery.
-    """
+    """Return the reason for recovery, or raise if recovery is blocked."""
     # Recovery can replace corrupt contents only at a safe pointer file.
     require(os.path.lexists(root / "current.txt"),
             "No current release to recover; use normal deployment")
@@ -363,14 +358,14 @@ def check_recovery(root, installation):
     try:
         identity = raw.decode("utf-8-sig").strip()
     except UnicodeDecodeError:
-        return None
+        return "current.txt could not be decoded as UTF-8"
     if not re.fullmatch("[0-9a-f]{64}", identity):
-        return None
+        return "current.txt contains an invalid release ID"
     try:
         approval = approved(installation, identity)
         verify_release(root, identity, approval["source_commit"])
     except ERRORS:
-        return identity
+        return "the current release failed verification"
     raise ValueError("Current release passed verification; use normal deployment")
 
 
@@ -627,16 +622,11 @@ def deploy(source, root, manifest, installation, *, recover=False):
     identity = bundle_id(manifest)
     with deployment_lock(root):
         warnings = clean_pending(root)
-        previous = None if recover else manifest["rollback_version"]
-        retain_old = True
+        warning = None
         if recover:
-            previous = check_recovery(root, installation)
-            # Without a readable earlier selection nothing is known to be safe
-            # to remove, so this recovery deletes no old release.
-            if previous is not None and not os.path.lexists(root / "releases" / previous):
-                previous = None
-            retain_old = previous is not None
+            warning = f"Retention skipped: {check_recovery(root, installation)}"
         else:
+            previous = manifest["rollback_version"]
             check_previous(root, previous, installation)
             if previous is not None:
                 preserve_verified_release(root, previous)
@@ -664,10 +654,8 @@ def deploy(source, root, manifest, installation, *, recover=False):
                 final.rename(Path(tempfile.mkdtemp(prefix=".pending-", dir=releases)) / "release")
                 saved.rename(final)
             raise
-        if retain_old:
+        if not recover:
             warning = finish_retention(root, identity, previous)
-        else:
-            warning = "Retention skipped: the earlier selection was unreadable"
         warnings.extend(warning.splitlines() if warning else [])
         return "\n".join(dict.fromkeys(warnings)) or None
 
