@@ -47,16 +47,21 @@ def _probe_streams(source: Path, checkpoint) -> list[dict]:
     return streams
 
 
+def _title_text(value: str) -> str:
+    """Normalize width and treat hyphens and underscores between words as spaces."""
+    return re.sub(r"[-_‐-―]+", " ", unicodedata.normalize("NFKC", value))
+
+
 # The whole title must name the finished mix; only a channel or language note may follow.
 FINISHED_MIX_TITLE = re.compile(
     r"\s*(?:(?:final|main|full|complete|original|broadcast)\s+(?:stereo\s+)?mix|主音声|本編|完成版)"
-    r"(?:\s*[-(\[]?\s*(?:stereo|2\.0|2ch|[a-z]{2,3}|日本語|英語)\s*[)\]]?)?\s*",
+    r"(?:\s*[(\[]?\s*(?:stereo|2\.0|2ch|en|eng|english|ja|jp|jpn|japanese|日本語|英語)\s*[)\]]?)?\s*",
     re.IGNORECASE,
 )
 
 
 def _names_finished_mix(stream: dict) -> bool:
-    return any(FINISHED_MIX_TITLE.fullmatch(unicodedata.normalize("NFKC", value))
+    return any(FINISHED_MIX_TITLE.fullmatch(_title_text(value))
                for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
 
 
@@ -71,7 +76,7 @@ def _select_audio_stream(streams: list[dict]) -> int:
         titles = (value for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
         if (stream.get("channels") not in channels
                 or any(disposition.get(flag) for flag in ALTERNATE_DISPOSITIONS)
-                or any(ALTERNATE_TITLE.search(unicodedata.normalize("NFKC", title)) for title in titles)):
+                or any(ALTERNATE_TITLE.search(_title_text(title)) for title in titles)):
             continue
         candidates.append(index)
     if len(candidates) == 1:
