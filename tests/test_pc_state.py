@@ -381,7 +381,7 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
     def pause(seconds):
         assert seconds == (30 if defer_at in ("quiet", "lease") else pc_state.SAMPLE_INTERVAL)
         assert events == {
-            "load": ["check"], "quiet": [], "lease": ["check", "stop", "lease"],
+            "load": ["check"], "quiet": [], "lease": ["stop", "lease"],
             "no_match": ["check", "stop", "lease", "clear", "check"],
         }[defer_at]
         if stopped_before_retry:
@@ -396,7 +396,10 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
     monkeypatch.setattr(storage_budget, "reserve",
                         lambda *args, **kwargs: nullcontext(SimpleNamespace(child_env=dict)))
     monkeypatch.setattr(batch, "stop_matching", stop)
-    monkeypatch.setattr(batch, "matching_pids", lambda patterns: [101])
+    # In "load" and "no_match" no predecessor is running, so the step waits for the owner's load;
+    # otherwise the running predecessor is replaced without that check.
+    running = [] if defer_at in ("load", "no_match") else [101]
+    monkeypatch.setattr(batch, "matching_pids", lambda patterns: running)
     monkeypatch.setattr(batch, "run_command", launch)
     monkeypatch.setattr(batch.time, "sleep", pause)
     step = {"name": "gpu", "gpu": True, "stop_first": ["predecessor"]}
@@ -404,9 +407,9 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
                            tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
     assert events == {
         "load": ["check", "retry", "check", "stop", "lease", "start"],
-        "quiet": ["retry", "check", "stop", "lease", "start"],
-        "lease": ["check", "stop", "lease", "retry", "lease", "start"],
-        "lease_load": ["check", "stop", "lease", "start"],
+        "quiet": ["retry", "stop", "lease", "start"],
+        "lease": ["stop", "lease", "retry", "lease", "start"],
+        "lease_load": ["stop", "lease", "start"],
         "no_match": ["check", "stop", "lease", "clear", "check", "retry",
                      "check", "stop", "lease", "clear", "start"],
     }[defer_at]
@@ -688,10 +691,9 @@ def test_a_batch_gpu_step_leaves_the_memory_wait_to_gpu_run(monkeypatch, tmp_pat
 
 def test_gpu_batch_stops_predecessor_before_reserving_storage(monkeypatch, tmp_path):
     events = []
-    excluded = []
-    monkeypatch.setattr(pc_state, "check",
-                        lambda *args, **kwargs: events.append("check") or excluded.append(kwargs["exclude"]) or 0)
-    monkeypatch.setattr(batch, "matching_pids", lambda patterns: [101])
+    running = [101]
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or 0)
+    monkeypatch.setattr(batch, "matching_pids", lambda patterns: running)
     monkeypatch.setattr(batch, "stop_matching", lambda patterns: events.append("stop") or [101])
     # The outer storage reservation happens inside run_command; the predecessor's reservation is gone by then.
     monkeypatch.setattr(batch, "run_command", lambda *args, **kwargs: events.append("reserve and run") or 0)
@@ -699,14 +701,14 @@ def test_gpu_batch_stops_predecessor_before_reserving_storage(monkeypatch, tmp_p
     step = {"name": "gpu", "gpu": True, "stop_first": ["predecessor"], "storage_gb": 10}
     assert batch._run_step(step, ["unused"], tmp_path, tmp_path / "log", 0.3, tmp_path,
                            tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
-    assert events == ["check", "stop", "reserve and run"]
-    # The predecessor, registered or not, is left out of the owner's load before it is stopped.
-    assert excluded == [[101]]
+    # A running predecessor is replaced without an owner-load check: its own load (registered or not,
+    # GPU or disk) must not keep its successor waiting.
+    assert events == ["stop", "reserve and run"]
     assert row == {"stopped": [101]}
-
-
-def test_excluded_roots_and_their_children_are_development(monkeypatch):
-    readings = [{"IDProcess": 901, "ElapsedTime": 10},
-                {"IDProcess": 902, "CreatingProcessID": 901, "ElapsedTime": 2},
-                {"IDProcess": 903, "ElapsedTime": 30}]
-    assert pc_state.development_pids(readings, roots=[901]) & {901, 902, 903} == {901, 902}
+    # With nothing to replace, the step waits for the owner's load first.
+    events.clear()
+    running.clear()
+    row.clear()
+    assert batch._run_step(step, ["unused"], tmp_path, tmp_path / "log", 0.3, tmp_path,
+                           tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
+    assert events == ["check", "stop", "reserve and run"]

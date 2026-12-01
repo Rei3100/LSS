@@ -31,7 +31,8 @@ BelowNormal priority and the shared CPU parallelism limit. The CPU `duty` defaul
 suspend/resume cap. GPU steps may declare additional resources with a comma-separated `needs` string.
 Every step starts only while the PC has memory headroom (`gpu_run.wait_for_memory`). `stop_first` stops
 matching processes and their children before the step starts, excluding this runner and its launcher chain.
-For GPU steps the stop runs after admission (quiet mode, then owner load) and before the storage reservation,
+For GPU steps the stop runs after admission (quiet mode, then owner load unless a predecessor is running
+and is being replaced) and before the storage reservation,
 the memory wait and the lease.
 """
 from __future__ import annotations
@@ -299,10 +300,12 @@ def _stop_predecessor_when_admitted(step, marker, stop_request):
     needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *extra)))
     if (deferred := gpu_run._check_quiet_mode(admission)) is not None:
         return deferred
-    # The predecessor is development work this step replaces, even when an older launcher left it
-    # unregistered, so its load is not the owner's.
-    if pc_state.check(needs, report=lambda line: print(line, file=sys.stderr, flush=True),
-                      exclude=matching_pids(step["stop_first"])):
+    # A running predecessor is development work this step replaces, so replacing it adds no load on
+    # the owner; whatever load is measured then may be the predecessor's own (an older launcher leaves
+    # it unregistered, and disk load is not attributed per process). Only a step with nothing to
+    # replace waits for the owner's load.
+    if not matching_pids(step["stop_first"]) and pc_state.check(
+            needs, report=lambda line: print(line, file=sys.stderr, flush=True)):
         return gpu_run._deferred(admission, "sustained owner load on requested resources")
     stopped = stop_matching(step["stop_first"])
     # gpu_run skips its first owner-load check for an admitted step; a stopped predecessor ends it.

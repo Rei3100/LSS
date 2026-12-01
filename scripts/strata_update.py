@@ -312,7 +312,9 @@ def do_apply(ops, pin, *, directory: Path = RECEIPTS, allow_minor=False, force=F
         return finish('applied', 0, pin_after=step_pin(pin, decision, decision['tag'], str(control), baseline))
     except Refused as exc:
         return finish('refused', 2, reason=str(exc))
-    except Exception as exc:  # unattended: leave a receipt, and put the previous version back if a step was begun
+    # Unattended or interrupted (Ctrl+C while the validation runs or waits): leave a receipt, and put
+    # the previous version back if a step was begun.
+    except (Exception, KeyboardInterrupt) as exc:
         reverted = False
         if receipt.get('update', {}).get('ok'):
             with contextlib.suppress(Exception):
