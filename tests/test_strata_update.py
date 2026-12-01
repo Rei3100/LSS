@@ -255,6 +255,14 @@ def test_apply_failed_update_keeps_pin(tmp_path):
     assert code == 1 and receipt['status'] == 'failed-update' and not saved
 
 
+def test_apply_failed_update_after_the_switch_is_not_rolled_back(tmp_path):
+    ops = FakeOps(update_ok=False, installed='0.1.54')
+    code, receipt, saved, _ = run(tmp_path, ops)
+    assert code == 1 and receipt['status'] == 'failed-update' and receipt['reverted'] is False
+    assert receipt['installed_engine_after'] == '0.1.54'
+    assert not saved and 'rollback' not in ops.calls and 'gate' not in ops.calls
+
+
 @pytest.mark.parametrize('installed', ['0.1.52', None, '0.1.55'])
 def test_apply_requires_the_offered_engine_even_when_the_updater_returns_ok(tmp_path, installed):
     ops = FakeOps(installed=installed)
@@ -262,7 +270,8 @@ def test_apply_requires_the_offered_engine_even_when_the_updater_returns_ok(tmp_
     assert code == 1 and receipt['installed_engine_after'] == installed
     assert 'expected engine 0.1.54' in receipt['reason']
     assert not saved and 'gate' not in ops.calls
-    assert ('rollback' in ops.calls) == (installed == '0.1.55')
+    # An incomplete update is reported, not rolled back automatically.
+    assert 'rollback' not in ops.calls
 
 
 @pytest.mark.parametrize('previous_absent', [False, True])

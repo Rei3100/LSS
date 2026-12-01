@@ -353,12 +353,15 @@ def apply_update(ops, pin, out, *, allow_minor=False, force=False, tolerance=1,
         installed = result['installed_engine_after'] = ops.installed_engine()
         if installed is not None:
             changed = installed != pin['engine']
+        # A failed or incomplete update is not rolled back automatically: Strata may not have saved its
+        # rollback target yet, and an automatic rollback would move its next target onto the candidate.
+        # The pin stays; the receipt names the installed engine so the owner of the run can reconcile it.
         if not update.get('ok'):
             why = str(update.get('error', update))[:500]
-            return revert(why) if changed else dict(result, status='failed-update', reason=why, reverted=False)
+            return dict(result, status='failed-update', reason=why, reverted=False)
         if installed != decision['offered_engine']:
             why = f"expected engine {decision['offered_engine']} after the update, found {installed}"
-            return revert(why) if changed else dict(result, status='failed-update', reason=why, reverted=False)
+            return dict(result, status='failed-update', reason=why, reverted=False)
         kept = ops.archive_sha(decision['engine_archive'])
         if kept is not None and kept != decision['engine_sha256']:
             return revert('installed engine archive hash differs from the signed feed')
