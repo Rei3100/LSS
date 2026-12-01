@@ -6,8 +6,6 @@ import socket
 import time
 from urllib.request import ProxyHandler, build_opener
 
-import websocket
-
 
 def free_port() -> int:
     with socket.socket() as listener:
@@ -26,6 +24,8 @@ def wait_for(predicate, description, timeout=12, interval=0.1):
 
 
 def connect(port, process):
+    import websocket
+
     opener = build_opener(ProxyHandler({}))
 
     def find_page():
@@ -50,6 +50,8 @@ def connect(port, process):
 
 class Page:
     def __init__(self, url):
+        import websocket
+
         self.socket = websocket.create_connection(
             url, timeout=15, suppress_origin=True, http_no_proxy=["127.0.0.1"],
         )

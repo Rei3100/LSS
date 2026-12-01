@@ -130,7 +130,11 @@ fn scenarios() {
         panic!("input was not registered")
     };
 
-    let runner = ExtractionRunner::start(&database, root).unwrap();
+    let (send, events) = std::sync::mpsc::channel();
+    let runner = ExtractionRunner::start_with_observer(&database, root, move |name, detail| {
+        send.send((name.to_owned(), detail.to_owned())).unwrap();
+    })
+    .unwrap();
     assert!(ExtractionRunner::start(&database, root).is_err());
     let unconfigured = catalogue
         .submit_extraction(runner.root(), track_id, "missing settings")
@@ -249,6 +253,18 @@ fn scenarios() {
     fs::create_dir(&staging).unwrap();
     drop(sql);
     drop(catalogue);
+    let events: Vec<_> = events.try_iter().collect();
+    for (name, job) in [
+        ("extraction_started", id),
+        ("extraction_finished", id),
+        ("extraction_failed", crash),
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|(event, number)| event == name && *number == Some(job))
+        );
+    }
 
     let runner = ExtractionRunner::start(&database, root).unwrap();
     let catalogue = Catalogue::open(&database).unwrap();

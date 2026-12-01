@@ -10,7 +10,7 @@ use an_playback::output::Encoding;
 use an_playback::{Event, Track};
 use serde::Serialize;
 
-use crate::commands::TrackRow;
+use crate::{commands::TrackRow, diagnostics};
 
 mod listening;
 use listening::Listening;
@@ -346,26 +346,65 @@ impl EnginePlayer {
                         .name("playback-events".into())
                         .spawn(move || {
                             for event in events {
-                                let snapshot = {
+                                let (snapshot, started, stopped, error) = {
+                                    if let Event::TrackStarted { index, .. } = &event {
+                                        diagnostics::trace(
+                                            diagnostics::Event::PlaybackTrack,
+                                            i64::try_from(*index).ok(),
+                                        );
+                                    }
+                                    let output_changed = matches!(
+                                        event,
+                                        Event::OutputOpened { .. } | Event::OutputClosed
+                                    );
+                                    if output_changed {
+                                        diagnostics::trace(
+                                            diagnostics::Event::PlaybackOutput,
+                                            None,
+                                        );
+                                    }
                                     let mut state = state.lock().unwrap();
-                                    state
+                                    let was_playing = state.view.playing;
+                                    let engine_error = matches!(event, Event::Error { .. });
+                                    let prior_error = state.view.error.clone();
+                                    let snapshot = state
                                         .event(event, database.as_deref())
-                                        .then(|| state.view.clone())
+                                        .then(|| state.view.clone());
+                                    let error = (engine_error || state.view.error != prior_error)
+                                        .then(|| state.view.error.clone())
+                                        .flatten();
+                                    (
+                                        snapshot,
+                                        !was_playing && state.view.playing,
+                                        was_playing && !state.view.playing,
+                                        error,
+                                    )
                                 };
+                                if started {
+                                    diagnostics::record(diagnostics::Event::PlaybackStarted, None);
+                                }
+                                if stopped {
+                                    diagnostics::record(diagnostics::Event::PlaybackStopped, None);
+                                }
+                                if error.is_some() {
+                                    diagnostics::record(diagnostics::Event::PlaybackError, None);
+                                }
                                 if let Some(snapshot) = snapshot {
                                     emit(snapshot);
                                 }
                             }
-                            state
-                                .lock()
-                                .unwrap()
-                                .save_listening(database.as_deref(), ListenOutcome::Interrupted);
+                            let mut state = state.lock().unwrap();
+                            state.save_listening(database.as_deref(), ListenOutcome::Interrupted);
+                            if state.view.playing {
+                                diagnostics::record(diagnostics::Event::PlaybackStopped, None);
+                            }
                         })?,
                 );
                 Ok(engine)
             })
             .map_err(|error| error.to_string());
         if let Err(error) = &engine {
+            diagnostics::record(diagnostics::Event::PlaybackError, None);
             state.lock().unwrap().view.error = Some(error.clone());
         }
         Self {

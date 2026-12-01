@@ -141,5 +141,51 @@
     "enabled": false,
     "worktree_outputs": false
   },
-  "dependency_inventory_about": "Disabled in scheduled cleanup: machine-wide dependency inspection does not reclaim bytes and needlessly visits unrelated applications. Explicit read-only inventory remains available; historical errors are retained."
+  "dependency_inventory_about": "Disabled in scheduled cleanup: machine-wide dependency inspection does not reclaim bytes and needlessly visits unrelated applications. Explicit read-only inventory remains available; historical errors are retained.",
+  "development_sweep": {
+    "root_env": "LSS_WORK_ROOT",
+    "minimum_free_gb": {
+      "C": 30,
+      "D": 50
+    },
+    "locations": [
+      {
+        "path": "cargo-target/debug/incremental"
+      },
+      {
+        "path": "cargo-target/release/incremental"
+      },
+      {
+        "path": "temp",
+        "pattern": "pytest-of-.*"
+      },
+      {
+        "path": "temp",
+        "pattern": "pytest-owned-[a-z0-9_]+",
+        "owned": "pytest",
+        "days": 14
+      },
+      {
+        "path": ".",
+        "pattern": "pytest-(commit2|devmem|final|impl1|impl2|llm|review|usage)"
+      },
+      {
+        "path": "env-build",
+        "pattern": "wt-.*|build-.*|runs"
+      },
+      {
+        "path": "env-build/retired-worktrees",
+        "pattern": "wt-[a-zA-Z0-9._-]+"
+      },
+      {
+        "path": "wt"
+      },
+      {
+        "path": "post-deploy"
+      },
+      {
+        "path": "scratch"
+      }
+    ]
+  }
 }

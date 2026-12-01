@@ -6,16 +6,19 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
 try:
     from .env_check import check, ROOT
+    from .storage_sweep import inventory, real_directory, space
 except ImportError:
     import sys
     # Run as a script (also under -I, which leaves the script folder off sys.path).
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from env_check import check, ROOT
+    from storage_sweep import inventory, real_directory, space
 
 
 def command(root, args):
@@ -99,12 +102,85 @@ def snapshot(root=ROOT, environ=None, github=False):
     return result
 
 
+REPORT_NAME = re.compile(r"\d{8}-\d{6}(?:-\d{3})?")
+
+
+def reports_root(env):
+    if env.get("AN_REPORTS_DIR"):
+        return Path(env["AN_REPORTS_DIR"])
+    if env.get("LOCALAPPDATA"):
+        return Path(env["LOCALAPPDATA"]) / "audio-next" / "reports"
+    return None
+
+
+def report_folders(root):
+    if root is None or not root.is_absolute() or ".." in root.parts:
+        raise ValueError("The reports directory is not configured as an absolute local path")
+    if os.name == "nt":
+        import ctypes
+        if not re.fullmatch(r"[A-Za-z]:", root.drive) or ctypes.windll.kernel32.GetDriveTypeW(
+            ctypes.c_wchar_p(root.anchor)
+        ) not in (2, 3):
+            raise ValueError("The reports directory must be on a local volume")
+    for part in (*reversed(root.parents), root):
+        try:
+            part.lstat()
+        except FileNotFoundError:
+            return []
+        if not real_directory(part):
+            raise ValueError("The reports directory has a link or a non-directory component")
+    return [
+        path for path in sorted(root.iterdir())
+        if REPORT_NAME.fullmatch(path.name) and real_directory(path)
+    ]
+
+
+def unread_reports(root):
+    unread = []
+    try:
+        for path in report_folders(root):
+            try:
+                (path / "read.marker").lstat()
+            except FileNotFoundError:
+                unread.append(str(path))
+    except (OSError, ValueError) as error:
+        reason = str(error) if isinstance(error, ValueError) else "Could not read the reports directory"
+        return {"status": "UNKNOWN", "reason": reason}
+    return {"unread_count": len(unread), "unread_folders": unread}
+
+
+def mark_report_read(root, folder):
+    supplied = Path(folder)
+    candidate = supplied if supplied.is_absolute() else (root / supplied if root else None)
+    if candidate is None or candidate not in report_folders(root):
+        raise ValueError("Select a report folder under the configured reports directory")
+    try:
+        with (candidate / "read.marker").open("xb"):
+            pass
+    except FileExistsError:
+        pass
+    return candidate
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--github", action="store_true", help="Explicitly allow read-only gh queries")
+    parser.add_argument("--mark-report-read", metavar="FOLDER")
     args = parser.parse_args()
-    print(json.dumps(snapshot(args.repo, github=args.github), sort_keys=True))
+    root = reports_root(os.environ)
+    if args.mark_report_read:
+        try:
+            print(json.dumps({"marked_read": str(mark_report_read(root, args.mark_report_read))}))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        return
+    volumes, warnings = space()
+    result = {"storage_warnings": warnings, "volumes": volumes}
+    result["reports"] = unread_reports(root)
+    result.update(snapshot(args.repo, github=args.github))
+    result["storage_leftovers"] = list(inventory())
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

@@ -374,3 +374,19 @@ kbd { font: inherit; font-size: 11px; padding: 0 5px; border: 1px solid var(--li
 .tags-job { max-height: 26vh; overflow: auto; border-top: 1px solid var(--line); }
 .tags-job ul { margin: 5px 0; padding-left: 20px; overflow-wrap: anywhere; }
 .tags-job .error { color: var(--err); }
+
+.tester-tools {
+  position: fixed;
+  right: 8px;
+  top: 2px;
+  z-index: 4;
+  font-size: 10px;
+  color: var(--tx);
+  background: var(--s1);
+  text-align: right;
+}
+.tester-tools summary { cursor: pointer; }
+.tester-tools small { display: block; overflow-wrap: anywhere; max-width: 360px; }
+.report-dialog { color: var(--tx); background: var(--s1); }
+.report-dialog textarea { display: block; margin: 8px 0; width: min(30ch, 70vw); }
+.report-dialog small { display: block; }
