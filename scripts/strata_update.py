@@ -327,15 +327,23 @@ def apply_update(ops, pin, out, *, allow_minor=False, force=False, tolerance=1,
     """Apply one signed step after admission. Keep the normal pin until the gate passes."""
     result = {}
     changed = False
+    candidate = None
 
-    def revert(reason, rejected_pin=None):
+    def keep_running_candidate():
+        # When the automatic rollback fails, the candidate keeps running. Pin it, with the old pin as
+        # its previous version, so that a manual rollback moves engine and pin back together, as on main.
+        with contextlib.suppress(Exception):
+            save(candidate)
+
+    def revert(reason, reject):
         nonlocal changed
         changed = False  # a second rollback would switch back to the candidate
         rolled = result['rollback'] = ops.rollback()
         if not rolled.get('ok', True):
+            keep_running_candidate()
             return dict(result, status='error', reason=f'{reason}; engine rollback failed', reverted=False)
-        if rejected_pin is not None:
-            save(rejected_pin)
+        if reject:
+            save(strata_pin.revert(candidate))
         return dict(result, status='reverted', reason=reason, reverted=True)
 
     try:
@@ -364,17 +372,17 @@ def apply_update(ops, pin, out, *, allow_minor=False, force=False, tolerance=1,
             why = f"expected engine {decision['offered_engine']} after the update, found {installed}"
             return dict(result, status='failed-update', reason=why, reverted=False)
         changed = True
-        kept = ops.archive_sha(decision['engine_archive'])
-        if kept is not None and kept != decision['engine_sha256']:
-            return revert('installed engine archive hash differs from the signed feed')
         control_step = steps.get('control', {})
         control = control_step.get('installed_after') or control_step.get('installed_before') or control_step.get('installed')
         control = control or (update.get('control') or {}).get('installed') or decision.get('control_installed') or pin['control']
         candidate = step_pin(pin, decision, decision['tag'], str(control), pin.get('bench_baseline'))
+        kept = ops.archive_sha(decision['engine_archive'])
+        if kept is not None and kept != decision['engine_sha256']:
+            return revert('installed engine archive hash differs from the signed feed', reject=False)
         gate = result['gate'] = ops.gate(f"update-{decision['offered_engine']}", out, candidate)
         why = regression(pin.get('bench_baseline'), gate, tolerance)
         if why:
-            return revert(why, strata_pin.revert(candidate))
+            return revert(why, reject=True)
         baseline = {k: gate.get(k) for k in ('label', 'ids_run', 'passed_ids', 'decode_tok_s')}
         final = {**candidate, 'bench_baseline': baseline}
         save(final)
@@ -387,6 +395,8 @@ def apply_update(ops, pin, out, *, allow_minor=False, force=False, tolerance=1,
             with contextlib.suppress(Exception):
                 rolled = result['rollback'] = ops.rollback()
                 reverted = rolled.get('ok', True)
+            if not reverted and candidate is not None:
+                keep_running_candidate()
         return dict(result, status='error', reason=f'{type(exc).__name__}: {exc}', reverted=reverted)
 
 

@@ -330,3 +330,13 @@ def test_a_failed_query_after_a_successful_update_still_validates(tmp_path):
     code, receipt, saved, _ = run(tmp_path, ops)
     assert (code, receipt['status']) == (0, 'applied') and receipt['installed_engine_after'] is None
     assert 'gate' in ops.calls and saved[-1]['engine'] == '0.1.54'
+
+
+@pytest.mark.parametrize('archive', [None, 'cd' * 32])
+def test_a_failed_automatic_rollback_pins_the_running_candidate(tmp_path, archive):
+    ops = FakeOps(archive=archive, gate=None if archive else {'smoke_passed': False, 'exit': 1})
+    ops.rollback = lambda: (ops.calls.append('rollback'), {'ok': False})[1]
+    code, receipt, saved, _ = run(tmp_path, ops)
+    assert code == 1 and receipt['reverted'] is False and 'rollback failed' in receipt['reason']
+    assert saved[-1]['engine'] == '0.1.54'
+    assert saved[-1]['previous']['engine'] == strata_pin.DEFAULT_PIN['engine']
