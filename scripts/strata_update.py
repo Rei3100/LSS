@@ -349,19 +349,18 @@ def apply_update(ops, pin, out, *, allow_minor=False, force=False, tolerance=1,
         ops.require_ready_model()
         update = result['update'] = ops.run_update(decision['tag'])
         steps = {row['component']: row for row in update.get('results', [])}
-        changed = steps.get('engine', {}).get('changed') is True
+        # A failed or incomplete update is not rolled back automatically, even when a later query
+        # raises: Strata may not have saved its rollback target yet, and an automatic rollback would
+        # move its next target onto the candidate. The pin stays; the receipt names the installed
+        # engine, and a manual rollback restores the pinned engine. Only a validated switch reverts.
         installed = result['installed_engine_after'] = ops.installed_engine()
-        if installed is not None:
-            changed = installed != pin['engine']
-        # A failed or incomplete update is not rolled back automatically: Strata may not have saved its
-        # rollback target yet, and an automatic rollback would move its next target onto the candidate.
-        # The pin stays; the receipt names the installed engine so the owner of the run can reconcile it.
         if not update.get('ok'):
             why = str(update.get('error', update))[:500]
             return dict(result, status='failed-update', reason=why, reverted=False)
         if installed != decision['offered_engine']:
             why = f"expected engine {decision['offered_engine']} after the update, found {installed}"
             return dict(result, status='failed-update', reason=why, reverted=False)
+        changed = installed != pin['engine']
         kept = ops.archive_sha(decision['engine_archive'])
         if kept is not None and kept != decision['engine_sha256']:
             return revert('installed engine archive hash differs from the signed feed')
@@ -429,14 +428,21 @@ def main(argv=None) -> int:
             try:
                 previous = strata_pin.revert(pin)
             except ValueError as exc:
-                print(str(exc), file=sys.stderr)
-                return 2
+                # Without a previous pin, a rollback only recovers an engine that a failed update left
+                # different from the pin; the pin itself stays.
+                if ops.installed_engine() in (None, pin['engine']):
+                    print(str(exc), file=sys.stderr)
+                    return 2
+                previous = None
             if ops.lease_held() or ops.server_running():
                 print('GPU lease held or a Strata server is running', file=sys.stderr)
                 return DEFERRED
             rolled = ops.rollback()
             ok = rolled.get('ok', True)
-            if ok:
+            if ok and previous is None:
+                ok = ops.installed_engine() == pin['engine']
+                rolled = dict(rolled, recovered_to_pin=ok)
+            elif ok:
                 strata_pin.save(previous)
             write_receipt({'command': 'rollback', 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                            'status': 'rolled-back' if ok else 'failed-rollback', 'result': rolled})
