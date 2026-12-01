@@ -762,3 +762,14 @@ def test_processes_sharing_a_name_keep_their_own_counters():
     assert rows == [{"Name": "python", "IDProcess": 10, "PercentProcessorTime": 1.0},
                     {"Name": "python", "IDProcess": 11, "PercentProcessorTime": 90.0},
                     {"Name": "game", "IDProcess": 12}]
+
+
+def test_shared_dedicated_memory_is_capped_at_the_adapter_usage():
+    gib = 1024 ** 3
+    rows = [{"Name": "pid_10_luid_a_phys_0", "DedicatedUsage": 4 * gib},
+            {"Name": "pid_11_luid_a_phys_0", "DedicatedUsage": 4 * gib}]
+    adapters = [{"Name": "luid_a_phys_0", "DedicatedUsage": 3 * gib}]
+    # Two owner processes report the same 4 GiB shared allocation; the adapter holds only 3 GiB.
+    assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True, adapters=adapters) == (3.0, False)
+    # Without the adapter reading the per-process total stands.
+    assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True) == (8.0, False)

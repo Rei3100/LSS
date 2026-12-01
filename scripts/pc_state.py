@@ -53,8 +53,8 @@ COUNTERS = {
         "WorkingSetPrivate": "Working Set - Private",
     }),
     "engines": ("GPU Engine(*)", {"UtilizationPercentage": "Utilization Percentage"}),
-    "gpu_memory": ("GPU Process Memory(*)", {"DedicatedUsage": "Dedicated Usage",
-                                           "SharedUsage": "Shared Usage"}),
+    "gpu_memory": ("GPU Process Memory(*)", {"DedicatedUsage": "Dedicated Usage"}),
+    "adapter_memory": ("GPU Adapter Memory(*)", {"DedicatedUsage": "Dedicated Usage"}),
     "disks": ("PhysicalDisk(*)", {"DiskReadBytesPersec": "Disk Read Bytes/sec",
                                  "DiskWriteBytesPersec": "Disk Write Bytes/sec"}),
 }
@@ -329,7 +329,8 @@ def owner_load(data):
         load.incomplete.add("disk")
     for resource, group in (("gpu", "engines"), ("gpu-memory", "gpu_memory")):
         if processes:
-            load[resource], incomplete = gpu_load(data.get(group), owner, memory=resource == "gpu-memory")
+            load[resource], incomplete = gpu_load(data.get(group), owner, memory=resource == "gpu-memory",
+                                                  adapters=data.get("adapter_memory"))
             if incomplete:
                 load.incomplete.add(resource)
     return load
@@ -347,7 +348,13 @@ def disk_load(disks, development_rates):
     return (sum(values) / 1024**2 if values else None), len(values) != 2
 
 
-def gpu_load(instances, owner, *, memory):
+def gpu_load(instances, owner, *, memory, adapters=None):
+    """Owner GPU engine peak (%) or dedicated memory (GiB) on the busiest adapter.
+
+    Per-process dedicated memory includes allocations shared between processes, so an adapter's owner
+    total is capped at that adapter's own dedicated usage. Shared GPU memory is system memory and is
+    measured as memory load.
+    """
     if instances is None:
         return None, False
     totals = defaultdict(int)
@@ -356,13 +363,16 @@ def gpu_load(instances, owner, *, memory):
         match = GPU_INSTANCE.fullmatch(row["Name"])
         if not match or int(match[1]) not in owner:
             continue
-        fields = ("DedicatedUsage", "SharedUsage") if memory else ("UtilizationPercentage",)
+        fields = ("DedicatedUsage",) if memory else ("UtilizationPercentage",)
         for field in fields:
             value = row.get(field)
             if value is None:
                 incomplete = True
             else:
                 totals[match[2]] += value
+    if memory:
+        used = {row["Name"]: row["DedicatedUsage"] for row in adapters or [] if row.get("DedicatedUsage") is not None}
+        totals = {adapter: min(total, used.get(adapter, total)) for adapter, total in totals.items()}
     # Parallel engines do not share a 100% budget.
     peak = max(totals.values(), default=0)
     return (peak / GIB if memory else min(100, peak)), incomplete
