@@ -381,7 +381,8 @@ def test_recover_replaces_corrupt_current_and_repairs_shared_model(candidate, tm
     release = deployed / "releases" / second_id
     assert gate.load(release / gate.BUNDLE)["deployment"]["recovery"] is True
     assert gate.sha(asset) == digest
-    assert not (release.parent / first).exists()
+    # The release selected before recovery is kept as the rollback candidate.
+    assert (release.parent / first).is_dir()
     assert gate.main(["--installed", "--launch", "--check-only"]) == 0
 
 
@@ -402,6 +403,31 @@ def test_recover_replaces_invalid_current_pointer(candidate, tmp_path, capsys, c
     assert run(second, "--recover") == 0
     assert json.loads(capsys.readouterr().out)["deployment"] == "RECOVERED"
     assert gate.current(root) == second_id
+    # Nothing was known to be safe to remove, so the first release stays.
+    first = gate.bundle_id(gate.load(candidate[1] / gate.MANIFEST))
+    assert (root / "releases" / first).is_dir()
+
+
+def test_unreadable_current_pointer_stops_recovery(candidate, tmp_path, capsys, monkeypatch):
+    assert run(candidate) == 0
+    root = candidate[2]
+    first = gate.current(root)
+    second, _ = next_candidate(candidate, tmp_path, "second")
+    original = Path.read_bytes
+
+    def locked(path):
+        if path.name == "current.txt":
+            raise PermissionError(32, "The file is being used by another process")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", locked)
+    capsys.readouterr()
+    for options in (("--check-only",), ()):
+        assert run(second, "--recover", *options) == 1
+        assert "retry later" in json.loads(capsys.readouterr().out)["reason"]
+    monkeypatch.setattr(Path, "read_bytes", original)
+    assert gate.current(root) == first
+    assert (root / "releases" / first).is_dir()
 
 
 def test_check_only_is_read_only_and_success_switches_once(candidate, capsys):
