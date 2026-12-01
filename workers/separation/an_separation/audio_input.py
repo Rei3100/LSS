@@ -45,6 +45,18 @@ def _probe_streams(source: Path, checkpoint) -> list[dict]:
     return streams
 
 
+FINISHED_MIX_TITLE = re.compile(
+    r"(?<![a-z0-9])(?:final|main|full|complete|original|broadcast)\s+(?:stereo\s+)?mix(?![a-z0-9])|"
+    r"主音声|本編|完成版",
+    re.IGNORECASE,
+)
+
+
+def _names_finished_mix(stream: dict) -> bool:
+    return any(FINISHED_MIX_TITLE.search(unicodedata.normalize("NFKC", value))
+               for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
+
+
 def _select_audio_stream(streams: list[dict]) -> int:
     audio = [stream for stream in streams if stream["codec_type"] == "audio"]
     video = any(stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")
@@ -64,7 +76,11 @@ def _select_audio_stream(streams: list[dict]) -> int:
             defaults.append(index)
     if len(candidates) == 1:
         return candidates[0]
-    if len(defaults) == 1:
+    # A title naming the finished mix outranks the player's default flag.
+    named = [index for index in candidates if _names_finished_mix(audio[index])]
+    if len(named) == 1:
+        return named[0]
+    if len(defaults) == 1 and not named:
         return defaults[0]
     raise InputHeld("ambiguous_stereo_mix" if candidates else "no_eligible_stereo_mix")
 
