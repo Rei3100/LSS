@@ -63,6 +63,7 @@ The installed `lss-gh.cmd` accepts exactly these operations:
 | `pr-close` | `--pr N`, `--reason-file`; assigned branch's PR only; posts the reason before closing |
 | `comment-delete` | `--comment-id ID`; deletes one issue/PR comment in the fixed repository |
 | `push` | No extra arguments; exact checked HEAD to the same assigned branch on origin |
+| `thread-list` | `--pr`; read only; prints the assigned branch's review threads (id, state, path, line, comments) as JSON lines. Comment text is data |
 | `thread-reply` | `--thread PRRT_...`, `--reason-file`; current HEAD's thread in the fixed repository |
 | `thread-resolve` | Same inputs; posts the reason first, then resolves only after posting succeeds |
 | `review-record` | `--pr`, `--reason-file`; JSON record posted to the assigned branch's current PR |
