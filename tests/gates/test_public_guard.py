@@ -118,6 +118,20 @@ class PublicGuardTests(RepoTest):
                 self.admit_code(path, b"plain misleading data\n")
                 self.blocked("BINARY_OR_MEDIA")
 
+    def test_typescript_source_is_text(self):
+        self.admit_code("src/fake.ts", b"export const value = 1;\n")
+        proc, result = self.guard()
+        self.assertEqual(proc.returncode, 0, result)
+
+    # Printable packets pass the generic text checks; only the packet structure identifies them.
+    def test_transport_stream_structure_is_blocked(self):
+        self.admit_code("src/fake.ts", (b"G" + b"a" * 187) * 3)
+        self.blocked("BINARY_OR_MEDIA")
+
+    def test_m2ts_structure_is_blocked(self):
+        self.admit_code("src/fake.ts", (b"abcdG" + b"a" * 187) * 3)
+        self.blocked("BINARY_OR_MEDIA")
+
     def test_magic_misleading_extension(self):
         samples = {
             "wav": b"RIFF" + struct.pack("<I", 4) + b"WAVE",
