@@ -112,7 +112,7 @@ def check(root: Path = ROOT, environ=None) -> dict:
         try:
             manifest = json.loads((folder / "gates-manifest.json").read_text(encoding="utf-8-sig"))
             files = manifest["files"]
-            if manifest.get("schema_version") != 1 or not isinstance(files, list) or not files:
+            if manifest.get("schema_version") not in (1, 2) or not isinstance(files, list) or not files:
                 raise ValueError("Empty gate manifest")
             ok = True
             seen = set()

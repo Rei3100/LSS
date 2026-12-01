@@ -263,7 +263,7 @@ def test_installed_manifest_checks_all_files_and_substituted_cmd(tmp_path, monke
         installed = raw.replace(b"__LSS_GATE_PYTHON__", python.encode())
         (folder / name).write_bytes(installed)
         files.append({"path": name, "source_blob": "a" * 40, "sha256": hashlib.sha256(installed).hexdigest()})
-    manifest = {"schema_version": 1, "source_commit": "b" * 40, "python": python, "files": files}
+    manifest = {"schema_version": 2, "source_commit": "b" * 40, "python": python, "files": files}
     (folder / "gates-manifest.json").write_text(json.dumps(manifest), encoding="utf-8-sig")
     def runner(args, **kwargs):
         name = args[-1].removeprefix("origin/main:gates/")
