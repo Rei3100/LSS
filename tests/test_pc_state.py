@@ -771,5 +771,11 @@ def test_shared_dedicated_memory_is_capped_at_the_adapter_usage():
     adapters = [{"Name": "luid_a_phys_0", "DedicatedUsage": 3 * gib}]
     # Two owner processes report the same 4 GiB shared allocation; the adapter holds only 3 GiB.
     assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True, adapters=adapters) == (3.0, False)
-    # Without the adapter reading the per-process total stands.
-    assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True) == (8.0, False)
+    # Without the adapter reading the per-process total is only an upper bound: incomplete.
+    assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True) == (8.0, True)
+    # Development's own dedicated memory on the adapter is not the owner's.
+    shared = [{"Name": "pid_10_luid_a_phys_0", "DedicatedUsage": 4.25 * gib},
+              {"Name": "pid_11_luid_a_phys_0", "DedicatedUsage": 4.25 * gib},
+              {"Name": "pid_20_luid_a_phys_0", "DedicatedUsage": 7.75 * gib}]
+    adapter = [{"Name": "luid_a_phys_0", "DedicatedUsage": 12 * gib}]
+    assert pc_state.gpu_load(shared, {10: {}, 11: {}}, memory=True, adapters=adapter) == (4.25, False)

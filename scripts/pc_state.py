@@ -351,28 +351,36 @@ def disk_load(disks, development_rates):
 def gpu_load(instances, owner, *, memory, adapters=None):
     """Owner GPU engine peak (%) or dedicated memory (GiB) on the busiest adapter.
 
-    Per-process dedicated memory includes allocations shared between processes, so an adapter's owner
-    total is capped at that adapter's own dedicated usage. Shared GPU memory is system memory and is
-    measured as memory load.
+    Per-process dedicated memory includes allocations shared between processes, so the sum can count
+    one allocation several times. An adapter's owner memory is therefore at most what the adapter
+    holds beyond development's dedicated memory; without the adapter reading it is only an upper bound
+    and reported as incomplete. Shared GPU memory is system memory and is not GPU memory load.
     """
     if instances is None:
         return None, False
     totals = defaultdict(int)
+    development = defaultdict(int)
     incomplete = False
+    field = "DedicatedUsage" if memory else "UtilizationPercentage"
     for row in instances:
         match = GPU_INSTANCE.fullmatch(row["Name"])
-        if not match or int(match[1]) not in owner:
+        if not match:
             continue
-        fields = ("DedicatedUsage",) if memory else ("UtilizationPercentage",)
-        for field in fields:
-            value = row.get(field)
-            if value is None:
-                incomplete = True
-            else:
-                totals[match[2]] += value
+        value = row.get(field)
+        if int(match[1]) not in owner:
+            if memory and value is not None:
+                development[match[2]] += value
+            continue
+        if value is None:
+            incomplete = True
+        else:
+            totals[match[2]] += value
     if memory:
         used = {row["Name"]: row["DedicatedUsage"] for row in adapters or [] if row.get("DedicatedUsage") is not None}
-        totals = {adapter: min(total, used.get(adapter, total)) for adapter, total in totals.items()}
+        if set(totals) - set(used):
+            incomplete = True
+        totals = {adapter: min(total, max(0, used[adapter] - development[adapter])) if adapter in used else total
+                  for adapter, total in totals.items()}
     # Parallel engines do not share a 100% budget.
     peak = max(totals.values(), default=0)
     return (peak / GIB if memory else min(100, peak)), incomplete
