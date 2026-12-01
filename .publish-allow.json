@@ -1002,6 +1002,7 @@
     ".claude/skills/local-draft/SKILL.md",
     "scripts/devenv_vars.py",
     "tests/test_devenv_vars.py",
+    "tests/conftest.py",
     "Cargo.lock",
     "Cargo.toml",
     "apps/desktop/index.html",
