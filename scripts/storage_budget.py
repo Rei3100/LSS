@@ -513,7 +513,9 @@ def run(command, reservation):
 
 
 def _policy():
+    # Both are read first so that disagreeing names stop even when one is unused.
     inherited = devenv_vars.get("STORAGE_POLICY_JSON")
+    path = devenv_vars.get("STORAGE_POLICY")
     if inherited:
         try:
             result = json.loads(inherited)
@@ -522,7 +524,6 @@ def _policy():
             return result
         except ValueError as exc:
             raise BudgetError(f"storage budget inherited policy malformed: {exc}") from exc
-    path = devenv_vars.get("STORAGE_POLICY")
     return _tiers().load_policy(Path(path)) if path else _tiers().load_policy()
 
 
@@ -554,14 +555,16 @@ def main(argv=None):
     if not command:
         parser.error("give the command after --")
     try:
-        policy = _tiers().load_policy(args.policy) if args.policy else _policy()
+        # An explicit policy replaces the inherited one, but disagreeing inherited names still stop.
+        inherited = _policy()
+        policy = _tiers().load_policy(args.policy) if args.policy else inherited
         with reserve(args.required_gb, [str(Path.cwd()), *args.protect], args.purpose, policy,
                      wait=not args.no_wait, archive_paths=args.archive, _allow_nudge=args.policy is None) as reservation:
             code = run(command, reservation)
             if code:
                 raise SystemExit(code)
         return 0
-    except BudgetError as exc:
+    except (BudgetError, devenv_vars.ConflictError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

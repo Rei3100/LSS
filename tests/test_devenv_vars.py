@@ -126,3 +126,55 @@ def test_storage_job_environment_sets_and_clears_both_names(clean):
     env = strata_process_job.storage_job_environment({}, "storage-job")
     assert env["DEVENV_DEV_STORAGE_JOB"] == env["LSS_DEV_STORAGE_JOB"] == "storage-job"
     assert strata_process_job.storage_job_environment(env, None) == {}
+
+def test_a_child_receives_an_inherited_value_under_both_names():
+    env = devenv_vars.child_env({"DEVENV_PRIVATE_ROOT": "/x/p", "DEVENV_DEV_STATE": "/x/s"})
+    assert env["LSS_PRIVATE_ROOT"] == env["DEVENV_PRIVATE_ROOT"] == "/x/p"
+    assert env["LSS_DEV_STATE"] == "/x/s"
+    old_only = devenv_vars.mirror({"LSS_WORK_ROOT": "/x/w"})
+    assert old_only["DEVENV_WORK_ROOT"] == "/x/w"
+
+
+def test_a_child_is_not_started_with_disagreeing_protected_names():
+    with pytest.raises(devenv_vars.ConflictError):
+        devenv_vars.child_env({"DEVENV_DEV_STATE": "/x/a", "LSS_DEV_STATE": "/x/b"})
+
+
+def test_a_path_that_differs_only_by_spaces_is_a_conflict():
+    with pytest.raises(devenv_vars.ConflictError):
+        devenv_vars.get("PRIVATE_ROOT", {"DEVENV_PRIVATE_ROOT": " /x/p", "LSS_PRIVATE_ROOT": "/x/p"})
+
+
+@pytest.mark.parametrize("name", ["OWNED_PROCESS_JOB", "DEVMEM_RERANK_SUPERVISED"])
+def test_local_ai_trust_variables_are_protected(name):
+    with pytest.raises(devenv_vars.ConflictError):
+        devenv_vars.get(name, {"DEVENV_" + name: "a", "LSS_" + name: "b"})
+
+
+def test_the_command_line_prints_a_value(monkeypatch, capsys):
+    monkeypatch.setenv("LSS_WORK_ROOT", "/x/w")
+    monkeypatch.delenv("DEVENV_WORK_ROOT", raising=False)
+    assert devenv_vars.main(["WORK_ROOT"]) == 0
+    assert capsys.readouterr().out.strip() == "/x/w"
+    assert devenv_vars.main(["NOT_A_NAME"]) == 2
+
+
+def test_storage_policy_names_are_checked_even_when_a_json_policy_is_inherited(monkeypatch):
+    import storage_budget
+    monkeypatch.setenv("DEVENV_STORAGE_POLICY_JSON", "{}")
+    monkeypatch.setenv("LSS_STORAGE_POLICY_JSON", "{}")
+    monkeypatch.setenv("DEVENV_STORAGE_POLICY", "/x/a.json")
+    monkeypatch.setenv("LSS_STORAGE_POLICY", "/x/b.json")
+    # storage_budget may load the module under its package name.
+    with pytest.raises(storage_budget.devenv_vars.ConflictError):
+        storage_budget._policy()
+
+
+def test_an_explicit_policy_does_not_hide_disagreeing_inherited_names(monkeypatch, tmp_path):
+    import storage_budget
+    for name in ("STORAGE_POLICY", "STORAGE_RESERVATION"):
+        monkeypatch.delenv("DEVENV_" + name, raising=False)
+        monkeypatch.delenv("LSS_" + name, raising=False)
+    monkeypatch.setenv("DEVENV_STORAGE_POLICY_JSON", '{"a": 1}')
+    monkeypatch.setenv("LSS_STORAGE_POLICY_JSON", '{"a": 2}')
+    assert storage_budget.main(["run", "--policy", str(tmp_path / "p.json"), "--", "cmd"]) == 2

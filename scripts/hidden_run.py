@@ -25,6 +25,14 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from . import devenv_vars
+except ImportError:
+    try:
+        from scripts import devenv_vars
+    except ModuleNotFoundError:  # Direct execution outside the checkout root.
+        import devenv_vars
+
 
 def main(argv=None, *, storage_supervisor: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -83,8 +91,8 @@ def main(argv=None, *, storage_supervisor: bool = False) -> int:
         with open(log, "ab") as out:
             # The job outlives its launcher, so it is admitted afresh instead of borrowing the launcher's reservation.
             launch = dict(cwd=args.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                          env={k: v for k, v in os.environ.items()
-                               if k not in ("LSS_STORAGE_RESERVATION", "DEVENV_STORAGE_RESERVATION")})
+                          env=devenv_vars.mirror({k: v for k, v in os.environ.items()
+                               if k not in ("LSS_STORAGE_RESERVATION", "DEVENV_STORAGE_RESERVATION")}))
             try:  # leave a storage_budget kill-on-close Job this was itself started under, so the job outlives it
                 child = subprocess.Popen([exe, *command[1:]], creationflags=flags | (0x01000000 if os.name == "nt" else 0), **launch)
             except OSError:  # a Job that forbids breakaway gets the plain start

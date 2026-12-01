@@ -9,7 +9,7 @@ This procedure is shared by every product that uses this development environment
 
 ## One unit of work
 
-1. **Read**: `AGENTS.md`, the owner document it routes to, and the head of the progress record named in `AGENTS.md` (under `$LSS_PRIVATE_ROOT`). `git status --short` and `git worktree list` show unfinished work; existing edits have owners.
+1. **Read**: `AGENTS.md`, the owner document it routes to, and the head of the progress record named in `AGENTS.md` (under the private root; `python scripts/devenv_vars.py PRIVATE_ROOT` prints it from `DEVENV_PRIVATE_ROOT` or the former `LSS_PRIVATE_ROOT`). `git status --short` and `git worktree list` show unfinished work; existing edits have owners.
 2. **Choose**: follow the scope of an explicit owner request. Otherwise select the first tier with open work: the development environment (gates, CI, review records, Skills, continuation, deployment, the owner's report path), then the product's own start order from the capability document that `AGENTS.md` routes to; when that document names none, the product foundation before individual features. Finish open work within that tier before choosing a new item from the product's capability document by usable value, stress removed, frequency, difficulty, reach into other capabilities and safety. `scripts/whatsnext.py` shows deferred batches, unread tester reports and storage warnings. Add `--github` only when GitHub queries are authorized.
 3. **Build**: one purpose per unit, in its own worktree and branch. Decide the delegate once (below).
 4. **Measure**: deterministic checks first, using the product's verification commands. Evidence goes to private storage. What cannot be measured is `Not checked` or `UNRESOLVED`, with the decision it would change.
@@ -42,7 +42,7 @@ Usage is allocated within each five-hour window, not spent in a hurry. Codex may
 The brief states purpose, inputs, write scope, output and stop condition. Reading jobs run with `-s read-only`. Codex cannot run this checkout's git; Claude runs tests, reviews and commits. PowerShell 7:
 
 ```powershell
-$run = "$env:LSS_PRIVATE_ROOT/run/restart"; $job = 'job'
+$run = "$(python scripts/devenv_vars.py PRIVATE_ROOT)/run/restart"; $job = 'job'
 Get-Content -Raw -LiteralPath "$run/$job.txt" | codex exec -c 'model_reasoning_effort="high"' -C <worktree> --json -o "$run/$job.last.md" - > "$run/$job.events.jsonl"
 ```
 

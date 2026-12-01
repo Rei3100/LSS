@@ -26,6 +26,8 @@ NAMES = frozenset({
 PROTECTED = frozenset({
     "PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "TEST_MODE", "PROTECTED_STATE_ROOTS",
     "WORK_ROOT", "C_WORK_ROOT", "STORAGE_RESERVATION", "STORAGE_POLICY", "STORAGE_POLICY_JSON",
+    # These two decide which Windows Job or supervisor a local-AI worker trusts.
+    "OWNED_PROCESS_JOB", "DEVMEM_RERANK_SUPERVISED",
 })
 PATH_LISTS = frozenset({"PROTECTED_STATE_ROOTS"})
 PATHS = frozenset({"PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "WORK_ROOT", "C_WORK_ROOT", "STORAGE_POLICY"})
@@ -75,8 +77,21 @@ def pop_both(env: MutableMapping[str, str], name: str) -> None:
     env.pop(OLD_PREFIX + name, None)
 
 
+def mirror(env: MutableMapping[str, str]) -> MutableMapping[str, str]:
+    """Give every variable set under one name the same value under the other.
+
+    A protected variable whose two names disagree stops here, before a child
+    process could see either value.
+    """
+    for name in sorted(NAMES):
+        value = get(name, env)
+        if value is not None:
+            set_both(env, name, value)
+    return env
+
+
 def child_env(base: Mapping[str, str] | None = None, **values: str) -> dict[str, str]:
-    env = dict(os.environ if base is None else base)
+    env = mirror(dict(os.environ if base is None else base))
     for name, value in values.items():
         set_both(env, name, value)
     return env
@@ -91,10 +106,34 @@ def _normal(name: str, value: str) -> object:
     if name in PATHS:
         return _path(value)
     if name in PATH_LISTS:
-        return tuple(_path(item) for item in value.split(os.pathsep) if item.strip())
+        return tuple(_path(item) for item in value.split(os.pathsep) if item)
     return value
 
 
 def _path(value: str) -> str:
-    value = value.strip()
+    # Surrounding spaces are kept: callers use the value as given, so a value
+    # that differs only by spaces is a different path.
     return os.path.normcase(os.path.normpath(value)) if value else ""
+
+
+def main(argv=None) -> int:
+    """Print a variable's value, for procedures that need it before Python runs."""
+    import sys
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1 or args[0] not in NAMES:
+        print("usage: devenv_vars.py NAME (without DEVENV_ or LSS_)", file=sys.stderr)
+        return 2
+    try:
+        value = get(args[0])
+    except ConflictError as exc:
+        print(exc, file=sys.stderr)
+        return 3
+    if value is None:
+        print(f"{label(args[0])} is not set", file=sys.stderr)
+        return 1
+    print(value)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
