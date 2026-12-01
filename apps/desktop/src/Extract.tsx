@@ -72,6 +72,11 @@ export function ExtractDialog({ track, close, openJobs }: {
 
 const resultStatus = { done: '完了', none: '含まれていない', held: '未確定', unsupported: '対応していない指定' }
 
+const inputHoldReasons = new Map([
+  ['ambiguous_stereo_mix', 'ステレオ音声が複数あり、完成版のミックスを一つに絞れませんでした。'],
+  ['no_eligible_stereo_mix', '完成版のステレオミックスとして使える音声が見つかりませんでした。'],
+])
+
 export function DerivedResults({ trackId, play }: { trackId: number, play: (id: number) => void }) {
   const [results, setResults] = useState<ExtractionResult[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -89,6 +94,7 @@ export function DerivedResults({ trackId, play }: { trackId: number, play: (id: 
       data-result-status={result.status}>
       <strong>{result.label}</strong>
       <span className="extraction-state">{resultStatus[result.status]}</span>
+      {result.status === 'held' && <span className="muted">{inputHoldReasons.get(result.details?.reason ?? '')}</span>}
       {result.status === 'done' && <button onClick={() => play(result.id)} data-testid={'derived-play-' + result.id}>再生</button>}
     </div>)}
   </div>

@@ -1,6 +1,6 @@
 # audio-next separation worker
 
-`an_separation` is a local Python 3.11 worker for wanted-sound extraction. It runs one job at a time and leaves file registration to the audio-next core. It reads mono or stereo audio with libsndfile. An optional `ffmpeg` on PATH can decode the first audio stream of other files to float WAV at the original rate and channel count.
+`an_separation` is a local Python 3.11 worker for wanted-sound extraction. It runs one job at a time and leaves file registration to the audio-next core. It reads mono or stereo audio with libsndfile. For media containers including Ogg, it uses `ffprobe` on PATH to inspect the streams. For video it selects the only eligible stereo mix, or the only eligible stereo mix marked default, after excluding tracks identified as alternate mixes. If it cannot select a stream, the request is held with a reason. When decoding is needed, `ffmpeg` on PATH decodes the selected stream to float WAV at the original rate and channel count.
 
 ## Create the environment on Windows
 

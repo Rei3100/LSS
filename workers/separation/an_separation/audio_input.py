@@ -1,8 +1,11 @@
-"""Read an input in place or decode its first audio stream in job scratch."""
+"""Read an input in place or decode the selected mix in job scratch."""
+import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
+import unicodedata
 
 import soundfile as sf
 
@@ -11,20 +14,81 @@ class InvalidInput(ValueError):
     pass
 
 
-def prepare_input(source: Path, scratch: Path, checkpoint) -> tuple[Path, str]:
-    try:
-        sf.info(source)
-    except sf.LibsndfileError:
-        pass
-    else:
-        return source, "libsndfile"
+class InputHeld(Exception):
+    pass
 
+
+ALTERNATE_DISPOSITIONS = ("comment", "descriptions", "visual_impaired", "hearing_impaired", "karaoke", "clean_effects")
+ALTERNATE_TITLE = re.compile(
+    r"(?<![a-z0-9])(?:m\s*(?:[&+/]|and)\s*e|(?:music|m)\s*(?:and|&|\+)\s*(?:sound\s+)?(?:effects|s?fx)|"
+    r"commentary|(?:audio|video|descriptive)\s+descriptions?|descriptive audio|karaoke|"
+    r"clean effects|isolated (?:score|music))(?![a-z0-9])|解説|副音声|コメンタリー|カラオケ",
+    re.IGNORECASE,
+)
+
+
+def _probe_streams(source: Path, checkpoint) -> list[dict]:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        raise InvalidInput("Input requires FFprobe on PATH")
+    checkpoint()
+    try:
+        probe = subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-of", "json", "-i", str(source)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        streams = json.loads(probe.stdout)["streams"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        raise InvalidInput("FFprobe could not inspect the input streams") from exc
+    checkpoint()
+    return streams
+
+
+def _select_audio_stream(streams: list[dict]) -> int:
+    audio = [stream for stream in streams if stream["codec_type"] == "audio"]
+    video = any(stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")
+                for stream in streams)
+    channels = (1, 2) if not video and len(audio) == 1 else (2,)
+    candidates = []
+    defaults = []
+    for index, stream in enumerate(audio):
+        disposition = stream.get("disposition", {})
+        titles = (value for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
+        if (stream.get("channels") not in channels
+                or any(disposition.get(flag) for flag in ALTERNATE_DISPOSITIONS)
+                or any(ALTERNATE_TITLE.search(unicodedata.normalize("NFKC", title)) for title in titles)):
+            continue
+        candidates.append(index)
+        if disposition.get("default"):
+            defaults.append(index)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(defaults) == 1:
+        return defaults[0]
+    raise InputHeld("ambiguous_stereo_mix" if candidates else "no_eligible_stereo_mix")
+
+
+def prepare_input(source: Path, scratch: Path, checkpoint) -> tuple[Path, str, int | None]:
+    try:
+        info = sf.info(source)
+    except sf.LibsndfileError:
+        info = None
+    else:
+        if info.format != "OGG":
+            return source, "libsndfile", None
+
+    # Ogg can contain video or alternate mixes even when libsndfile opens it.
+    streams = _probe_streams(source, checkpoint)
+    stream = _select_audio_stream(streams)
+    if info is not None and len(streams) == 1:
+        return source, "libsndfile", stream
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise InvalidInput("Input requires FFmpeg on PATH")
     decoded = scratch / "decoded.wav"
     with (scratch / "ffmpeg.log").open("w+b") as log:
-        command = [ffmpeg, "-nostdin", "-v", "error", "-i", str(source), "-map", "0:a:0",
+        command = [ffmpeg, "-nostdin", "-v", "error", "-i", str(source), "-map", f"0:a:{stream}",
                    "-c:a", "pcm_f32le", "-f", "wav", "-n", str(decoded)]
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
@@ -41,5 +105,5 @@ def prepare_input(source: Path, scratch: Path, checkpoint) -> tuple[Path, str]:
             if process.returncode != 0:
                 log.seek(0)
                 detail = log.read(4096).decode("utf-8", errors="replace").strip()
-                raise InvalidInput(f"FFmpeg could not decode the first audio stream: {detail}")
-    return decoded, "ffmpeg_first_audio_stream"
+                raise InvalidInput(f"FFmpeg could not decode audio stream {stream}: {detail}")
+    return decoded, "ffmpeg_selected_audio_stream", stream

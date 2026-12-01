@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
+import shutil
 import subprocess
 import sys
 from threading import Thread
@@ -13,6 +14,7 @@ import pytest
 import soundfile as sf
 
 from an_separation.control import Cancelled, JobControl
+from an_separation import audio_input
 from an_separation.models import ModelAssetError, ModelRegistry
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +93,68 @@ def submit(send, args, *sounds):
 
 def terminal(event):
     return event["type"] == "result" and event["id"] == "job"
+
+
+@pytest.mark.parametrize(("audio", "expected"), [
+    ([(2, "", {})], 0),
+    ([(6, "", {"default": 1}), (2, "", {})], 1),
+    ([(2, "M&E", {"default": 1}), (2, "Final Mix", {})], 1),
+    ([(2, "Ｍ＆Ｅ音声", {}), (2, "M and E Mix", {"default": 1}), (2, "Final Mix", {})], 2),
+    ([(2, "", {}), (2, "", {"default": 1})], 1),
+    ([(2, "", {}), (2, "", {})], "ambiguous_stereo_mix"),
+    ([(2, "", {"default": 1}), (2, "", {"default": 1})], "ambiguous_stereo_mix"),
+    ([(2, "Director Commentary", {}), (2, "", {"visual_impaired": 1}),
+      (2, "Karaoke", {}), (2, "", {"comment": 1}), (2, "音声解説", {}),
+      (6, "", {}), (1, "", {})], "no_eligible_stereo_mix"),
+])
+def test_select_finished_stereo_mix(monkeypatch, tmp_path, audio, expected):
+    streams = [{"index": 0, "codec_type": "video"}]
+    streams.extend({"index": index, "codec_type": "audio", "channels": channels,
+                    "tags": {"TITLE": title}, "disposition": disposition}
+                   for index, (channels, title, disposition) in enumerate(audio, 1))
+    monkeypatch.setattr(audio_input.shutil, "which", lambda name: name)
+    monkeypatch.setattr(audio_input.subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args, 0, json.dumps({"streams": streams}).encode()))
+    probed = audio_input._probe_streams(tmp_path / "input.mkv", lambda: None)
+    if isinstance(expected, int):
+        assert audio_input._select_audio_stream(probed) == expected
+    else:
+        with pytest.raises(audio_input.InputHeld, match=expected):
+            audio_input._select_audio_stream(probed)
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="Needs FFmpeg and FFprobe")
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_video_mix_through_worker(arguments, ambiguous):
+    source, output, models = arguments
+    video = source.with_suffix(".mkv")
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=16x16:rate=10:duration=0.2",
+        "-f", "lavfi", "-i", "anullsrc=cl=stereo:r=8000:d=0.1",
+        "-f", "lavfi", "-i", "anullsrc=cl=stereo:r=16000:d=0.2",
+        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "ffv1", "-c:a", "pcm_s16le",
+        "-disposition:a:0", "0", "-disposition:a:1", "0",
+    ]
+    if not ambiguous:
+        command.extend(["-metadata:s:a:0", "title=M&E"])
+    subprocess.run([*command, str(video)], check=True, timeout=15,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if not ambiguous:
+        decoded, _, stream = audio_input.prepare_input(video, source.parent, lambda: None)
+        assert stream == 1
+        assert (sf.info(decoded).channels, sf.info(decoded).samplerate) == (2, 16000)
+    with worker(models, fake=False) as (_, send, receive):
+        submit(send, (video, output, models), "rain")
+        result = receive(terminal)
+    assert result["status"] == "ok", result
+    item, = result["items"]
+    assert item["files"] == []
+    assert list(output.iterdir()) == []
+    if ambiguous:
+        assert (item["status"], item["reason"]) == ("held", "ambiguous_stereo_mix")
+    else:
+        assert item["status"] == "none"
+        assert result["provenance"]["input_audio_stream"] == 1
 
 
 def test_protocol_round_trip_publishes_both_files_and_preserves_input(arguments):

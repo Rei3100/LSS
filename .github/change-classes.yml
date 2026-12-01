@@ -29,6 +29,8 @@
       "docs/PRODUCT.md",
       "docs/DOCS_MANIFEST.json",
       "scripts/deploy_local.ps1",
+      "scripts/env_check.py",
+      "scripts/whatsnext.py",
       "docs/scripts/*",
       "gates/*",
       "tests/gates/*",

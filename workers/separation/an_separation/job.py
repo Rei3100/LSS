@@ -15,7 +15,7 @@ import numpy as np
 import soundfile as sf
 
 from an_separation import __version__, extract, intent, interpret, plan, presence, verify
-from an_separation.audio_input import InvalidInput, prepare_input
+from an_separation.audio_input import InputHeld, InvalidInput, prepare_input
 from an_separation.gpu_lease import LeaseProvider, WindowsMutexLease
 from an_separation.models import ModelRegistry
 from an_separation.runtime import RuntimeUnavailableError
@@ -130,13 +130,44 @@ class ExtractionJob:
         report("preparing_input")
         initial_hash = _digest(source, checkpoint, lambda done, total: report(
             "hashing_input", completed_bytes=done, total_bytes=total))
-        assets = self.registry.for_job(checkpoint)
-
         with TemporaryDirectory(prefix=".an-separation-", dir=destination.parent, ignore_cleanup_errors=True) as folder:
             scratch = Path(folder)
             staged = scratch / "publish"
             staged.mkdir()
-            decoded, preparation = prepare_input(source, scratch, checkpoint)
+            def finish(items, provenance):
+                if _digest(source, checkpoint) != initial_hash:
+                    raise InvalidInput("Input changed during extraction")
+                provenance["recipe_id"] = _recipe_id(provenance)
+                result = {"input_sha256": initial_hash, "items": items, "provenance": provenance}
+                _recipe_id(result)  # Validate the complete JSON payload before publishing its files.
+
+                def publish():
+                    try:
+                        if os.path.lexists(destination):
+                            raise FileExistsError(destination)
+                        staged.rename(destination)
+                    except OSError as exc:
+                        raise PublicationError("Could not publish to a fresh output_dir") from exc
+
+                report("publishing")
+                control.commit(publish)
+                return result
+
+            provenance = {
+                "worker_version": __version__,
+                "implementation_sha256": self.implementation_sha256,
+            }
+            try:
+                decoded, preparation, stream = prepare_input(source, scratch, checkpoint)
+            except InputHeld as held:
+                reason = str(held)
+                provenance.update(input_preparation="ffprobe_held", input_hold_reason=reason, requests=sounds)
+                return finish([
+                    {"text": sound, "label": sound, "status": "held", "reason": reason, "files": []}
+                    for sound in sounds
+                ], provenance)
+
+            assets = self.registry.for_job(checkpoint)
             info = sf.info(decoded)
             if info.channels not in (1, 2):
                 raise InvalidInput("Input must have one or two audio channels")
@@ -185,13 +216,8 @@ class ExtractionJob:
                     items.update(self._extract(workspace, tag_weights, pending, checkpoint, report, staged, info.subtype))
                     engines = workspace.used
 
-            if _digest(source, checkpoint) != initial_hash:
-                raise InvalidInput("Input changed during extraction")
-
             result_items = [items[index] for index in range(len(requests))]
-            provenance = {
-                "worker_version": __version__,
-                "implementation_sha256": self.implementation_sha256,
+            provenance.update({
                 "model_manifest_sha256": self.registry.sha256,
                 "verification_policy": verify.policy_revision()["policy_id"],
                 "engines_used": {
@@ -203,22 +229,10 @@ class ExtractionJob:
                 "requests": [request.identity() for request in requests],
                 "interpretations": reader.records,
                 "runtime": _versions(),
-            }
-            provenance["recipe_id"] = _recipe_id(provenance)
-            result = {"input_sha256": initial_hash, "items": result_items, "provenance": provenance}
-            _recipe_id(result)  # Validate the complete JSON payload before publishing its files.
-
-            def publish():
-                try:
-                    if os.path.lexists(destination):
-                        raise FileExistsError(destination)
-                    staged.rename(destination)
-                except OSError as exc:
-                    raise PublicationError("Could not publish to a fresh output_dir") from exc
-
-            report("publishing")
-            control.commit(publish)
-            return result
+            })
+            if stream is not None:
+                provenance["input_audio_stream"] = stream
+            return finish(result_items, provenance)
 
     def _extract(self, workspace, tag_weights, pending, checkpoint, report, staged, source_subtype):
         tagger = self.tagger(tag_weights, checkpoint=checkpoint)

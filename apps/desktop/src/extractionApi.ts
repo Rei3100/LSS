@@ -38,6 +38,7 @@ export interface ExtractionResult {
   id: number
   label: string
   status: 'done' | 'none' | 'held' | 'unsupported'
+  details?: { reason?: string }
 }
 
 export const extraction = {
