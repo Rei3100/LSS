@@ -69,17 +69,36 @@ class CounterItem(ctypes.Structure):
 
 
 def counter_values(pdh, handle):
+    """Instance values in array order; a value that could not be read is None.
+
+    The array repeats an instance name for processes that share it (two `python` processes), so a
+    caller keys instances by name and occurrence, never by name alone.
+    """
     size, count = wintypes.DWORD(), wintypes.DWORD()
     flags = 0x00000200 | 0x00008000  # PDH_FMT_DOUBLE | PDH_FMT_NOCAP100
     status = pdh.PdhGetFormattedCounterArrayW(handle, flags, ctypes.byref(size), ctypes.byref(count), None)
     if status & 0xFFFFFFFF != 0x800007D2:  # PDH_MORE_DATA
-        return {}
+        return []
     buffer = ctypes.create_string_buffer(size.value)
     if pdh.PdhGetFormattedCounterArrayW(handle, flags, ctypes.byref(size), ctypes.byref(count), buffer):
-        return {}
+        return []
     items = ctypes.cast(buffer, ctypes.POINTER(CounterItem))
-    return {items[i].name: items[i].counter.value for i in range(count.value)
-            if items[i].counter.status in (0, 1)}
+    return [(items[i].name, items[i].counter.value if items[i].counter.status in (0, 1) else None)
+            for i in range(count.value)]
+
+
+def instance_rows(values_by_field):
+    """Join per-field instance arrays into rows, matching repeated names by their occurrence."""
+    rows = {}
+    for field, values in values_by_field.items():
+        seen = defaultdict(int)
+        for name, value in values:
+            key = (name, seen[name])
+            seen[name] += 1
+            row = rows.setdefault(key, {"Name": name})
+            if value is not None:
+                row[field] = value
+    return list(rows.values())
 
 
 def total_memory_kib():
@@ -118,11 +137,10 @@ def read_counters(window):
         if pdh.PdhCollectQueryData(query):
             return {}
         elapsed = time.monotonic() - started
-        rows = defaultdict(dict)
+        fields = defaultdict(dict)
         for (group, field), handle in handles.items():
-            for name, value in counter_values(pdh, handle).items():
-                rows[group].setdefault(name, {"Name": name})[field] = value
-        data = {group: list(instances.values()) for group, instances in rows.items()}
+            fields[group][field] = counter_values(pdh, handle)
+        data = {group: instance_rows(values) for group, values in fields.items()}
         data["processes"] = [row for row in data.get("processes", [])
                              if "IDProcess" in row]
         data["system"] = [{"TotalVisibleMemorySize": total_memory_kib()}]

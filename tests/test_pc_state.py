@@ -752,3 +752,13 @@ def test_a_plain_gpu_run_child_counts_as_development(monkeypatch, tmp_path):
                            normal_priority=False, cap_receipt=None)
     assert gpu_run._run_with_lease(args, [sys.executable, "-c", "pass"], {}) == 0
     assert registered == ["in", "start", "out"]
+
+
+def test_processes_sharing_a_name_keep_their_own_counters():
+    rows = pc_state.instance_rows({
+        "IDProcess": [("python", 10), ("python", 11), ("game", 12)],
+        "PercentProcessorTime": [("python", 1.0), ("python", 90.0), ("game", None)],
+    })
+    assert rows == [{"Name": "python", "IDProcess": 10, "PercentProcessorTime": 1.0},
+                    {"Name": "python", "IDProcess": 11, "PercentProcessorTime": 90.0},
+                    {"Name": "game", "IDProcess": 12}]
