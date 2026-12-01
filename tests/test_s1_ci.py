@@ -376,7 +376,7 @@ def test_workflow_contract():
     assert {"npm ci", "npm test", "npm run build", "cargo test --workspace --locked --no-fail-fast",
             "cargo clippy --workspace --all-targets --locked -- -D warnings"} <= product["windows"]
     assert "python -m pip install .[test]" in product["worker"]
-    assert "python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py" in runs["test-linux"]
+    assert "python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py tests/test_product_checks.py" in runs["test-linux"]
     raw = (ROOT / ".github/workflows/ci.yml").read_text()
     assert "secrets." not in raw and "pull_request_target" not in raw
     assert "persist-credentials: true" not in raw

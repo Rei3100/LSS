@@ -54,14 +54,33 @@ def _step(job: str, index: int, step: object) -> dict:
     return {"name": str(step.get("name") or " ".join(argv)), "argv": argv, "cwd": cwd}
 
 
-def run(job: str, root: Path = ROOT, runner=subprocess.run) -> int:
+def resolve(argv: list[str], which=shutil.which) -> list[str]:
+    """Find the program without letting Windows hand a batch file to the shell.
+
+    Windows starts a .cmd or .bat file through cmd.exe even without a shell,
+    and cmd.exe would reinterpret the arguments. Node's npm and npx ship such
+    wrappers next to node.exe; their JavaScript entry is run with node.exe
+    directly. Any other batch file is refused.
+    """
+    found = which(argv[0])
+    if not found:
+        return list(argv)
+    path = Path(found)
+    if path.suffix.lower() not in (".cmd", ".bat"):
+        return [str(path), *argv[1:]]
+    node = path.parent / "node.exe"
+    entry = path.parent / "node_modules" / "npm" / "bin" / f"{path.stem.lower()}-cli.js"
+    if path.stem.lower() in ("npm", "npx") and node.is_file() and entry.is_file():
+        return [str(node), str(entry), *argv[1:]]
+    raise ConfigError(f"{argv[0]} resolves to a batch file, which Windows runs through the shell")
+
+
+def run(job: str, root: Path = ROOT, runner=subprocess.run, which=shutil.which) -> int:
     jobs = load(root)
     if job not in jobs:
         raise ConfigError(f"unknown job {job}; configured: {', '.join(sorted(jobs))}")
     for step in jobs[job]:
-        argv = list(step["argv"])
-        # Windows finds npm and similar tools only through their .cmd file.
-        argv[0] = shutil.which(argv[0]) or argv[0]
+        argv = resolve(list(step["argv"]), which)
         print(f"::group::{step['name']}", flush=True)
         code = runner(argv, cwd=root / step["cwd"]).returncode
         print("::endgroup::", flush=True)

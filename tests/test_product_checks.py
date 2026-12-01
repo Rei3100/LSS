@@ -62,3 +62,22 @@ def test_unknown_job_is_refused(tmp_path):
     write(tmp_path, {"build": [{"argv": ["x"]}]})
     with pytest.raises(product_checks.ConfigError, match="unknown job"):
         product_checks.run("other", tmp_path, lambda argv, cwd: SimpleNamespace(returncode=0))
+
+
+def test_npm_runs_through_node_instead_of_its_batch_wrapper(tmp_path):
+    (tmp_path / "node_modules" / "npm" / "bin").mkdir(parents=True)
+    for name in ("npm.cmd", "node.exe", "node_modules/npm/bin/npm-cli.js"):
+        (tmp_path / name).write_text("")
+    argv = product_checks.resolve(["npm", "run", "build&calc"], lambda name: str(tmp_path / "npm.cmd"))
+    assert argv == [str(tmp_path / "node.exe"), str(tmp_path / "node_modules/npm/bin/npm-cli.js"), "run", "build&calc"]
+
+
+def test_other_batch_files_are_refused(tmp_path):
+    with pytest.raises(product_checks.ConfigError, match="batch file"):
+        product_checks.resolve(["tool", "x"], lambda name: str(tmp_path / "tool.bat"))
+
+
+def test_a_program_is_run_from_its_resolved_path(tmp_path):
+    assert product_checks.resolve(["cargo", "test"], lambda name: str(tmp_path / "cargo.exe")) == [
+        str(tmp_path / "cargo.exe"), "test"]
+    assert product_checks.resolve(["missing"], lambda name: None) == ["missing"]
