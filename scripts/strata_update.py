@@ -349,18 +349,21 @@ def apply_update(ops, pin, out, *, allow_minor=False, force=False, tolerance=1,
         ops.require_ready_model()
         update = result['update'] = ops.run_update(decision['tag'])
         steps = {row['component']: row for row in update.get('results', [])}
-        # A failed or incomplete update is not rolled back automatically, even when a later query
-        # raises: Strata may not have saved its rollback target yet, and an automatic rollback would
-        # move its next target onto the candidate. The pin stays; the receipt names the installed
-        # engine, and a manual rollback restores the pinned engine. Only a validated switch reverts.
-        installed = result['installed_engine_after'] = ops.installed_engine()
+        # A failed or incomplete update is not rolled back automatically: Strata may not have saved its
+        # rollback target yet, and an automatic rollback would move its next target onto the candidate.
+        # The pin stays, and a manual rollback restores the pinned engine. Only a validated switch reverts.
+        # The engine query only adds evidence: when it fails, the update's own report decides, as on main.
+        installed = None
+        with contextlib.suppress(Exception):
+            installed = ops.installed_engine()
+        result['installed_engine_after'] = installed
         if not update.get('ok'):
             why = str(update.get('error', update))[:500]
             return dict(result, status='failed-update', reason=why, reverted=False)
-        if installed != decision['offered_engine']:
+        if installed is not None and installed != decision['offered_engine']:
             why = f"expected engine {decision['offered_engine']} after the update, found {installed}"
             return dict(result, status='failed-update', reason=why, reverted=False)
-        changed = installed != pin['engine']
+        changed = True
         kept = ops.archive_sha(decision['engine_archive'])
         if kept is not None and kept != decision['engine_sha256']:
             return revert('installed engine archive hash differs from the signed feed')

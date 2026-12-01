@@ -263,7 +263,7 @@ def test_apply_failed_update_after_the_switch_is_not_rolled_back(tmp_path):
     assert not saved and 'rollback' not in ops.calls and 'gate' not in ops.calls
 
 
-@pytest.mark.parametrize('installed', ['0.1.52', None, '0.1.55'])
+@pytest.mark.parametrize('installed', ['0.1.52', '0.1.55'])
 def test_apply_requires_the_offered_engine_even_when_the_updater_returns_ok(tmp_path, installed):
     ops = FakeOps(installed=installed)
     code, receipt, saved, _ = run(tmp_path, ops)
@@ -334,8 +334,16 @@ def test_a_failed_query_after_a_failed_update_does_not_roll_back(tmp_path):
     ops = FakeOps(update_ok=False, installed='0.1.54')
     ops.installed_engine = lambda: (_ for _ in ()).throw(TimeoutError('query'))
     code, receipt, saved, _ = run(tmp_path, ops)
-    assert code == 1 and receipt['status'] == 'error' and receipt['reverted'] is False
+    assert code == 1 and receipt['status'] == 'failed-update' and receipt['reverted'] is False
     assert not saved and 'rollback' not in ops.calls
+
+
+def test_a_failed_query_after_a_successful_update_still_validates(tmp_path):
+    ops = FakeOps()
+    ops.installed_engine = lambda: (_ for _ in ()).throw(TimeoutError('query'))
+    code, receipt, saved, _ = run(tmp_path, ops)
+    assert (code, receipt['status']) == (0, 'applied') and receipt['installed_engine_after'] is None
+    assert 'gate' in ops.calls and saved[-1]['engine'] == '0.1.54'
 
 
 @pytest.mark.parametrize('with_previous', [False, True])
