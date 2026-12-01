@@ -430,6 +430,57 @@ def test_collector_transforms_raw_api_json(review, monkeypatch):
         ci.collect_review(FakeAPI(), 1, expected)
 
 
+def _collect_with_comments(review, monkeypatch, bodies):
+    pr, policy, _ = review
+    record = {**pr["reviews"][0]["receipt"], "engine": "claude", "complete": True,
+              "summary": "Independent synthetic review", "findings_p0p1": 0, "unresolved_p0p1": 0}
+    policy["mode"] = "local-records"
+    pr["implementation_engines"] = ["codex"]
+
+    class API:
+        repo = "synthetic/repo"
+        def request(self, route):
+            return {"head": {"sha": pr["head_sha"]}, "base": {"sha": pr["base_sha"]},
+                    "draft": False, "body": "## Implementation engines\ncodex\n"}
+        def pages(self, route):
+            if "comments" in route:
+                return [{"author_association": "OWNER", "body": b.format(json.dumps(record))} for b in bodies]
+            return []
+        def threads(self, number):
+            return []
+    monkeypatch.setattr(ci, "git", lambda *args: (ROOT / change_class.POLICY).read_bytes())
+    monkeypatch.setattr(ci, "diff_state", lambda *args: {"class": "A"})
+    expected = {k: pr[k] for k in ("head_sha", "base_sha", "diff_digest")}
+    return ci.collect_review(API(), 1, expected), record, policy
+
+
+def _fence(tag, text="{}"):
+    return "```" + tag + "\n" + text + "\n```"
+
+
+@pytest.mark.parametrize("tag", ["lss-review-record", "dev-review-record"])
+def test_either_record_tag_is_read_identically(review, monkeypatch, tag):
+    collected, record, policy = _collect_with_comments(review, monkeypatch, [_fence(tag)])
+    assert collected["independent_records"] == [record]
+    assert verify(collected, policy) == []
+
+
+def test_mixed_record_tags_behave_like_two_records_of_one_tag(review, monkeypatch):
+    mixed, _, _ = _collect_with_comments(review, monkeypatch, [
+        _fence("lss-review-record"), _fence("dev-review-record")])
+    same, _, _ = _collect_with_comments(review, monkeypatch, [
+        _fence("lss-review-record"), _fence("lss-review-record")])
+    assert mixed["independent_records"] == same["independent_records"]
+    assert len(mixed["independent_records"]) == 2
+
+
+def test_unrelated_fence_tag_is_ignored(review, monkeypatch):
+    collected, _, _ = _collect_with_comments(review, monkeypatch, [_fence("other-review-record")])
+    assert collected["independent_records"] == []
+    assert ci.embedded_records(_fence("dev-review-receipt", '{"a": 1}'), ci.RECEIPT_TAGS) == [{"a": 1}]
+    assert ci.embedded_records(_fence("xdev-review-record", '{"a": 1}'), ci.RECORD_TAGS) == []
+
+
 @pytest.mark.parametrize("mode,implementation,reviewer", [
     ("bot", "codex", "claude"),
     ("local-records", "codex", "claude"),

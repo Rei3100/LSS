@@ -83,9 +83,17 @@ def classify_event(event):
     return result
 
 
-def embedded_records(body, tag):
+RECORD_TAGS = ("lss-review-record", "dev-review-record")
+RECEIPT_TAGS = ("lss-review-receipt", "dev-review-receipt")
+
+
+def embedded_records(body, tags):
+    # The old and new fence tags are read identically during the transition.
+    if isinstance(tags, str):
+        tags = (tags,)
     records = []
-    for raw in re.findall(r"```" + re.escape(tag) + r"\s*\n(.*?)\n```", body, re.S):
+    pattern = r"```(?:" + "|".join(re.escape(t) for t in tags) + r")\s*\n(.*?)\n```"
+    for raw in re.findall(pattern, body, re.S):
         row = json.loads(raw)
         if not isinstance(row, dict):
             raise ValueError("Invalid receipt")
@@ -161,8 +169,8 @@ def collect_review(api, number, expected):
     # Only the owner and collaborators can post records: anyone may comment on a public pull request.
     comments = [c for c in api.pages(f"issues/{number}/comments")
                 if c.get("author_association") in ("OWNER", "COLLABORATOR", "MEMBER")]
-    records = [r for c in comments for r in embedded_records(c.get("body", ""), "lss-review-record")]
-    receipts = [r for c in comments for r in embedded_records(c.get("body", ""), "lss-review-receipt")]
+    records = [r for c in comments for r in embedded_records(c.get("body", ""), RECORD_TAGS)]
+    receipts = [r for c in comments for r in embedded_records(c.get("body", ""), RECEIPT_TAGS)]
     reviews = []
     for raw in api.pages(f"pulls/{number}/reviews"):
         matches = [r for r in receipts if r.get("review_id") == raw["id"]]
