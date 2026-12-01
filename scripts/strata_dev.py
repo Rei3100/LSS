@@ -551,6 +551,7 @@ def main():
     parser.add_argument('--profile', choices=PROFILES, default='coder')
     parser.add_argument('--bench', help='after the smoke cases, run the generic coding bench under this label (results beside --out)')
     parser.add_argument('--bench-only', help='comma-separated bench task ids')
+    parser.add_argument('--defer-marker', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--duty', type=float, help='process duty within the recorded development load authorization')
     parser.add_argument('--variant', choices=['standard', 'quiet-exact', 'quiet-bounded', 'hardware-max'])
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
@@ -622,6 +623,8 @@ def main():
         if args.bench:
             command += ['--bench', args.bench] + (['--bench-only', args.bench_only] if args.bench_only else [])
         command[4:4] = performance_args()
+        if args.defer_marker is not None:
+            command[2:2] = ['--defer-marker', str(args.defer_marker)]
         if args.command == 'trial':
             command[4:4] = ['--cap-receipt', str(args.out / 'cap.json')]
             return supervise_trial(command, args.out)

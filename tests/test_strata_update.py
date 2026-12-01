@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import strata_pin  # noqa: E402
 import strata_update as up  # noqa: E402
+import pytest
 
 SHA = 'ab' * 32
 
@@ -148,6 +149,45 @@ def test_apply_reverts_on_quality_regression(tmp_path):
 def test_apply_reverts_when_smoke_fails(tmp_path):
     code, receipt, saved, _ = run(tmp_path, FakeOps(gate={'smoke_passed': False}))
     assert code == 1 and receipt['reason'] == 'smoke failed' and saved[-1]['engine'] == '0.1.52'
+
+
+@pytest.mark.parametrize('exit_code, marker_written', [(3, True), (3, False), (1, True)])
+def test_gate_requires_both_launcher_marker_and_exit_code(monkeypatch, tmp_path, exit_code, marker_written):
+    def launch(command, **kwargs):
+        marker = tmp_path / command[command.index('--defer-marker') + 1]
+        if marker_written:
+            marker.write_text(json.dumps({'reason': 'owner load'}), encoding='utf-8')
+        return up.subprocess.CompletedProcess(command, exit_code)
+
+    monkeypatch.setattr(up.subprocess, 'run', launch)
+    gate = up.Ops.gate(None, 'test', tmp_path)
+    assert gate.get('deferred') == ({'reason': 'owner load'} if exit_code == 3 and marker_written else None)
+    assert gate['smoke_passed'] is False
+    assert up.regression(None, gate) == 'smoke failed'
+
+
+def test_apply_resumes_same_candidate_after_launcher_deferral(tmp_path):
+    ops = FakeOps(gate={'smoke_passed': False, 'exit': 3, 'deferred': {'reason': 'owner load'}})
+    code, receipt, saved, _ = run(tmp_path, ops)
+    assert code == 3 and receipt['status'] == 'deferred'
+    assert ops.calls == ['check', 'update', 'gate']
+    pending = saved[-1]
+    assert pending['engine'] == '0.1.54' and '0.1.54' not in pending.get('rejected', [])
+
+    resumed = FakeOps()
+    resumed.installed_engine = lambda: '0.1.54'
+    code, receipt = up.do_apply(resumed, pending, directory=tmp_path, save=saved.append)
+    assert code == 0 and receipt['status'] == 'applied'
+    assert resumed.calls == ['gate']
+    assert saved[-1]['engine'] == pending['engine']
+    assert 'pending_gate' not in saved[-1]
+
+
+def test_apply_rejects_child_exit_three_without_launcher_marker(tmp_path):
+    ops = FakeOps(gate={'smoke_passed': False, 'exit': 3})
+    code, receipt, saved, _ = run(tmp_path, ops)
+    assert code == 1 and receipt['status'] == 'reverted'
+    assert 'rollback' in ops.calls and saved[-1]['rejected'] == ['0.1.54']
 
 
 def test_apply_skips_when_gpu_lease_is_held_and_changes_nothing(tmp_path):

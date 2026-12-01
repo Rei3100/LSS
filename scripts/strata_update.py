@@ -13,7 +13,8 @@ Rules (every one is a refusal, never a silent skip, and writes a receipt to `.st
   must equal the signed feed's SHA256 when the archive is kept on disk.
 - Gate: `strata_dev.py smoke --bench` (exact JSON/identifier controls plus the generic coding bench). Fewer previously
   passing tasks than the baseline minus the tolerance, a failed smoke or a decode-speed drop below 70% reverts with
-  `strata components rollback` and the previous pin.
+  `strata components rollback` and the previous pin. A launcher deferral (exit 3 with a marker) keeps the gate pending
+  for the installed candidate until the next apply.
 - Nothing runs while the LSS GPU lease is held (exit 3, receipt `skipped`), so the updater never fights a job.
   The schedule is the user-level agent kit's task "Agent Kit DevTools Update" (every 15 min, at logon and at session
   start; `strata` entry of ~/.agent-kit/updaters.json runs `apply` and treats exit 3 as blocked).
@@ -33,6 +34,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from uuid import uuid4
 
 try:
     from scripts.dev_state import dev_state_root
@@ -43,6 +45,7 @@ except ModuleNotFoundError:  # Direct execution outside the checkout root.
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import strata_pin  # noqa: E402
+from pc_state import DEFERRED, read_state  # noqa: E402
 
 REPO = 'https://github.com/Niko1221/Strata'
 RECEIPTS = dev_state_root(ROOT) / 'strata-updates'
@@ -200,9 +203,17 @@ class Ops:
     def gate(self, label: str, out: Path) -> dict:
         """Smoke + generic bench in ONE model load under the lease; returns the summary the comparison needs."""
         smoke = out / 'smoke.json'
+        marker = out / f'gate-{uuid4().hex}.defer.json'
         code = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'strata_dev.py'), 'smoke', '--out', str(smoke), '--bench', label,
-                               '--bench-only', GATE_TASKS], creationflags=FLAGS, stdin=subprocess.DEVNULL).returncode
+                               '--bench-only', GATE_TASKS, '--defer-marker', str(marker)],
+                              creationflags=FLAGS, stdin=subprocess.DEVNULL).returncode
         result = {'smoke_passed': False, 'exit': code}
+        deferred = read_state(marker) if code == DEFERRED else None
+        marker.unlink(missing_ok=True)
+        if code == DEFERRED:
+            if isinstance(deferred, dict) and deferred.get('reason'):
+                result['deferred'] = deferred
+            return result
         with contextlib.suppress(OSError, ValueError):
             result['smoke_passed'] = bool(json.loads(smoke.read_text(encoding='utf-8')).get('passed'))
         with contextlib.suppress(OSError, ValueError):
@@ -258,6 +269,8 @@ def single_instance(directory: Path = RECEIPTS):
 
 
 def do_check(ops, pin, **options) -> dict:
+    if pin.get('pending_gate'):
+        return pin['pending_gate']
     tag = ops.latest_tag()
     decision = decide(ops.check(tag), pin, **options)
     decision['tag'] = tag
@@ -276,7 +289,9 @@ def do_apply(ops, pin, *, directory: Path = RECEIPTS, allow_minor=False, force=F
         write_receipt(receipt, directory)
         return code, receipt
 
+    previous = pin
     try:
+        pending = pin.get('pending_gate')
         decision = do_check(ops, pin, allow_minor=allow_minor, force=force)
         receipt['decision'] = decision
         if decision['action'] == 'current':
@@ -288,37 +303,48 @@ def do_apply(ops, pin, *, directory: Path = RECEIPTS, allow_minor=False, force=F
         if ops.lease_held() or ops.server_running():
             return finish('skipped', 3, reason='GPU lease held or a Strata server is running')
         out.mkdir(parents=True, exist_ok=True)
-        update = ops.run_update(decision['tag'], out / 'update.json')
-        receipt['update'] = update
-        if not update.get('ok'):
-            return finish('failed-update', 1, reason=str(update.get('error', update))[:500], reverted=False)
-        kept = ops.archive_sha(decision['engine_archive'])
-        if kept is not None and kept != decision['engine_sha256']:
-            ops.rollback()
-            return finish('reverted', 1, reason='installed engine archive hash differs from the signed feed', reverted=True)
-        control = (update.get('control') or {}).get('installed') or decision.get('control_offered') or pin['control']
-        candidate = step_pin(pin, decision, decision['tag'], str(control), pin.get('bench_baseline'))
-        save(candidate)  # the gate runs with the candidate pin (strata_dev reads it in the child process)
+        if pending:
+            if ops.installed_engine() != pin['engine']:
+                raise Refused('installed engine differs from the pending Strata pin')
+            candidate = pin
+            previous = pin['previous']
+        else:
+            update = ops.run_update(decision['tag'], out / 'update.json')
+            receipt['update'] = update
+            if not update.get('ok'):
+                return finish('failed-update', 1, reason=str(update.get('error', update))[:500], reverted=False)
+            kept = ops.archive_sha(decision['engine_archive'])
+            if kept is not None and kept != decision['engine_sha256']:
+                ops.rollback()
+                return finish('reverted', 1, reason='installed engine archive hash differs from the signed feed', reverted=True)
+            control = (update.get('control') or {}).get('installed') or decision.get('control_offered') or pin['control']
+            candidate = step_pin(pin, decision, decision['tag'], str(control), pin.get('bench_baseline'))
+            candidate['pending_gate'] = decision
+            save(candidate)  # the gate reads the candidate pin in the child process
         label = f"update-{decision['offered_engine']}"
         gate = ops.gate(label, out)
         receipt['gate'] = gate
-        why = regression(pin.get('bench_baseline'), gate, tolerance)
+        if gate.get('exit') == DEFERRED and gate.get('deferred'):
+            return finish('deferred', DEFERRED, reason=gate['deferred']['reason'])
+        why = regression(previous.get('bench_baseline'), gate, tolerance)
         if why:
             rolled = ops.rollback()
             save(strata_pin.revert(candidate))
             receipt['rollback'] = rolled
             return finish('reverted', 1, reason=why, reverted=True)
         baseline = {k: gate.get(k) for k in ('label', 'ids_run', 'passed_ids', 'decode_tok_s')}
-        save(step_pin(pin, decision, decision['tag'], str(control), baseline))
-        return finish('applied', 0, pin_after=step_pin(pin, decision, decision['tag'], str(control), baseline))
+        final = {**candidate, 'bench_baseline': baseline}
+        del final['pending_gate']
+        save(final)
+        return finish('applied', 0, pin_after=final)
     except Refused as exc:
         return finish('refused', 2, reason=str(exc))
     except Exception as exc:  # unattended: leave a receipt, and put the previous version back if a step was begun
         reverted = False
-        if receipt.get('update', {}).get('ok'):
+        if previous is not pin or receipt.get('update', {}).get('ok'):
             with contextlib.suppress(Exception):
                 ops.rollback()
-                save(pin)
+                save(previous)
                 reverted = True
         return finish('error', 1, reason=f'{type(exc).__name__}: {exc}', reverted=reverted)
 
@@ -344,12 +370,13 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.command == '_update-worker':
         return update_worker(args.tag, args.out)
-    ops, pin = Ops(), strata_pin.load()
+    ops = Ops()
     if args.command == 'check':
-        decision = do_check(ops, pin, allow_minor=args.allow_minor, force=args.force)
+        decision = do_check(ops, strata_pin.load(), allow_minor=args.allow_minor, force=args.force)
         print(json.dumps(decision, indent=2))
         return {'current': 0, 'update': 10}.get(decision['action'], 2)
     with single_instance():
+        pin = strata_pin.load()
         if args.command == 'rollback':
             if ops.lease_held() or ops.server_running():
                 print('GPU lease held or a Strata server is running', file=sys.stderr)

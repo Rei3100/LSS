@@ -324,40 +324,62 @@ def test_failed_memory_api_is_an_explicit_error(monkeypatch):
     assert exc.value.winerror == 5
 
 
-@pytest.mark.parametrize("quiet, delay", [(False, pc_state.SAMPLE_INTERVAL), (True, 30)])
-def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path, quiet, delay):
+@pytest.mark.parametrize("defer_at", ["load", "quiet", "lease", "lease_load"])
+def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path, defer_at):
     import dev_quiet_mode
 
     events = []
+    held = True
+    first_acquire = True
+    row = {}
 
     @contextmanager
     def acquire(*args, **kwargs):
+        nonlocal first_acquire
+        assert not held, "the predecessor still owns the mutex"
         events.append("lease")
+        if first_acquire and defer_at == "lease":
+            pc_state.write_state(dev_quiet_mode.POLICY, {"schema": 1, "enabled": True})
+        first_acquire = False
         yield
 
-    if quiet:
+    if defer_at == "quiet":
         pc_state.write_state(dev_quiet_mode.POLICY, {"schema": 1, "enabled": True})
-    loads = iter((0,) if quiet else (pc_state.DEFERRED, 0))
+    loads = iter({
+        "load": (pc_state.DEFERRED, 0),
+        "quiet": (0,),
+        "lease": (0, 0),
+        "lease_load": (0, pc_state.DEFERRED, 0),
+    }[defer_at])
+    clear = iter((False, True) if defer_at == "lease_load" else (True,))
     monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
     monkeypatch.setattr(gpu_run, "HOLDER", tmp_path / "holder.json")
     monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: next(loads))
-    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("clear") or True)
+    monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("clear") or next(clear))
     monkeypatch.setattr(gpu_run.subprocess, "Popen", lambda *args, **kwargs: events.append("start"))
     monkeypatch.setattr(gpu_run, "_run_capped", lambda *args, **kwargs: 0)
 
     def stop(patterns):
+        nonlocal held
         assert patterns == ["predecessor"]
+        held = False
         events.append("stop")
         return [101]
 
     def launch(command, *args, **kwargs):
         return gpu_run.main(command[2:])
 
+    before_retry = {
+        "load": [], "quiet": [], "lease": ["stop", "lease"], "lease_load": ["stop", "lease", "clear"],
+    }[defer_at]
+
     def pause(seconds):
-        assert seconds == delay
-        assert events == []
+        assert seconds == (30 if defer_at in ("quiet", "lease") else pc_state.SAMPLE_INTERVAL)
+        assert events == before_retry
+        if before_retry:
+            assert row["stopped"] == [101]
         events.append("retry")
         dev_quiet_mode.POLICY.unlink(missing_ok=True)
 
@@ -371,10 +393,10 @@ def test_gpu_batch_stops_predecessor_only_after_admission(monkeypatch, tmp_path,
     monkeypatch.setattr(batch, "run_command", launch)
     monkeypatch.setattr(batch.time, "sleep", pause)
     step = {"name": "gpu", "gpu": True, "stop_first": ["predecessor"]}
-    row = {}
     assert batch._run_step(step, ["unused"], tmp_path, tmp_path / "log", 0.3, tmp_path,
                            tmp_path / "receipt.json", {"owner": {}}, row, lambda: None) == 0
-    assert events == ["retry", "lease", "clear", "stop", "start"]
+    after_retry = [] if before_retry else ["stop"]
+    assert events == [*before_retry, "retry", *after_retry, "lease", "clear", "start"]
     assert row == {"stopped": [101]}
     assert not list(tmp_path.glob("receipt.*"))
 

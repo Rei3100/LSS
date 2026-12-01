@@ -31,7 +31,7 @@ BelowNormal priority and the shared CPU parallelism limit. The CPU `duty` defaul
 suspend/resume cap. GPU steps may declare additional resources with a comma-separated `needs` string.
 Every step starts only while the PC has memory headroom (`gpu_run.wait_for_memory`). `stop_first` stops
 matching processes and their children before the step starts, excluding this runner and its launcher chain.
-For GPU steps the stop runs after admission and lease acquisition.
+For GPU steps the stop runs after initial admission and before waiting for the lease.
 """
 from __future__ import annotations
 
@@ -310,6 +310,8 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
                 return rc
             marker.unlink()
             deferred = True
+            if "stopped" in result:
+                row["stopped"] = result["stopped"]
             row["deferred"] = result["reason"]
             receipt["status"] = "deferred"
             save()

@@ -363,14 +363,15 @@ def main(argv=None) -> int:
         return _run_reserved(args, command, storage.child_env())
 
 
-def _check_quiet_mode(args):
+def _check_quiet_mode(args, **details):
     from dev_quiet_mode import GPUDeferred, require_gpu_allowed
 
     try:
         require_gpu_allowed()
     except GPUDeferred as exc:
         print(str(exc), file=sys.stderr)
-        details = {} if exc.retry_seconds is None else {"retry_seconds": exc.retry_seconds}
+        if exc.retry_seconds is not None:
+            details["retry_seconds"] = exc.retry_seconds
         return _deferred(args, str(exc), **details)
 
 
@@ -388,6 +389,12 @@ def _run_reserved(args, command, environment) -> int:
 
     needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *getattr(args, "needs", ()))))
     reported_wait = False
+    stop_request = getattr(args, "stop_request", None)
+    stop_details = {}
+    if stop_request is not None:
+        request = json.loads(stop_request.read_text(encoding="utf-8"))
+        if "stopped" in request:
+            stop_details["stopped"] = request["stopped"]
 
     def on_wait():
         nonlocal reported_wait
@@ -401,14 +408,21 @@ def _run_reserved(args, command, environment) -> int:
     while True:
         wait_for_memory(args.purpose, log=report)
         if pc_state.check(needs, report=report):
-            return _deferred(args, "sustained owner load on requested resources")
+            return _deferred(args, "sustained owner load on requested resources", **stop_details)
+        if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
+            return deferred
         command, environment_for_child = dev_launch.prepare(command, environment)
+        if stop_request is not None and "stopped" not in stop_details:
+            from scripts.batch import stop_matching
+
+            stop_details["stopped"] = stop_matching(request["patterns"])
+            pc_state.write_state(stop_request, stop_details)
         with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
             commit, ram = memory_headroom()
+            if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
+                return deferred
             if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB or not pc_state.clear_now(needs):
                 continue
-            if (deferred := _check_quiet_mode(args)) is not None:
-                return deferred
             return _run_with_lease(args, command, environment_for_child)
 
 
@@ -425,12 +439,6 @@ def _run_with_lease(args, command, environment):
         HOLDER.write_text(json.dumps(holder, ensure_ascii=False), encoding="utf-8")
         owned = None
         try:
-            stop_request = getattr(args, "stop_request", None)
-            if stop_request is not None:
-                from scripts.batch import stop_matching
-
-                request = json.loads(stop_request.read_text(encoding="utf-8"))
-                pc_state.write_state(stop_request, {"stopped": stop_matching(request["patterns"])})
             if args.in_process:
                 if os.name == "nt":
                     from scripts.strata_process_job import in_process_job
