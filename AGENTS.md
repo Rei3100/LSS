@@ -20,7 +20,7 @@ One local Windows application in which the owner can do every audio-related acti
 ## 3. Wanted sound from finished media
 
 - Finished-video BGM extraction and its evaluation use the finished 2ch stereo mix. The extraction route excludes surround channels, M&E and centre-channel extraction.
-- A single episode and occurrence must work independently of repetition and official references. Preserve wanted singing and choir. Released music is an identity and redundancy decision.
+- A single episode and occurrence must work independently of repetition and official references. Preserve wanted singing and choir. Released music is an identity and redundancy decision (`docs/PRODUCT.md` §5).
 - A matching fragment supports only its own verified span. Reserve EXACT for a verified whole span and preserve unknown wanted material.
 - In normal use the product chooses and runs the extraction route autonomously, including offline operation with installed models.
 - Give a cue a song-like provisional title in the manner of the work's official titles, using the observed scene and the music. Keep observation apart from inference. Sound alone never invents a scene event. A verified official title takes precedence and a revision applies to all occurrences of the same musical identity.

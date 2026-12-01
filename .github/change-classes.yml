@@ -27,6 +27,8 @@
       "AGENTS.md",
       "ARCHITECTURE.md",
       "docs/PRODUCT.md",
+      "docs/DOCS_MANIFEST.json",
+      "scripts/deploy_local.ps1",
       "docs/scripts/*",
       "gates/*",
       "tests/gates/*",

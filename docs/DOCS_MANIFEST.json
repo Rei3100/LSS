@@ -6,7 +6,7 @@
     {
       "path": "AGENTS.md",
       "class": "entrypoint",
-      "sha256": "94655f98617131c2df5da3b60327f62e8c5d47f9d9c004c5d3503af278fa3343"
+      "sha256": "dff75db37db77f5089a8a3af28e148fdf16a86af7bc4447b9c341ff4ccc6a692"
     },
     {
       "path": "ARCHITECTURE.md",
@@ -16,7 +16,7 @@
     {
       "path": "docs/PRODUCT.md",
       "class": "product_contract",
-      "sha256": "5684622b3d728d6b755c7a5e554bdd321b6c4fbb5396bb4df6a540f0bc1c8bc7"
+      "sha256": "0cb3c4de77234d55479f438955053c24a6b828e9dd9fc814e42751bff27cd44f"
     },
     {
       "path": "docs/scripts/check_docs.ps1",

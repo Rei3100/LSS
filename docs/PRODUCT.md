@@ -57,3 +57,12 @@ Value and reach are 1–5 judgements (value = time saved or new activity enabled
 Owner intent (stated): all audio activities in one application; replace the current tools; enable activities the owner avoids because they are tedious; any input accepted; music understood as relations; listening versions created; the original purpose of extracting music from finished video kept; artwork quality taken seriously; listening and work time separated; quality, speed, lightness and UI pursued together; decisions delegable with visible reasons; results improve later but never change silently; unresolved parts shown honestly; the owner's preferences never become other users' defaults.
 
 Developer hypotheses (to be measured): the technology choices in the table, the value × reach scores, and the delivery order.
+
+## 5. Released music in extraction
+
+- What decides extraction is whether the wanted recording is already available as the same clean recording, not whether it has vocals, played in an opening or ending, or has a soundtrack-like title.
+- A program usage made only of a released recording is that recording, however the program edited it: a section, shortened, cut and rejoined, looped, faded or reordered. The product identifies it, records which parts of the release were used, and reports it as released and not extracted.
+- Material the release does not contain keeps its extraction value: program-only intros, outros and bridges, partial replacements, altered mixes, versions with a part muted or added, reprises, vocal variants, alternate performances, layered unreleased cues and any unresolved region.
+- A shared motif with a changed arrangement is related, not the same recording. A partial match is a fact about its own span only.
+- Two pieces sounding at once, or a crossfade or medley from one into another, are two musical identities, never one cue.
+- Repetition within a program fixes a cue's extent and where to extract it from; it is not evidence that the recording is wanted music.
