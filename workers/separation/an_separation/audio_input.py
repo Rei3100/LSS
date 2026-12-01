@@ -22,7 +22,9 @@ ALTERNATE_DISPOSITIONS = ("comment", "descriptions", "visual_impaired", "hearing
 ALTERNATE_TITLE = re.compile(
     r"(?<![a-z0-9])(?:m\s*(?:[&+/]|and)\s*e|(?:music|m)\s*(?:and|&|\+)\s*(?:sound\s+)?(?:effects|s?fx)|"
     r"commentary|(?:audio|video|descriptive)\s+descriptions?|descriptive audio|karaoke|"
-    r"clean effects|isolated (?:score|music))(?![a-z0-9])|解説|副音声|コメンタリー|カラオケ",
+    r"clean effects|isolated (?:score|music)|(?:minus|no|without)\s+(?:dialog(?:ue)?|vocals?|voices?)|"
+    r"dialog(?:ue)?[\s-]*free|(?:music|effects|score|dialog(?:ue)?)\s+only|instrumental|stems?)(?![a-z0-9])|"
+    r"解説|副音声|コメンタリー|カラオケ|台詞なし|セリフなし|音楽のみ|効果音のみ",
     re.IGNORECASE,
 )
 
@@ -45,15 +47,16 @@ def _probe_streams(source: Path, checkpoint) -> list[dict]:
     return streams
 
 
+# The whole title must name the finished mix; only a channel or language note may follow.
 FINISHED_MIX_TITLE = re.compile(
-    r"(?<![a-z0-9])(?:final|main|full|complete|original|broadcast)\s+(?:stereo\s+)?mix(?![a-z0-9])|"
-    r"主音声|本編|完成版",
+    r"\s*(?:(?:final|main|full|complete|original|broadcast)\s+(?:stereo\s+)?mix|主音声|本編|完成版)"
+    r"(?:\s*[-(\[]?\s*(?:stereo|2\.0|2ch|[a-z]{2,3}|日本語|英語)\s*[)\]]?)?\s*",
     re.IGNORECASE,
 )
 
 
 def _names_finished_mix(stream: dict) -> bool:
-    return any(FINISHED_MIX_TITLE.search(unicodedata.normalize("NFKC", value))
+    return any(FINISHED_MIX_TITLE.fullmatch(unicodedata.normalize("NFKC", value))
                for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
 
 
@@ -63,7 +66,6 @@ def _select_audio_stream(streams: list[dict]) -> int:
                 for stream in streams)
     channels = (1, 2) if not video and len(audio) == 1 else (2,)
     candidates = []
-    defaults = []
     for index, stream in enumerate(audio):
         disposition = stream.get("disposition", {})
         titles = (value for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
@@ -72,16 +74,13 @@ def _select_audio_stream(streams: list[dict]) -> int:
                 or any(ALTERNATE_TITLE.search(unicodedata.normalize("NFKC", title)) for title in titles)):
             continue
         candidates.append(index)
-        if disposition.get("default"):
-            defaults.append(index)
     if len(candidates) == 1:
         return candidates[0]
     # A title naming the finished mix outranks the player's default flag.
     named = [index for index in candidates if _names_finished_mix(audio[index])]
     if len(named) == 1:
         return named[0]
-    if len(defaults) == 1 and not named:
-        return defaults[0]
+    # The default flag is a playback preference, not evidence of the finished mix.
     raise InputHeld("ambiguous_stereo_mix" if candidates else "no_eligible_stereo_mix")
 
 
