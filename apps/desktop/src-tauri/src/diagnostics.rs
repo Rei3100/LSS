@@ -78,13 +78,9 @@ impl Log {
             .open(self.dir.join("writer.lock"))
     }
 
-    fn write(&self, event: &str, detail: &str, panic: bool) -> io::Result<()> {
+    fn write(&self, event: &str, detail: &str) -> io::Result<()> {
         let lock = self.lock()?;
-        if panic {
-            lock.try_lock().map_err(io::Error::from)?;
-        } else {
-            lock.lock()?;
-        }
+        lock.try_lock().map_err(io::Error::from)?;
         let detail = self.redact(detail).chars().take(8192).collect::<String>();
         let mut line = serde_json::to_vec(&json!({
             "unixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
@@ -151,7 +147,7 @@ pub fn init(state: &Path, diagnostic: bool) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Some(log) = LOG.get() {
-            let _ = log.write("panic", &info.to_string(), true);
+            let _ = log.write("panic", &info.to_string());
         }
         previous(info);
     }));
@@ -167,7 +163,7 @@ pub fn init(state: &Path, diagnostic: bool) {
 
 pub fn record(event: &str, detail: &str) {
     if let Some(log) = LOG.get() {
-        let _ = log.write(event, detail, false);
+        let _ = log.write(event, detail);
     }
 }
 
@@ -321,16 +317,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_returns_while_another_writer_holds_the_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().to_owned();
+        let log = Log {
+            dir: state.join("logs"),
+            diagnostic: false,
+            home: None,
+        };
+        let lock = log.lock().unwrap();
+        lock.lock().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        let startup = std::thread::spawn(move || {
+            init(&state, false);
+            let _ = done.send(());
+        });
+        let completed = result.recv_timeout(std::time::Duration::from_secs(5));
+        let wrote_while_locked = log.path(0).exists();
+        drop(lock);
+        startup.join().unwrap();
+        completed.expect("startup blocked on writer.lock");
+        assert!(!wrote_while_locked);
+    }
+
+    #[test]
     fn rotates_redacts_and_exports_only_the_recent_json_lines() {
         let temp = tempfile::tempdir().unwrap();
         let log = Log {
             dir: temp.path().join("logs"),
             diagnostic: true,
-            home: Some(["C:", "Users", "Example"].join("\\").into()),
+            home: Some(["C:", "Users", "Example"].join("\\")),
         };
         let detail = format!("{}/audio.flac {}", ["C:", "Users", "Example"].join("/"), "x".repeat(2400));
         for _ in 0..500 {
-            log.write("test", &detail, false).unwrap();
+            log.write("test", &detail).unwrap();
         }
         assert!(log.path(FILES - 1).is_file());
         assert!(!log.path(FILES).exists());

@@ -84,6 +84,73 @@ function Remove-DeploymentEntry($item, [string]$base) {
     }
 }
 
+function Read-WorkerOverride([EnvironmentVariableTarget]$scope) {
+    [Environment]::GetEnvironmentVariable('AN_WORKER_PYTHON', $scope)
+}
+
+function Read-CatalogueWorker {
+    $state = $env:AN_STATE_DIR
+    if (-not $state) { $state = Join-Path $env:APPDATA 'local.audio-next' }
+    if ($state -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid application state path' }
+    $database = Join-Path $state 'catalogue.sqlite3'
+    Assert-LocalPath $database
+    try {
+        $item = Get-Item -LiteralPath $database -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return
+    }
+    if ($item.PSIsContainer) { throw 'Invalid catalogue file' }
+    $query = @"
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+uri = Path(sys.argv[1]).as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True, timeout=1) as db:
+    row = db.execute("SELECT value FROM setting WHERE key = 'AN_WORKER_PYTHON'").fetchone()
+    value = None if row is None else row[0]
+    if row is not None and not isinstance(value, str):
+        raise ValueError("Invalid worker setting")
+    print(json.dumps({"path": value if value and value.strip() else None}))
+"@
+    $value = $query | & python -I -B - $database 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $value) { throw 'Could not read catalogue worker setting' }
+    (ConvertFrom-Json -InputObject $value -ErrorAction Stop).path
+}
+
+function Get-ConfiguredWorkers([string]$runtime) {
+    $prefix = [IO.Path]::GetFullPath($runtime).TrimEnd('\') + '\'
+    $overrides = foreach ($scope in 'Process', 'User', 'Machine') {
+        try {
+            Read-WorkerOverride $scope
+        } catch {
+            throw "Could not read AN_WORKER_PYTHON in $scope scope"
+        }
+    }
+    try {
+        $overrides = @($overrides) + @(Read-CatalogueWorker)
+    } catch {
+        throw 'Could not read the worker setting from the application catalogue'
+    }
+    foreach ($path in $overrides) {
+        if (-not $path) { continue }
+        if ($path -notmatch '^[A-Za-z]:[\\/]') { throw 'Configured worker path is not absolute and local' }
+        $full = [IO.Path]::GetFullPath($path)
+        if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Configured worker path is outside runtime'
+        }
+        $name = $full.Substring($prefix.Length).Split('\')[0]
+        if ($name -notmatch '^worker-[0-9a-f]{12}$') { throw 'Could not identify the configured worker under runtime' }
+        try {
+            Assert-LocalPath $full
+        } catch {
+            throw 'Could not verify the configured worker path under runtime'
+        }
+        $name
+    }
+}
+
 function Remove-OldDeployment([string]$root, [string]$current, [string]$previous, [int]$keepCount) {
     $releases = Join-Path $root 'releases'
     $runtime = Join-Path $root 'runtime'
@@ -119,7 +186,12 @@ function Remove-OldDeployment([string]$root, [string]$current, [string]$previous
         }
     }
     if (-not (Test-Path -LiteralPath $runtime)) { return }
-    $workers = @($activeWorker)
+    try {
+        $workers = @($activeWorker) + @(Get-ConfiguredWorkers $runtime)
+    } catch {
+        Write-Warning "Keeping all worker runtimes: $_"
+        return
+    }
     foreach ($item in $retained) {
         if (Test-ReparsePoint $item) {
             Write-Warning "Keeping worker runtimes because a retained release is a link: $($item.FullName)"

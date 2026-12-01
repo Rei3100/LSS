@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -67,6 +68,61 @@ def test_sweep_only_deletes_expired_allowlisted_directories(tmp_path, monkeypatc
     assert not retired.exists() and registered.exists()
 
 
+@pytest.mark.parametrize("git_marker", ["file", "directory"])
+def test_sweep_keeps_nested_git_metadata(tmp_path, monkeypatch, git_marker):
+    candidate = tmp_path / "temp/pytest-of-example"
+    marker = candidate / "nested/.git"
+    marker.parent.mkdir(parents=True)
+    if git_marker == "file":
+        marker.touch()
+    else:
+        marker.mkdir()
+    monkeypatch.setattr(storage_sweep, "running_tools", lambda: [])
+    rows = {row["path"]: row for row in storage_sweep.inventory(
+        root=tmp_path, now=2_000_000_000, apply=True)}
+    assert rows[str(candidate)]["status"] == "kept"
+    assert marker.exists()
+
+
+def test_sweep_keeps_registered_worktree_and_parent(tmp_path, monkeypatch):
+    top = tmp_path / "env-build/retired-worktrees"
+    direct, parent = top / "wt-direct", top / "wt-parent"
+    nested = parent / "nested"
+    nested.mkdir(parents=True)
+    direct.mkdir()
+    common = tmp_path / "main checkout/.git"
+
+    def read_git(command, **kwargs):
+        args = command[3:]
+        if args == ["rev-parse", "--path-format=absolute", "--git-common-dir"]:
+            return SimpleNamespace(stdout=os.fsencode(common) + b"\n")
+        assert args == ["--git-dir", str(common), "worktree", "list", "--porcelain", "-z"]
+        return SimpleNamespace(stdout=b"".join(
+            b"worktree " + os.fsencode(path) + b"\0HEAD 1234\0\0" for path in (direct, nested)
+        ))
+
+    monkeypatch.setattr(storage_sweep.subprocess, "run", read_git)
+    monkeypatch.setattr(storage_sweep, "running_tools", lambda: [])
+    rows = {row["path"]: row for row in storage_sweep.inventory(
+        root=tmp_path, now=2_000_000_000, apply=True)}
+    assert rows[str(direct)]["status"] == rows[str(parent)]["status"] == "kept"
+    assert direct.is_dir() and nested.is_dir()
+
+
+def test_sweep_rechecks_running_tools_before_each_deletion(tmp_path, monkeypatch):
+    base = tmp_path / "cargo-target/debug/incremental"
+    first, second = base / "first", base / "second"
+    first.mkdir(parents=True)
+    second.mkdir()
+    processes = iter(([], [], ["cargo.exe"]))
+    monkeypatch.setattr(storage_sweep, "running_tools", lambda: next(processes))
+    rows = {row["path"]: row for row in storage_sweep.inventory(
+        root=tmp_path, now=2_000_000_000, apply=True)}
+    assert rows[str(first)]["status"] == "deleted"
+    assert rows[str(second)]["status"] == "active"
+    assert not first.exists() and second.is_dir()
+
+
 def test_volume_warning_order_and_threshold(monkeypatch):
     c_drive, d_drive = "C:" + "/", chr(68) + ":/"
     free = {c_drive: 29 * 10**9, d_drive: 50 * 10**9}
@@ -84,9 +140,11 @@ def test_deploy_retention_preserves_previous_live_workers_models_and_link_target
     env = dict(os.environ, TEST_DEPLOY=str(root),
                TEST_RETENTION=str(Path(__file__).resolve().parents[1] / "scripts/deploy_retention.ps1"))
     script = r'''
+$env:AN_STATE_DIR = Join-Path $env:TEST_DEPLOY 'test-state'
 $ErrorActionPreference = 'Stop'
 . $env:TEST_RETENTION
 $root = $env:TEST_DEPLOY
+function Read-WorkerOverride {}
 function Get-DeploymentProcesses {
     [pscustomobject]@{ Name = 'audio-next.exe'; ExecutablePath = (Join-Path $root 'releases\3333333\audio-next.exe'); CommandLine = '' }
 }
@@ -107,7 +165,8 @@ Set-Content -LiteralPath (Join-Path $root 'releases\3333333\worker-runtime.txt')
 Remove-OldDeployment $root '1111111' '2222222' 2
 '''
     result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=env, capture_output=True, timeout=30)
+                            env=env, capture_output=True, timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert b"Keeping active release" in result.stdout
     assert {path.name for path in (root / "releases").iterdir()} == {"1111111", "2222222", "3333333"}
@@ -116,6 +175,82 @@ Remove-OldDeployment $root '1111111' '2222222' 2
     }
     assert (root / "models").is_dir()
     assert (tmp_path / "external" / "retain").read_text().strip() == "untouched"
+
+
+@pytest.mark.parametrize(("source", "reason"), [
+    ("Process", None),
+    ("User", None),
+    ("Machine", None),
+    ("catalogue", None),
+    ("default-catalogue", None),
+    ("external", b"outside runtime"),
+    ("external-catalogue", b"outside runtime"),
+    ("unreadable-scope", b"Could not read AN_WORKER_PYTHON in User scope"),
+    ("unreadable-catalogue", b"Could not read the worker setting from the application catalogue"),
+])
+def test_deploy_retention_checks_worker_overrides(tmp_path, source, reason):
+    shell = shutil.which("powershell") if os.name == "nt" else None
+    if not shell:
+        pytest.skip("requires Windows PowerShell")
+    root = tmp_path / "deployment with spaces"
+    (root / "releases/1111111").mkdir(parents=True)
+    runtime = root / "runtime"
+    configured, unused = (runtime / f"worker-{digit * 12}" for digit in "12")
+    configured.mkdir(parents=True)
+    unused.mkdir()
+    worker = configured / "python.exe"
+    worker.touch()
+    external = runtime.with_name("runtime-other") / "python.exe"
+    appdata = tmp_path / "appdata"
+    state = appdata / "local.audio-next" if source == "default-catalogue" else tmp_path / "state"
+    if source.endswith("catalogue"):
+        state.mkdir(parents=True)
+        database = state / "catalogue.sqlite3"
+        if source == "unreadable-catalogue":
+            database.write_bytes(b"not a database")
+        else:
+            db = sqlite3.connect(database)
+            try:
+                with db:
+                    db.execute("CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    db.execute("INSERT INTO setting VALUES (?, ?)", (
+                        "AN_WORKER_PYTHON", str(external if source == "external-catalogue" else worker),
+                    ))
+            finally:
+                db.close()
+    env = dict(os.environ, TEST_DEPLOY=str(root), TEST_SOURCE=source, TEST_WORKER=str(worker),
+               TEST_RETENTION=str(Path(__file__).resolve().parents[1] / "scripts/deploy_retention.ps1"),
+               AN_STATE_DIR="" if source == "default-catalogue" else str(state), APPDATA=str(appdata))
+    env.pop("AN_WORKER_PYTHON", None)
+    if source == "Process":
+        env["AN_WORKER_PYTHON"] = str(worker)
+    if source == "external":
+        env["AN_WORKER_PYTHON"] = str(external)
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. $env:TEST_RETENTION
+function Get-DeploymentProcesses {}
+function Read-WorkerOverride([EnvironmentVariableTarget]$scope) {
+    if ($scope -eq 'Process') {
+        [Environment]::GetEnvironmentVariable('AN_WORKER_PYTHON', $scope)
+    } elseif ($scope -eq $env:TEST_SOURCE) {
+        $env:TEST_WORKER
+    } elseif ($scope -eq 'User' -and $env:TEST_SOURCE -eq 'unreadable-scope') {
+        throw 'Test read failure'
+    }
+}
+Remove-OldDeployment $env:TEST_DEPLOY '1111111' '' 1
+"""
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
+                            env=env, capture_output=True, timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert worker.is_file()
+    if reason is None:
+        assert not unused.exists(), result.stdout.decode(errors="replace")
+    else:
+        assert unused.is_dir()
+        assert reason in result.stdout
 
 
 def test_inventory_does_not_follow_links(tmp_path):

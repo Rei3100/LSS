@@ -33,17 +33,46 @@ def real_directory(path):
 
 def measure(path):
     info = path.lstat()
+    has_git = path.name.casefold() == ".git"
     if linked(info):
-        return 0, info.st_mtime, True
+        return 0, info.st_mtime, True, has_git
     if not stat.S_ISDIR(info.st_mode):
-        return info.st_size, info.st_mtime, False
+        return info.st_size, info.st_mtime, False, has_git
     size, newest, has_link = 0, info.st_mtime, False
     for child in path.iterdir():
-        count, modified, child_link = measure(child)
+        count, modified, child_link, child_git = measure(child)
         size += count
         newest = max(newest, modified)
         has_link |= child_link
-    return size, newest, has_link
+        has_git |= child_git
+    return size, newest, has_link, has_git
+
+
+def registered_worktrees():
+    repo = Path(__file__).resolve().parent.parent
+    env = os.environ.copy()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(name, None)
+
+    def read_git(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, check=True,
+            timeout=30, env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        ).stdout
+
+    common = os.fsdecode(read_git("rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\r\n"))
+    if not Path(common).is_absolute():
+        raise ValueError("Git did not return an absolute common directory")
+    fields = read_git("--git-dir", common, "worktree", "list", "--porcelain", "-z").split(b"\0")
+    paths = [Path(os.fsdecode(field[len(b"worktree "):])) for field in fields if field.startswith(b"worktree ")]
+    if not paths or any(not path.is_absolute() for path in paths):
+        raise ValueError("Git did not return absolute worktree paths")
+    protected = set()
+    for path in paths:
+        resolved = path.resolve()
+        protected.update((path, *path.parents, resolved, *resolved.parents))
+    return protected
 
 
 def running_tools():
@@ -79,6 +108,11 @@ def inventory(*, root=None, now=None, apply=False):
         raise ValueError("The sweep is limited to drive D:")
     if ".." in root.parts or not root.is_absolute():
         raise ValueError("Expected an absolute storage root")
+    try:
+        protected = registered_worktrees()
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        yield {"path": str(root), "status": "error", "error": "Could not check registered Git worktrees"}
+        return
     tools = []
     if apply:
         try:
@@ -100,24 +134,30 @@ def inventory(*, root=None, now=None, apply=False):
                 if "pattern" in rule and not re.fullmatch(rule["pattern"], path.name):
                     continue
                 try:
-                    size, newest, has_link = measure(path)
+                    size, newest, has_link, has_git = measure(path)
                     age = max(0, (now - newest) / 86400)
                     eligible = (rule.get("days") is not None and age >= rule["days"]
-                                and not has_link and real_directory(path)
-                                and not (path / ".git").exists())
+                                and not has_link and not has_git and real_directory(path)
+                                and path.resolve() not in protected)
                     status = "would_delete" if eligible else "kept"
                     if eligible and apply and tools:
                         status = "active"
                     elif eligible and apply:
                         # Recheck the candidate and its ancestors before removing it.
-                        if real_directory(path) and measure(path) == (size, newest, False):
+                        if (not real_directory(path)
+                                or path.resolve() in registered_worktrees()
+                                or measure(path) != (size, newest, False, False)):
+                            status = "changed"
+                        elif running_tools():
+                            status = "active"
+                        elif not real_directory(path):
+                            status = "changed"
+                        else:
                             shutil.rmtree(path)
                             status = "deleted"
-                        else:
-                            status = "changed"
                     yield {"path": str(path), "bytes": size, "age_days": round(age, 2),
                            "contains_link": has_link, "status": status}
-                except OSError as exc:
+                except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
                     yield {"path": str(path), "status": "error", "error": str(exc)}
         except OSError as exc:
             yield {"path": str(parent), "status": "error", "error": str(exc)}
