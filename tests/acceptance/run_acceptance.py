@@ -659,10 +659,14 @@ def deployed_bundle_identity(executable):
         import deploy_gated as gate
     finally:
         sys.path.pop(0)
-    identity = gate.bundle_id(gate.load(gate.file_at(gate.root_path(release), marker.name)))
-    if executable.name != "audio-next.exe" or release.name != identity or release.parent.name != "releases":
+    bundle = gate.load(gate.file_at(gate.root_path(release), marker.name))
+    identity = gate.bundle_id(bundle)
+    # Verify with the layout the bundle was frozen with, read from its source commit, not this checkout's file.
+    gate.check_layout_blob(bundle, gate.source_layout_blob(ROOT, bundle["source_commit"]))
+    layout = gate.layout_at(ROOT, bundle["deploy_layout_blob"])
+    if executable.name != layout["executable"] or release.name != identity or release.parent.name != "releases":
         raise ValueError("Acceptance bundle must use the deployed directory layout")
-    gate.verify_release(release.parent.parent, identity)
+    gate.verify_release(release.parent.parent, identity, layout=layout)
     return identity
 
 
