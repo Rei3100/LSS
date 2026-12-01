@@ -107,6 +107,7 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
             {"Name": f"pid_{pid}_adapter", "DedicatedUsage": ram, "SharedUsage": 0}
             for pid, ram in [(102, 8 * gib), (104, 2 * gib), (105, gib)]
         ],
+        "adapter_memory": [{"Name": "adapter", "DedicatedUsage": 11 * gib}],
         "system": [{"TotalVisibleMemorySize": 16 * gib // 1024}],
         "disks": [{"Name": "_Total", "DiskReadBytesPersec": reads, "DiskWriteBytesPersec": 0}],
     }
@@ -771,11 +772,33 @@ def test_shared_dedicated_memory_is_capped_at_the_adapter_usage():
     adapters = [{"Name": "luid_a_phys_0", "DedicatedUsage": 3 * gib}]
     # Two owner processes report the same 4 GiB shared allocation; the adapter holds only 3 GiB.
     assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True, adapters=adapters) == (3.0, False)
-    # Without the adapter reading the per-process total is only an upper bound: incomplete.
-    assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True) == (8.0, True)
+    # Without the adapter reading the per-process total is only an upper bound: unknown, incomplete.
+    assert pc_state.gpu_load(rows, {10: {}, 11: {}}, memory=True) == (None, True)
     # Development's own dedicated memory on the adapter is not the owner's.
     shared = [{"Name": "pid_10_luid_a_phys_0", "DedicatedUsage": 4.25 * gib},
               {"Name": "pid_11_luid_a_phys_0", "DedicatedUsage": 4.25 * gib},
               {"Name": "pid_20_luid_a_phys_0", "DedicatedUsage": 7.75 * gib}]
     adapter = [{"Name": "luid_a_phys_0", "DedicatedUsage": 12 * gib}]
     assert pc_state.gpu_load(shared, {10: {}, 11: {}}, memory=True, adapters=adapter) == (4.25, False)
+    # An unreadable development row leaves the owner's share unknown as well.
+    unread = [*shared[:2], {"Name": "pid_20_luid_a_phys_0"}]
+    assert pc_state.gpu_load(unread, {10: {}, 11: {}}, memory=True, adapters=adapter) == (None, True)
+
+
+def test_an_unknown_gpu_memory_reading_does_not_defer(monkeypatch):
+    gib = 1024 ** 3
+    readings = []
+
+    def sample(*args, **kwargs):
+        load = pc_state.Load()
+        load.update({"gpu": 0.0, "gpu-memory": None})
+        load.incomplete = {"gpu-memory"}
+        readings.append(load)
+        return load
+
+    monkeypatch.setattr(pc_state, "sample_load", sample)
+    monkeypatch.setattr(pc_state, "saved_observation", lambda: {})
+    monkeypatch.setattr(pc_state, "publish_observation", lambda current: None)
+    assert pc_state.check(pc_state.GPU_NEEDS, report=lambda line: None) == 0
+    monkeypatch.setattr(pc_state, "observe_load", sample)
+    assert pc_state.clear_now(pc_state.GPU_NEEDS)

@@ -353,13 +353,15 @@ def gpu_load(instances, owner, *, memory, adapters=None):
 
     Per-process dedicated memory includes allocations shared between processes, so the sum can count
     one allocation several times. An adapter's owner memory is therefore at most what the adapter
-    holds beyond development's dedicated memory; without the adapter reading it is only an upper bound
-    and reported as incomplete. Shared GPU memory is system memory and is not GPU memory load.
+    holds beyond development's dedicated memory. Without the adapter reading, or with a development
+    row unreadable, the sum is only an upper bound: that adapter's owner memory is unknown, never a
+    reason to defer, and the reading is incomplete. Shared GPU memory is system memory, not GPU memory.
     """
     if instances is None:
         return None, False
     totals = defaultdict(int)
     development = defaultdict(int)
+    unreadable = set()
     incomplete = False
     field = "DedicatedUsage" if memory else "UtilizationPercentage"
     for row in instances:
@@ -368,7 +370,9 @@ def gpu_load(instances, owner, *, memory, adapters=None):
             continue
         value = row.get(field)
         if int(match[1]) not in owner:
-            if memory and value is not None:
+            if memory and value is None:
+                unreadable.add(match[2])
+            elif memory:
                 development[match[2]] += value
             continue
         if value is None:
@@ -377,10 +381,13 @@ def gpu_load(instances, owner, *, memory, adapters=None):
             totals[match[2]] += value
     if memory:
         used = {row["Name"]: row["DedicatedUsage"] for row in adapters or [] if row.get("DedicatedUsage") is not None}
-        if set(totals) - set(used):
+        unknown = {adapter for adapter in totals if adapter not in used or adapter in unreadable}
+        if unknown:
             incomplete = True
-        totals = {adapter: min(total, max(0, used[adapter] - development[adapter])) if adapter in used else total
-                  for adapter, total in totals.items()}
+        totals = {adapter: min(total, max(0, used[adapter] - development[adapter]))
+                  for adapter, total in totals.items() if adapter not in unknown}
+        if unknown and not totals:
+            return None, incomplete
     # Parallel engines do not share a 100% budget.
     peak = max(totals.values(), default=0)
     return (peak / GIB if memory else min(100, peak)), incomplete
