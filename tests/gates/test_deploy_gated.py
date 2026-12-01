@@ -247,7 +247,67 @@ def test_retention_does_not_follow_pending_directory_link(candidate, tmp_path, c
     assert run(candidate) == 0
     assert "reparse point" in json.loads(capsys.readouterr().out)["retention_warning"]
     assert sentinel.read_bytes() == b"outside deployment"
+    assert os.path.lexists(pending)
     assert not stale.exists()
+
+
+def test_deploy_cleans_pending_before_copy(candidate, monkeypatch):
+    root = candidate[2]
+    pending = [root / parent / ".pending-interrupted" for parent in ("releases", "models")]
+    for path in pending:
+        path.mkdir(parents=True)
+        (path / "partial").write_bytes(b"partial copy")
+
+    assert run(candidate, "--check-only") == 0
+    assert all(path.is_dir() for path in pending)
+
+    def copy_fails(*args, **kwargs):
+        assert all(not path.exists() for path in pending)
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(gate, "copy_artifacts", copy_fails)
+    assert run(candidate) == 1
+    assert gate.current(root) is None
+
+
+@pytest.mark.parametrize("executable", ["audio-next.exe", f"runtime/{WORKER}/python.exe"])
+def test_deploy_retains_running_release_until_next_deploy(
+        candidate, tmp_path, monkeypatch, capsys, executable):
+    assert run(candidate) == 0
+    root = candidate[2]
+    first = root / "releases" / gate.current(root)
+    before = {name: gate.sha(path) for name, path in gate.tree_files(first, shared=True)}
+    running = [first / executable]
+    monkeypatch.setattr(gate, "running_executables", lambda: running)
+    second, _ = next_candidate(candidate, tmp_path, "second")
+    assert run(second) == 0
+    third, _ = next_candidate(candidate, tmp_path, "third")
+    capsys.readouterr()
+    assert run(third) == 0
+    assert "Retained running release" in json.loads(capsys.readouterr().out)["retention_warning"]
+    assert {name: gate.sha(path) for name, path in gate.tree_files(first, shared=True)} == before
+    running.clear()
+    fourth, _ = next_candidate(candidate, tmp_path, "fourth")
+    assert run(fourth) == 0
+    assert not first.exists()
+
+
+@pytest.mark.parametrize("options", [(), ("--check-only",)])
+def test_recover_requires_failed_current_verification(candidate, tmp_path, capsys, options):
+    root = candidate[2]
+    assert run(candidate, "--recover", *options) == 1
+    assert gate.current(root) is None
+    assert run(candidate) == 0
+    first = gate.current(root)
+    release = root / "releases" / first
+    before = {name: gate.sha(path) for name, path in gate.tree_files(release, shared=True)}
+    second, _ = next_candidate(candidate, tmp_path, "second")
+    capsys.readouterr()
+    assert run(second, "--recover", *options) == 1
+    assert "use normal deployment" in json.loads(capsys.readouterr().out)["reason"]
+    assert gate.current(root) == first
+    assert {name: gate.sha(path) for name, path in gate.tree_files(release, shared=True)} == before
+    assert run(second, *options) == 0
 
 
 def test_recover_replaces_corrupt_current_and_repairs_shared_model(candidate, tmp_path, capsys):

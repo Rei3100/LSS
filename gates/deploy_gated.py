@@ -331,6 +331,17 @@ def check_previous(root, rollback, installation):
         verify_release(root, rollback, approval["source_commit"])
 
 
+def check_recovery(root, installation):
+    identity = current(root)
+    require(identity is not None, "No current release to recover; use normal deployment")
+    approval = approved(installation, identity)
+    try:
+        verify_release(root, identity, approval["source_commit"])
+    except ERRORS:
+        return
+    raise ValueError("Current release passed verification; use normal deployment")
+
+
 def preserve_verified_release(root, identity):
     release = release_directory(root, identity)
     marker = read_bundle(release, identity)
@@ -447,6 +458,40 @@ def write_deployment_record(release, manifest, *, shared, recover):
         Path(stream.name).unlink(missing_ok=True)
 
 
+def clean_pending(root):
+    warnings = []
+    for parent in (root / "releases", root / "models"):
+        if not os.path.lexists(parent):
+            continue
+        for path in root_path(parent).glob(".pending-*"):
+            try:
+                shutil.rmtree(root_path(path))
+            except ERRORS as error:
+                warnings.append(str(error))
+    return warnings
+
+
+def running_executables():
+    if os.name != "nt":
+        paths = []
+        for path in Path("/proc").glob("[0-9]*/exe"):
+            try:
+                paths.append(Path(os.readlink(path)))
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        return paths
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    output = subprocess.check_output(
+        [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
+         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+         "ConvertTo-Json -Compress -InputObject @("
+         "Get-Process | ForEach-Object { if ($_.Path) { $_.Path } })"],
+        creationflags=subprocess.CREATE_NO_WINDOW, encoding="utf-8", timeout=30,
+    )
+    return [Path(path) for path in json.loads(output)]
+
+
 def retain(root, *identities):
     """Run under the deployment lock, after switching the current pointer."""
     kept = set(identities[:RETAINED_RELEASES]) - {None}
@@ -457,28 +502,35 @@ def retain(root, *identities):
         if marker["deployment"]["shared_models"]:
             referenced.update(marker["models"].values())
     directories = [
-        path for path in releases.iterdir() if path.name.startswith(".pending-") or (
-            re.fullmatch("[0-9a-f]{64}", path.name) and path.name not in kept)
+        path for path in releases.iterdir()
+        if re.fullmatch("[0-9a-f]{64}", path.name) and path.name not in kept
     ]
-    store = root / "models"
-    assets = []
-    if os.path.lexists(store):
-        for path in root_path(store).iterdir():
-            if path.name.startswith(".pending-"):
-                directories.append(path)
-            elif re.fullmatch("[0-9a-f]{64}", path.name) and path.name not in referenced:
-                assets.append(path)
-    warnings = []
+    warnings = clean_pending(root)
+    try:
+        executables = running_executables() if directories else []
+    except ERRORS as error:
+        return "\n".join([*warnings, f"Could not check running releases: {error}"])
     for directory in directories:
         try:
-            shutil.rmtree(root_path(directory))
+            directory = root_path(directory)
+            if any(exe.is_relative_to(directory) for exe in executables):
+                warnings.append(f"Retained running release: {directory}")
+                marker = read_bundle(directory, directory.name)
+                if marker.get("deployment", {}).get("shared_models"):
+                    referenced.update(marker["models"].values())
+                continue
+            shutil.rmtree(directory)
         except ERRORS as error:
-            warnings.append(str(error))
-    for asset in assets:
-        try:
-            file_at(store, asset.name, shared=True).unlink()
-        except ERRORS as error:
-            warnings.append(str(error))
+            # A retained release with an unreadable inventory may reference any asset.
+            return "\n".join([*warnings, str(error)])
+    store = root / "models"
+    if os.path.lexists(store):
+        for path in root_path(store).iterdir():
+            if re.fullmatch("[0-9a-f]{64}", path.name) and path.name not in referenced:
+                try:
+                    file_at(store, path.name, shared=True).unlink()
+                except ERRORS as error:
+                    warnings.append(str(error))
     return "\n".join(warnings) or None
 
 
@@ -494,6 +546,8 @@ def replace_release(staging, final):
         staging.rename(final)
         return None
     root_path(final)
+    require(not any(exe.is_relative_to(final) for exe in running_executables()),
+            f"Cannot replace a running release: {final}")
     backup = Path(tempfile.mkdtemp(prefix=".pending-replaced-", dir=final.parent))
     saved = backup / "release"
     final.rename(saved)
@@ -508,8 +562,11 @@ def replace_release(staging, final):
 def deploy(source, root, manifest, installation, *, recover=False):
     identity = bundle_id(manifest)
     with deployment_lock(root):
+        warnings = clean_pending(root)
         previous = None if recover else manifest["rollback_version"]
-        if not recover:
+        if recover:
+            check_recovery(root, installation)
+        else:
             check_previous(root, previous, installation)
             if previous is not None:
                 preserve_verified_release(root, previous)
@@ -537,7 +594,9 @@ def deploy(source, root, manifest, installation, *, recover=False):
                 final.rename(Path(tempfile.mkdtemp(prefix=".pending-", dir=releases)) / "release")
                 saved.rename(final)
             raise
-        return finish_retention(root, identity, previous)
+        warning = finish_retention(root, identity, previous)
+        warnings.extend(warning.splitlines() if warning else [])
+        return "\n".join(dict.fromkeys(warnings)) or None
 
 
 def check_rollback(root, identity, installation):
@@ -601,7 +660,9 @@ def main(argv=None):
             require(args.repo is not None, "Supply the candidate's repository")
             manifest = preflight(root_path(args.repo), args.candidate, root, installation)
             if args.check_only:
-                if not args.recover:
+                if args.recover:
+                    check_recovery(root, installation)
+                else:
                     check_previous(root, manifest["rollback_version"], installation)
             else:
                 warning = deploy(args.candidate, root, manifest, installation, recover=args.recover)
