@@ -35,13 +35,13 @@ def test_steps_run_in_order_and_the_first_failure_stops_the_job(tmp_path):
         calls.append((Path(argv[0]).stem, Path(cwd)))
         return SimpleNamespace(returncode=5 if argv[0].endswith("second") else 0)
 
-    assert product_checks.run("build", tmp_path, runner) == 5
+    assert product_checks.run("build", tmp_path, runner, which=lambda name: name) == 5
     assert calls == [("first", tmp_path / "."), ("second", tmp_path / "app")]
 
 
 def test_a_passing_job_returns_zero(tmp_path):
     write(tmp_path, {"docs": [{"argv": ["check"]}]})
-    assert product_checks.run("docs", tmp_path, lambda argv, cwd: SimpleNamespace(returncode=0)) == 0
+    assert product_checks.run("docs", tmp_path, lambda argv, cwd: SimpleNamespace(returncode=0), which=lambda name: name) == 0
 
 
 @pytest.mark.parametrize("cwd", ["../outside", "/abs", "C:/abs", "a\\b", "app/../../x"])
@@ -80,4 +80,5 @@ def test_other_batch_files_are_refused(tmp_path):
 def test_a_program_is_run_from_its_resolved_path(tmp_path):
     assert product_checks.resolve(["cargo", "test"], lambda name: str(tmp_path / "cargo.exe")) == [
         str(tmp_path / "cargo.exe"), "test"]
-    assert product_checks.resolve(["missing"], lambda name: None) == ["missing"]
+    with pytest.raises(product_checks.ConfigError, match="not found"):
+        product_checks.resolve(["missing"], lambda name: None)

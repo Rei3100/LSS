@@ -64,7 +64,8 @@ def resolve(argv: list[str], which=shutil.which) -> list[str]:
     """
     found = which(argv[0])
     if not found:
-        return list(argv)
+        # Windows searches differently from shutil.which and could still find a batch file.
+        raise ConfigError(f"{argv[0]} is not found on PATH")
     path = Path(found)
     if path.suffix.lower() not in (".cmd", ".bat"):
         return [str(path), *argv[1:]]
