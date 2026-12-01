@@ -15,6 +15,11 @@ import shutil
 import subprocess
 import tomllib
 
+try:
+    from . import devenv_vars
+except ImportError:
+    import devenv_vars
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Administrative gh commands Claude's project settings deny in both shells. "gh -*" and "gh repo -*" cover
@@ -91,7 +96,11 @@ def check(root: Path = ROOT, environ=None) -> dict:
     checks["project_allow_deny"] = ("PASS" if permissions.get("allow") and denies else
                                       "FAIL" if permissions else "UNKNOWN")
     for name in ("LSS_PRIVATE_ROOT", "LSS_DEV_STATE"):
-        value = env.get(name)
+        try:
+            value = devenv_vars.get(name.removeprefix("LSS_"), env)
+        except devenv_vars.ConflictError:
+            checks[name] = "FAIL"
+            continue
         if not value:
             checks[name] = "UNKNOWN"
             continue
@@ -105,7 +114,10 @@ def check(root: Path = ROOT, environ=None) -> dict:
             checks[name] = "FAIL"
     checks["state_junction"] = "FAIL" if (root / ".state").is_symlink() or (
         (root / ".state").exists() and (root / ".state").resolve() != root.resolve() / ".state") else "PASS"
-    private = env.get("LSS_PRIVATE_ROOT")
+    try:
+        private = devenv_vars.get("PRIVATE_ROOT", env)
+    except devenv_vars.ConflictError:
+        private = None
     folder = Path(private) / "bin" if private and Path(private).is_absolute() else None
     checks["gate_manifest"] = "UNKNOWN"
     if folder is not None and (folder / "gates-manifest.json").is_file():

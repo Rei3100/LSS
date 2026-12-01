@@ -16,6 +16,7 @@ import sys
 from uuid import uuid4
 
 import batch
+import devenv_vars
 from dev_hot_paths import require_hot
 from dev_quiet_mode import require_gpu_allowed
 import devmem
@@ -56,7 +57,7 @@ def worker(request):
     request = request.resolve()
     require_hot(request, 'rerank request')
     if (request.name != 'request.json' or not request.is_relative_to(CACHE.resolve())
-            or os.environ.get('LSS_DEVMEM_RERANK_SUPERVISED') != str(request.parent)):
+            or devenv_vars.get('DEVMEM_RERANK_SUPERVISED') != str(request.parent)):
         raise ValueError('Use the bounded developer-memory command')
     require_gpu_allowed()
     data = json.loads(request.read_text(encoding='utf-8'))
@@ -108,17 +109,17 @@ def run(args, cfg):
         request = output / 'request.json'
         with request.open('x', encoding='utf-8') as stream:
             json.dump(data, stream, ensure_ascii=False)
-        previous = os.environ.get('LSS_DEVMEM_RERANK_SUPERVISED')
-        os.environ['LSS_DEVMEM_RERANK_SUPERVISED'] = str(output)
+        previous = devenv_vars.get('DEVMEM_RERANK_SUPERVISED')
+        devenv_vars.set_both(os.environ, 'DEVMEM_RERANK_SUPERVISED', str(output))
         try:
             code = batch.run_command([sys.executable, str(Path(__file__).resolve()), '--worker', str(request)],
                 ROOT, output / 'worker.log', .1, storage_gb=1,
                 storage_paths=[str(cfg.db), str(local_llm.get_model(MODEL).path), str(local_llm.llama_dir())])
         finally:
             if previous is None:
-                os.environ.pop('LSS_DEVMEM_RERANK_SUPERVISED', None)
+                devenv_vars.pop_both(os.environ, 'DEVMEM_RERANK_SUPERVISED')
             else:
-                os.environ['LSS_DEVMEM_RERANK_SUPERVISED'] = previous
+                devenv_vars.set_both(os.environ, 'DEVMEM_RERANK_SUPERVISED', previous)
         with (output / 'dispatch-result.json').open('x', encoding='utf-8') as stream:
             json.dump({'returncode': code, 'request_sha256': local_llm._sha256(request)}, stream)
         try:

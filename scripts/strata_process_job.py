@@ -12,11 +12,12 @@ import time
 import uuid
 
 try:
-    from . import dev_launch
+    from . import dev_launch, devenv_vars
 except ImportError:
     import dev_launch
+    import devenv_vars
 
-JOB_ENV = "LSS_OWNED_PROCESS_JOB"
+JOB_ENV = "LSS_OWNED_PROCESS_JOB"   # former name; read through devenv_vars "OWNED_PROCESS_JOB"
 STORAGE_JOB_ENV = "LSS_DEV_STORAGE_JOB"
 WATCH_TIMEOUT_ENV = "LSS_IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
 DEFAULT_WATCH_TIMEOUT = 86400
@@ -132,7 +133,7 @@ class OwnedProcessJob:
             raise RuntimeError("Job already started")
         self._started = True
         child_env = storage_job_environment(env, self.storage_job)
-        child_env[JOB_ENV] = self.name
+        devenv_vars.set_both(child_env, "OWNED_PROCESS_JOB", self.name)
         child = subprocess.Popen(command, env=child_env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
                                  creationflags=0x00000004 | dev_launch.creation_flags())
         try:

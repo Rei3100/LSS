@@ -19,8 +19,10 @@ import os
 from pathlib import Path
 
 try:
+    from scripts import devenv_vars
     from scripts.dev_state import dev_state_root
 except ModuleNotFoundError:  # Direct execution outside the checkout root.
+    import devenv_vars
     from dev_state import dev_state_root
 
 import sys
@@ -44,7 +46,7 @@ def _shared_root(root=ROOT):
     return Path(common).parent if common else Path(root)
 
 
-LEDGER = (dev_state_root() if 'LSS_DEV_STATE' in os.environ
+LEDGER = (dev_state_root() if devenv_vars.contains('DEV_STATE')
           else dev_state_root(_shared_root())) / 'strata-ledger.jsonl'
 WINDOW = 6
 MIN_PAYING = 4

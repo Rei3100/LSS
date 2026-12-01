@@ -6,12 +6,12 @@
     {
       "path": "AGENTS.md",
       "class": "entrypoint",
-      "sha256": "dff75db37db77f5089a8a3af28e148fdf16a86af7bc4447b9c341ff4ccc6a692"
+      "sha256": "75eb87e00d804172aaf60ae7ba96ab13fdd27a3c6e772cf61da83b80da9acab3"
     },
     {
       "path": "ARCHITECTURE.md",
       "class": "architecture",
-      "sha256": "f705fe1baf8a3fba8b34dba843aab00d38a48e1a25e67a469adaddc81134bb16"
+      "sha256": "6b811748b89a12c1fdb2395b9802b5d2f25ee841ca00c04d8436cc65b006fab1"
     },
     {
       "path": "docs/PRODUCT.md",
@@ -41,7 +41,7 @@
     {
       "path": "docs/dev/DATA_LIFECYCLE.md",
       "class": "development",
-      "sha256": "cdfc1b59ae544e38c8e2bfae355d35ff5df6d8516fdb74d44efca9a2cf1d8bb6"
+      "sha256": "28626049f38a455a28d7f8dfcd8564b5b2bc418271ea6bade2d264fbe5ddecb5"
     },
     {
       "path": "docs/dev/RENAMING.md",

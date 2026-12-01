@@ -1,0 +1,97 @@
+"""Read development-environment variables under their new and former names.
+
+The development environment is shared by more than one product, so its
+variables move from the ``LSS_`` prefix to ``DEVENV_``. During the transition
+both names are read: the new name first, then the former one. When both are
+set to different values, a variable that decides where protected state lives
+stops the caller instead of picking one; the others use the new name.
+Processes started by the environment receive both names.
+"""
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, MutableMapping
+
+NEW_PREFIX = "DEVENV_"
+OLD_PREFIX = "LSS_"
+
+NAMES = frozenset({
+    "PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "TEST_MODE", "PROTECTED_STATE_ROOTS",
+    "WORK_ROOT", "C_WORK_ROOT", "STRATA_API_KEY", "STRATA_PROFILE", "STRATA_PIN",
+    "OWNED_PROCESS_JOB", "DEVMEM_RERANK_SUPERVISED",
+})
+PROTECTED = frozenset({
+    "PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "TEST_MODE", "PROTECTED_STATE_ROOTS",
+    "WORK_ROOT", "C_WORK_ROOT",
+})
+PATH_LISTS = frozenset({"PROTECTED_STATE_ROOTS"})
+PATHS = frozenset({"PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "WORK_ROOT", "C_WORK_ROOT"})
+
+
+class ConflictError(ValueError):
+    """Both names of a protected variable are set to different values."""
+
+
+def label(name: str) -> str:
+    """The name to show in messages: the new name with the former one."""
+    _check(name)
+    return f"{NEW_PREFIX}{name} ({OLD_PREFIX}{name})"
+
+
+def get(name: str, env: Mapping[str, str] | None = None, default: str | None = None) -> str | None:
+    _check(name)
+    source = os.environ if env is None else env
+    new = source.get(NEW_PREFIX + name)
+    old = source.get(OLD_PREFIX + name)
+    if new is not None and old is not None and name in PROTECTED and _normal(name, new) != _normal(name, old):
+        # The values are not shown: they may be private paths.
+        raise ConflictError(f"{NEW_PREFIX}{name} and {OLD_PREFIX}{name} name different values; "
+                            "set only one of them or give both the same value")
+    if new is not None:
+        return new
+    if old is not None:
+        return old
+    return default
+
+
+def contains(name: str, env: Mapping[str, str] | None = None) -> bool:
+    return get(name, env) is not None
+
+
+def set_both(env: MutableMapping[str, str], name: str, value: str) -> MutableMapping[str, str]:
+    """Give a child process the value under both names."""
+    _check(name)
+    env[NEW_PREFIX + name] = value
+    env[OLD_PREFIX + name] = value
+    return env
+
+
+def pop_both(env: MutableMapping[str, str], name: str) -> None:
+    _check(name)
+    env.pop(NEW_PREFIX + name, None)
+    env.pop(OLD_PREFIX + name, None)
+
+
+def child_env(base: Mapping[str, str] | None = None, **values: str) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    for name, value in values.items():
+        set_both(env, name, value)
+    return env
+
+
+def _check(name: str) -> None:
+    if name not in NAMES:
+        raise KeyError(f"Not a development-environment variable: {name}")
+
+
+def _normal(name: str, value: str) -> object:
+    if name in PATHS:
+        return _path(value)
+    if name in PATH_LISTS:
+        return tuple(_path(item) for item in value.split(os.pathsep) if item.strip())
+    return value
+
+
+def _path(value: str) -> str:
+    value = value.strip()
+    return os.path.normcase(os.path.normpath(value)) if value else ""

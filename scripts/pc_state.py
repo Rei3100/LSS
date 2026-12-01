@@ -16,8 +16,10 @@ from pathlib import Path
 from uuid import uuid4
 
 try:
+    from . import devenv_vars
     from .dev_state import dev_state_root
 except ImportError:
+    import devenv_vars
     from dev_state import dev_state_root
 
 
@@ -151,8 +153,8 @@ def read_counters(window):
 
 
 def state_directory():
-    private = os.environ.get("LSS_PRIVATE_ROOT")
-    if private and Path(private).is_absolute() and "LSS_DEV_STATE" not in os.environ:
+    private = devenv_vars.get("PRIVATE_ROOT")
+    if private and Path(private).is_absolute() and not devenv_vars.contains("DEV_STATE"):
         return Path(private) / "run" / "restart" / "pc-load"
     return dev_state_root() / "pc-load"
 

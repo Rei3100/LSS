@@ -35,7 +35,7 @@ Authority: the running implementation, then this repository's documents, then re
 - State and deployment → `docs/dev/DATA_LIFECYCLE.md`
 - Development procedure, delegation and stop conditions → `.agents/skills/dev-loop/SKILL.md`
 
-Private material lives outside the repository and is named only by environment variable: `LSS_PRIVATE_ROOT` (notes, progress, research briefs, archive). The resume entry is `env-build/PROGRESS.md` under it.
+Private material lives outside the repository and is named only by environment variable: `DEVENV_PRIVATE_ROOT`, formerly `LSS_PRIVATE_ROOT`, which the gates still read (notes, progress, research briefs, archive). The resume entry is `env-build/PROGRESS.md` under it.
 
 ## 5. Development flow
 

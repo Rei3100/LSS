@@ -1000,6 +1000,8 @@
     ".claude/skills/dev-loop/SKILL.md",
     ".agents/skills/local-draft/SKILL.md",
     ".claude/skills/local-draft/SKILL.md",
+    "scripts/devenv_vars.py",
+    "tests/test_devenv_vars.py",
     "Cargo.lock",
     "Cargo.toml",
     "apps/desktop/index.html",
@@ -1580,7 +1582,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "2e67bd2f57e8b5b99bfc9f8e32a66662f7556233",
+      "blob_oid": "15d1c139776499cc2e588cd6d09903462dc2a733",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

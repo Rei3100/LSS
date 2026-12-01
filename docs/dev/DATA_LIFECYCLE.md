@@ -2,7 +2,7 @@
 
 - `AN_STATE_DIR` selects application state. Keep the SQLite catalogue, derived files and WebView2 data on this machine. The application identifier is `local.audio-next`.
 - `AN_WORKER_PYTHON` and `AN_MODELS_DIR` select the worker interpreter and model assets for development and legacy installations. A bundled release uses its own runtime and models. Runtime and model artifacts stay in local storage.
-- `LSS_DEV_STATE` contains development records. `LSS_PRIVATE_ROOT` contains private operational notes and publication policy inputs. Use separate temporary application state and fixtures for tests. Keep acceptance records in `AN_EVIDENCE_DIR`.
+- `DEVENV_DEV_STATE` contains development records. `DEVENV_PRIVATE_ROOT` contains private operational notes and publication policy inputs. During the move to the `DEVENV_` names the development scripts also read the former names (`LSS_DEV_STATE`, `LSS_PRIVATE_ROOT` and the other `LSS_` variables listed in `scripts/devenv_vars.py`); when both names locate protected state with different values, the script stops. The gates still read only `LSS_PRIVATE_ROOT`. Use separate temporary application state and fixtures for tests. Keep acceptance records in `AN_EVIDENCE_DIR`.
 - Use `CARGO_TARGET_DIR` for external Cargo build output. Use Vite's outDir option for a frontend build intended for standalone verification.
 
 ## Prepare a local release
