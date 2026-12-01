@@ -119,7 +119,9 @@ class PublicGuardTests(RepoTest):
                 self.blocked("BINARY_OR_MEDIA")
 
     def test_typescript_source_is_text(self):
-        self.admit_code("src/fake.ts", b"export const value = 1;\n")
+        # Two coinciding "G" characters at packet offsets are not a transport stream.
+        source = b"GUI.start(); // " + b"x" * 172 + b"G" + b"y" * 40 + b"\n"
+        self.admit_code("src/fake.ts", source)
         proc, result = self.guard()
         self.assertEqual(proc.returncode, 0, result)
 

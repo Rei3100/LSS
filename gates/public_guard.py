@@ -399,12 +399,13 @@ def read_entry(repo: Path, entry: Entry, reader: BlobReader | None = None) -> by
 
 
 def transport_stream(data: bytes) -> bool:
-    """MPEG transport stream: a 0x47 sync byte at the start of each 188-byte packet (192 in M2TS)."""
-    for start, size in ((0, 188), (4, 192)):
-        packets = min(3, (len(data) - start - 1) // size + 1) if len(data) > start else 0
-        if packets >= 2 and all(data[start + i * size] == 0x47 for i in range(packets)):
-            return True
-    return False
+    """MPEG transport stream: a 0x47 sync byte at the start of three consecutive packets.
+
+    Packets are 188 bytes (192 in M2TS). Two sync bytes can coincide in short text; a shorter
+    fragment is binary and fails the text checks instead.
+    """
+    return any(len(data) > start + 2 * size and all(data[start + i * size] == 0x47 for i in range(3))
+               for start, size in ((0, 188), (4, 192)))
 
 
 def magic_type(data: bytes) -> bool:
