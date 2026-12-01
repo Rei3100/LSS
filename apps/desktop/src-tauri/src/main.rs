@@ -9,9 +9,9 @@ use std::{env, error::Error, path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 
 fn main() {
-    if let Err(error) = run() {
-        diagnostics::record("startup_error", &error.to_string());
-        panic!("could not run audio-next: {error}");
+    if run().is_err() {
+        diagnostics::record(diagnostics::Event::StartupError, None);
+        std::process::exit(1);
     }
 }
 

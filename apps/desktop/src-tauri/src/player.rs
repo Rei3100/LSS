@@ -349,8 +349,8 @@ impl EnginePlayer {
                                 let (snapshot, started, stopped, error) = {
                                     if let Event::TrackStarted { index, .. } = &event {
                                         diagnostics::trace(
-                                            "playback_track",
-                                            &format!("index={index}"),
+                                            diagnostics::Event::PlaybackTrack,
+                                            i64::try_from(*index).ok(),
                                         );
                                     }
                                     let output_changed = matches!(
@@ -359,8 +359,8 @@ impl EnginePlayer {
                                     );
                                     if output_changed {
                                         diagnostics::trace(
-                                            "playback_output",
-                                            &format!("{event:?}"),
+                                            diagnostics::Event::PlaybackOutput,
+                                            None,
                                         );
                                     }
                                     let mut state = state.lock().unwrap();
@@ -381,13 +381,13 @@ impl EnginePlayer {
                                     )
                                 };
                                 if started {
-                                    diagnostics::record("playback_started", "");
+                                    diagnostics::record(diagnostics::Event::PlaybackStarted, None);
                                 }
                                 if stopped {
-                                    diagnostics::record("playback_stopped", "");
+                                    diagnostics::record(diagnostics::Event::PlaybackStopped, None);
                                 }
-                                if let Some(error) = error {
-                                    diagnostics::record("playback_error", &error);
+                                if error.is_some() {
+                                    diagnostics::record(diagnostics::Event::PlaybackError, None);
                                 }
                                 if let Some(snapshot) = snapshot {
                                     emit(snapshot);
@@ -396,7 +396,7 @@ impl EnginePlayer {
                             let mut state = state.lock().unwrap();
                             state.save_listening(database.as_deref(), ListenOutcome::Interrupted);
                             if state.view.playing {
-                                diagnostics::record("playback_stopped", "engine closed");
+                                diagnostics::record(diagnostics::Event::PlaybackStopped, None);
                             }
                         })?,
                 );
@@ -404,7 +404,7 @@ impl EnginePlayer {
             })
             .map_err(|error| error.to_string());
         if let Err(error) = &engine {
-            diagnostics::record("playback_error", error);
+            diagnostics::record(diagnostics::Event::PlaybackError, None);
             state.lock().unwrap().view.error = Some(error.clone());
         }
         Self {

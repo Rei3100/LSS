@@ -1,4 +1,51 @@
-use std::{mem::size_of, path::Path, ptr::null_mut, slice};
+use std::{
+    fs, io, mem::size_of,
+    os::windows::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}},
+    path::{Component, Path, Prefix},
+    ptr::null_mut, slice,
+};
+use image::ImageEncoder;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+};
+
+pub fn pin_local_directory(path: &Path) -> io::Result<Vec<fs::File>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected a local report directory");
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(invalid());
+    }
+    let volume = path.ancestors().find(|part| part.parent().is_none()).ok_or_else(invalid)?;
+    let volume: Vec<_> = volume.as_os_str().encode_wide().chain([0]).collect();
+    // DRIVE_FIXED and DRIVE_REMOVABLE are local. Reject network shares and mapped drives.
+    if !matches!(unsafe { GetDriveTypeW(volume.as_ptr()) }, 2 | 3) {
+        return Err(invalid());
+    }
+    let mut handles = Vec::new();
+    for directory in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if directory.parent().is_some() {
+            match fs::create_dir(directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(directory)?;
+        let metadata = handle.metadata()?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid());
+        }
+        handles.push(handle);
+    }
+    Ok(handles)
+}
 
 use windows_sys::Win32::{
     Foundation::{HWND, RECT, SYSTEMTIME},
@@ -42,7 +89,7 @@ pub fn metadata() -> (String, String) {
     (timestamp, os)
 }
 
-pub fn capture(handle: usize, path: &Path) -> Result<(), String> {
+pub fn capture(handle: usize) -> Result<Vec<u8>, String> {
     let hwnd = handle as HWND;
     // PrintWindow renders this HWND into a private bitmap, without sampling the desktop.
     let (width, height, rgb) = unsafe {
@@ -106,13 +153,9 @@ pub fn capture(handle: usize, path: &Path) -> Result<(), String> {
             .ok_or("PrintWindow failed or returned a black window")?;
         (width as u32, height as u32, rgb)
     };
-    image::save_buffer_with_format(
-        path,
-        &rgb,
-        width,
-        height,
-        image::ColorType::Rgb8,
-        image::ImageFormat::Png,
-    )
-    .map_err(|error| error.to_string())
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|_| "Window image could not be encoded")?;
+    Ok(png)
 }

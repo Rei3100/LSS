@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -31,65 +32,67 @@ def test_reports_only_list_paths_and_reject_unrelated_folders(tmp_path):
     assert whatsnext.reports_root({"AN_REPORTS_DIR": str(root)}) == root
 
 
-def test_sweep_only_deletes_expired_allowlisted_directories(tmp_path, monkeypatch):
-    now = 2_000_000_000
-    incremental = tmp_path / "cargo-target/debug/incremental"
-    worktree = tmp_path / "env-build/wt-kept"
-    old = incremental / "old"
-    recent = incremental / "recent"
-    retired = tmp_path / "env-build/retired-worktrees/wt-regenerable"
-    registered = retired.with_name("wt-registered")
-    registered.mkdir(parents=True)
-    (registered / ".git").touch()
-    for folder in (old, recent, worktree, retired):
-        folder.mkdir(parents=True)
-        content = folder / "data"
-        content.write_bytes(b"1234")
-        for path in (folder, content):
-            stamp = now - (31 if folder == retired else 15 if folder != recent else 2) * 86400
-            os.utime(path, (stamp, stamp))
-    monkeypatch.setattr(storage_sweep, "running_tools", lambda: [])
-    dry = {row["path"]: row for row in storage_sweep.inventory(root=tmp_path, now=now)}
-    assert dry[str(old)]["status"] == "would_delete"
-    assert dry[str(old)]["bytes"] == 4
-    assert dry[str(retired)]["status"] == "would_delete"
-    assert dry[str(registered)]["status"] == "kept"
-    assert dry[str(old)]["age_days"] == 15
-    assert dry[str(recent)]["status"] == dry[str(worktree)]["status"] == "kept"
-    assert old.is_dir()
-    monkeypatch.setattr(storage_sweep, "running_tools", lambda: ["cargo.exe"])
-    live = {row["path"]: row for row in storage_sweep.inventory(root=tmp_path, now=now, apply=True)}
-    assert live[str(old)]["status"] == "active"
-    assert old.is_dir()
-    monkeypatch.setattr(storage_sweep, "running_tools", lambda: [])
-    applied = {row["path"]: row for row in storage_sweep.inventory(root=tmp_path, now=now, apply=True)}
-    assert applied[str(old)]["status"] == "deleted"
-    assert not old.exists() and recent.exists() and worktree.exists()
-    assert not retired.exists() and registered.exists()
+def sweep_rows(root, *, apply=False):
+    return {row["path"]: row for row in storage_sweep.inventory(
+        root=root, now=2_000_000_000, apply=apply)}
+
+
+def make_output(root, relative, *, owned=False):
+    output = root / relative
+    output.mkdir(parents=True)
+    data = output / "data"
+    data.write_bytes(b"1234")
+    marker = output / storage_sweep.OWNER_MARKER
+    if owned:
+        marker.write_bytes(storage_sweep.ownership_record(output))
+    for path in (*output.iterdir(), output):
+        os.utime(path, (1_900_000_000, 1_900_000_000))
+    return output
+
+
+def test_sweep_only_deletes_expired_owned_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage_sweep, "registered_worktrees", set)
+    old = make_output(tmp_path, "temp/pytest-owned-old", owned=True)
+    recent = make_output(tmp_path, "temp/pytest-owned-recent", owned=True)
+    os.utime(recent, (2_000_000_000, 2_000_000_000))
+    copied = make_output(tmp_path, "temp/pytest-owned-copied")
+    shutil.copyfile(old / storage_sweep.OWNER_MARKER, copied / storage_sweep.OWNER_MARKER)
+    unowned = [
+        copied,
+        make_output(tmp_path, "temp/pytest-owned-unmarked"),
+        make_output(tmp_path, "temp/pytest-of-example"),
+        make_output(tmp_path, "cargo-target/debug/incremental/old"),
+        make_output(tmp_path, "env-build/retired-worktrees/wt-example"),
+    ]
+    assert sweep_rows(tmp_path)[str(old)]["status"] == "would_delete"
+    assert old.exists()
+    rows = sweep_rows(tmp_path, apply=True)
+    assert rows[str(old)]["status"] == "deleted"
+    assert not old.exists()
+    for folder in [recent, *unowned]:
+        assert rows[str(folder)]["status"] == "kept"
+        assert folder.is_dir()
 
 
 @pytest.mark.parametrize("git_marker", ["file", "directory"])
-def test_sweep_keeps_nested_git_metadata(tmp_path, monkeypatch, git_marker):
-    candidate = tmp_path / "temp/pytest-of-example"
+def test_sweep_keeps_owned_output_with_nested_git_metadata(tmp_path, monkeypatch, git_marker):
+    monkeypatch.setattr(storage_sweep, "registered_worktrees", set)
+    candidate = make_output(tmp_path, "temp/pytest-owned-example", owned=True)
     marker = candidate / "nested/.git"
-    marker.parent.mkdir(parents=True)
+    marker.parent.mkdir()
     if git_marker == "file":
         marker.touch()
     else:
         marker.mkdir()
-    monkeypatch.setattr(storage_sweep, "running_tools", lambda: [])
-    rows = {row["path"]: row for row in storage_sweep.inventory(
-        root=tmp_path, now=2_000_000_000, apply=True)}
-    assert rows[str(candidate)]["status"] == "kept"
+    assert sweep_rows(tmp_path, apply=True)[str(candidate)]["status"] == "kept"
     assert marker.exists()
 
 
 def test_sweep_keeps_registered_worktree_and_parent(tmp_path, monkeypatch):
-    top = tmp_path / "env-build/retired-worktrees"
-    direct, parent = top / "wt-direct", top / "wt-parent"
+    direct = make_output(tmp_path, "temp/pytest-owned-direct", owned=True)
+    parent = make_output(tmp_path, "temp/pytest-owned-parent", owned=True)
     nested = parent / "nested"
-    nested.mkdir(parents=True)
-    direct.mkdir()
+    nested.mkdir()
     common = tmp_path / "main checkout/.git"
 
     def read_git(command, **kwargs):
@@ -102,25 +105,56 @@ def test_sweep_keeps_registered_worktree_and_parent(tmp_path, monkeypatch):
         ))
 
     monkeypatch.setattr(storage_sweep.subprocess, "run", read_git)
-    monkeypatch.setattr(storage_sweep, "running_tools", lambda: [])
-    rows = {row["path"]: row for row in storage_sweep.inventory(
-        root=tmp_path, now=2_000_000_000, apply=True)}
+    rows = sweep_rows(tmp_path, apply=True)
     assert rows[str(direct)]["status"] == rows[str(parent)]["status"] == "kept"
     assert direct.is_dir() and nested.is_dir()
 
 
-def test_sweep_rechecks_running_tools_before_each_deletion(tmp_path, monkeypatch):
-    base = tmp_path / "cargo-target/debug/incremental"
-    first, second = base / "first", base / "second"
-    first.mkdir(parents=True)
-    second.mkdir()
-    processes = iter(([], [], ["cargo.exe"]))
-    monkeypatch.setattr(storage_sweep, "running_tools", lambda: next(processes))
-    rows = {row["path"]: row for row in storage_sweep.inventory(
-        root=tmp_path, now=2_000_000_000, apply=True)}
-    assert rows[str(first)]["status"] == "deleted"
-    assert rows[str(second)]["status"] == "active"
-    assert not first.exists() and second.is_dir()
+def test_pytest_generator_blocks_cleanup_and_marks_its_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage_sweep, "registered_worktrees", set)
+    old = make_output(tmp_path, "temp/pytest-owned-old", owned=True)
+
+    def run(command, **kwargs):
+        assert sweep_rows(tmp_path, apply=True)[str(old)]["status"] == "active"
+        Path(command[-1]).mkdir()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(storage_sweep.subprocess, "run", run)
+    assert storage_sweep.run_pytest(tmp_path, ["test_sample.py"]) == 0
+    assert old.is_dir()
+    output, = (path for path in old.parent.glob("pytest-owned-*") if path != old)
+    assert storage_sweep.owned_output(old.parent, output)
+    assert sweep_rows(tmp_path, apply=True)[str(old)]["status"] == "deleted"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junctions")
+def test_sweep_rechecks_parent_after_junction_swap(tmp_path, monkeypatch):
+    import _winapi
+
+    monkeypatch.setattr(storage_sweep, "registered_worktrees", set)
+    original = make_output(tmp_path, "temp/pytest-owned-example", owned=True)
+    outside = make_output(tmp_path, "outside/pytest-owned-example", owned=True)
+    lock = storage_sweep.storage_lock
+
+    @contextmanager
+    def swap(parent):
+        parent.rename(tmp_path / "original")
+        _winapi.CreateJunction(str(outside.parent), str(parent))
+        with lock(parent) as acquired:
+            yield acquired
+
+    monkeypatch.setattr(storage_sweep, "storage_lock", swap)
+    assert sweep_rows(tmp_path, apply=True)[str(original)]["status"] == "error"
+    assert (tmp_path / "original" / original.name / "data").is_file()
+    assert (outside / "data").is_file()
+
+
+def test_unread_reports_distinguishes_empty_from_unavailable(tmp_path):
+    assert whatsnext.unread_reports(tmp_path / "missing")["unread_count"] == 0
+    assert whatsnext.unread_reports(None)["status"] == "UNKNOWN"
+    invalid = tmp_path / "file"
+    invalid.touch()
+    assert whatsnext.unread_reports(invalid)["status"] == "UNKNOWN"
 
 
 def test_volume_warning_order_and_threshold(monkeypatch):
@@ -269,6 +303,7 @@ def test_inventory_does_not_follow_links(tmp_path):
     assert entries[str(link)]["contains_link"]
     assert entries[str(link)]["bytes"] == 0
     assert entries[str(link)]["status"] == "kept"
+    assert whatsnext.unread_reports(link)["status"] == "UNKNOWN"
 
 
 def test_deployment_has_separate_normal_and_diagnostic_shortcuts():

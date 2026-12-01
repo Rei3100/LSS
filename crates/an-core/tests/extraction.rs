@@ -254,15 +254,15 @@ fn scenarios() {
     drop(sql);
     drop(catalogue);
     let events: Vec<_> = events.try_iter().collect();
-    for (name, prefix) in [
-        ("extraction_started", format!("job={id}")),
-        ("extraction_finished", format!("job={id} state=completed")),
-        ("extraction_failed", format!("job={crash}:")),
+    for (name, job) in [
+        ("extraction_started", id),
+        ("extraction_finished", id),
+        ("extraction_failed", crash),
     ] {
         assert!(
             events
                 .iter()
-                .any(|(event, detail)| event == name && detail.starts_with(&prefix))
+                .any(|(event, number)| event == name && *number == Some(job))
         );
     }
 

@@ -1,4 +1,5 @@
-use serde::Serialize;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -27,44 +28,51 @@ pub fn enabled() -> bool {
 struct Log {
     dir: PathBuf,
     diagnostic: bool,
-    home: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    Startup,
+    StartupError,
+    Panic,
+    CommandError,
+    WebviewError,
+    ReportError,
+    PlaybackStarted,
+    PlaybackStopped,
+    PlaybackError,
+    PlaybackTrack,
+    PlaybackOutput,
+    ExtractionStarted,
+    ExtractionFinished,
+    ExtractionFailed,
+    ExtractionError,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    unix_ms: u64,
+    event: Event,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    number: Option<i64>,
+}
+
+fn acquire(lock: &fs::File) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 impl Log {
-    fn redact(&self, text: &str) -> String {
-        let Some(home) = &self.home else {
-            return text.to_owned();
-        };
-        let mut text = text.to_owned();
-        for home in [
-            home.to_owned(),
-            home.replace('\\', "/"),
-            home.replace('\\', "\\\\"),
-        ] {
-            // ASCII case folding preserves byte offsets, including for non-ASCII profile names.
-            let search = if cfg!(windows) {
-                home.to_ascii_lowercase()
-            } else {
-                home.clone()
-            };
-            let folded = if cfg!(windows) {
-                text.to_ascii_lowercase()
-            } else {
-                text.clone()
-            };
-            let matches: Vec<_> = folded.match_indices(&search).map(|(i, _)| i).collect();
-            for index in matches.into_iter().rev() {
-                let start = if text[..index].ends_with(r"\\?\") {
-                    index - 4
-                } else {
-                    index
-                };
-                text.replace_range(start..index + home.len(), "~");
-            }
-        }
-        text
-    }
-
     fn path(&self, index: usize) -> PathBuf {
         self.dir.join(format!("app-{index}.jsonl"))
     }
@@ -78,14 +86,14 @@ impl Log {
             .open(self.dir.join("writer.lock"))
     }
 
-    fn write(&self, event: &str, detail: &str) -> io::Result<()> {
+    fn write(&self, event: Event, number: Option<i64>) -> io::Result<()> {
         let lock = self.lock()?;
         lock.try_lock().map_err(io::Error::from)?;
-        let detail = self.redact(detail).chars().take(8192).collect::<String>();
-        let mut line = serde_json::to_vec(&json!({
-            "unixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-            "event": event, "detail": detail
-        }))?;
+        let mut line = serde_json::to_vec(&Entry {
+            unix_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+            event,
+            number,
+        })?;
         line.push(b'\n');
         let current = self.path(0);
         if current.metadata().map_or(0, |meta| meta.len()) + line.len() as u64 > MAX_BYTES {
@@ -108,16 +116,19 @@ impl Log {
 
     fn tail(&self) -> io::Result<String> {
         let lock = self.lock()?;
-        lock.lock()?;
+        acquire(&lock)?;
         let mut lines = VecDeque::with_capacity(TAIL);
         for index in (0..FILES).rev() {
             match fs::read(self.path(index)) {
                 Ok(bytes) => {
                     for line in String::from_utf8_lossy(&bytes).lines() {
+                        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
+                            continue;
+                        };
                         if lines.len() == TAIL {
                             lines.pop_front();
                         }
-                        lines.push_back(format!("{line}\n"));
+                        lines.push_back(format!("{}\n", serde_json::to_string(&entry)?));
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -136,41 +147,35 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 pub fn init(state: &Path, diagnostic: bool) {
-    let home = env::home_dir()
-        .map(|path| path.to_string_lossy().into_owned())
-        .filter(|path| !path.is_empty());
     let _ = LOG.set(Log {
         dir: state.join("logs"),
         diagnostic,
-        home,
     });
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if let Some(log) = LOG.get() {
-            let _ = log.write("panic", &info.to_string());
-        }
-        previous(info);
-    }));
-    record(
-        "startup",
-        &format!(
-            "{} {}; diagnostic={diagnostic}",
-            env!("AN_DISPLAY_NAME"),
-            env!("AN_BUILD_REVISION")
-        ),
-    );
+    std::panic::set_hook(Box::new(|_| record(Event::Panic, None)));
+    record(Event::Startup, None);
 }
 
-pub fn record(event: &str, detail: &str) {
+pub fn record(event: Event, number: Option<i64>) {
     if let Some(log) = LOG.get() {
-        let _ = log.write(event, detail);
+        let _ = log.write(event, number);
     }
 }
 
-pub fn trace(event: &str, detail: &str) {
+pub fn trace(event: Event, number: Option<i64>) {
     if LOG.get().is_some_and(|log| log.diagnostic) {
-        record(event, detail);
+        record(event, number);
     }
+}
+
+pub fn extraction(event: &str, job: Option<i64>) {
+    let event = match event {
+        "extraction_started" => Event::ExtractionStarted,
+        "extraction_finished" => Event::ExtractionFinished,
+        "extraction_failed" => Event::ExtractionFailed,
+        "extraction_error" => Event::ExtractionError,
+        _ => return,
+    };
+    record(event, job);
 }
 
 #[derive(Serialize)]
@@ -200,15 +205,28 @@ pub fn open_devtools<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String>
 }
 
 #[tauri::command]
-pub fn ui_error(message: String) {
-    record("webview_error", &message);
+pub fn ui_error() {
+    record(Event::WebviewError, None);
 }
 
 #[tauri::command]
-pub async fn save_report<R: Runtime>(
-    window: WebviewWindow<R>,
-    note: String,
-) -> Result<String, String> {
+pub async fn preview_report_image<R: Runtime>(window: WebviewWindow<R>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let handle = window.hwnd().map_err(|_| "Window is unavailable")?.0 as usize;
+        tauri::async_runtime::spawn_blocking(move || platform::capture(handle).map(|png| STANDARD.encode(png)))
+            .await
+            .map_err(|_| "Window capture failed")?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Err("Window capture is only supported on Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn save_report(note: String, image: Option<String>) -> Result<String, String> {
     let log = LOG.get().ok_or("Application logging is unavailable")?;
     let root = env::var_os("AN_REPORTS_DIR")
         .filter(|path| !path.is_empty())
@@ -217,38 +235,35 @@ pub async fn save_report<R: Runtime>(
             env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("audio-next/reports"))
         })
         .ok_or("Report directory is unavailable")?;
-    #[cfg(windows)]
-    let window = window
-        .hwnd()
-        .map(|handle| handle.0 as usize)
-        .map_err(|error| error.to_string());
-    #[cfg(not(windows))]
-    let _ = window;
 
     tauri::async_runtime::spawn_blocking(move || {
+        let image = image.map(|image| {
+            if image.len() > 48 * 1024 * 1024 {
+                return Err("Report image is too large");
+            }
+            let png = STANDARD.decode(image).map_err(|_| "Invalid report image")?;
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err("Invalid report image");
+            }
+            Ok(png)
+        }).transpose().map_err(str::to_owned)?;
         #[cfg(windows)]
         let (timestamp, os) = platform::metadata();
         #[cfg(not(windows))]
         let (timestamp, os) = ("19700101-000000".to_owned(), env::consts::OS.to_owned());
-        save(&root, &timestamp, &os, log, &note, |path| {
-            #[cfg(windows)]
-            {
-                platform::capture(window?, path)
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = path;
-                Err("Window capture is only supported on Windows".into())
-            }
-        })
-        .map(|path| path.display().to_string())
+        save(&root, &timestamp, &os, log, &note, image.as_deref())
+            .map(|path| path.display().to_string())
+            .map_err(|error| {
+                record(Event::ReportError, error.raw_os_error().map(i64::from));
+                if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+                    "Report storage is busy. Retry saving.".into()
+                } else {
+                    "Check the note and local report directory, then retry saving.".into()
+                }
+            })
     })
     .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| {
-        record("report_error", &error.to_string());
-        error.to_string()
-    })
+    .map_err(|_| "Report save failed".to_owned())?
 }
 
 fn save(
@@ -257,24 +272,30 @@ fn save(
     os: &str,
     log: &Log,
     note: &str,
-    capture: impl FnOnce(&Path) -> Result<(), String>,
+    image: Option<&[u8]>,
 ) -> io::Result<PathBuf> {
-    let note = note.trim();
-    if note.is_empty() || note.chars().count() > 2000 {
+    if note.trim().is_empty() || note.chars().count() > 2000 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Enter 1 to 2000 characters",
         ));
     }
-    fs::create_dir_all(root)?;
+    let logs = log.tail()?;
+    #[cfg(windows)]
+    let _directories = platform::pin_local_directory(root)?;
+    #[cfg(not(windows))]
+    {
+        let _ = (root, timestamp, os, logs, image);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Local report storage requires Windows"))
+    }
+    #[cfg(windows)]
+    {
     let staging = tempfile::Builder::new()
         .prefix(".pending-")
         .tempdir_in(root)?;
     let dir = staging.path();
-    let image = dir.join("window.png");
-    if let Err(reason) = capture(&image) {
-        remove_if_present(&image)?;
-        fs::write(dir.join("screenshot-error.txt"), log.redact(&reason))?;
+    if let Some(image) = image {
+        fs::write(dir.join("window.png"), image)?;
     }
     fs::write(
         dir.join("metadata.json"),
@@ -283,14 +304,14 @@ fn save(
         }))?,
     )?;
     fs::write(dir.join("note.txt"), note)?;
-    fs::write(dir.join("logs.jsonl"), log.tail()?)?;
+    fs::write(dir.join("logs.jsonl"), logs)?;
     // Serialize final names between instances, including two saves in the same second.
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(root.join(".writer.lock"))?;
-    lock.lock()?;
+    acquire(&lock)?;
     for index in 0..1000 {
         let name = if index == 0 {
             timestamp.to_owned()
@@ -310,6 +331,7 @@ fn save(
         io::ErrorKind::AlreadyExists,
         "Too many reports in the same second",
     ))
+    }
 }
 
 #[cfg(test)]
@@ -323,7 +345,6 @@ mod tests {
         let log = Log {
             dir: state.join("logs"),
             diagnostic: false,
-            home: None,
         };
         let lock = log.lock().unwrap();
         lock.lock().unwrap();
@@ -341,52 +362,58 @@ mod tests {
     }
 
     #[test]
-    fn rotates_redacts_and_exports_only_the_recent_json_lines() {
+    fn exports_only_known_events_and_numeric_fields() {
         let temp = tempfile::tempdir().unwrap();
-        let log = Log {
-            dir: temp.path().join("logs"),
-            diagnostic: true,
-            home: Some(["C:", "Users", "Example"].join("\\")),
-        };
-        let detail = format!("{}/audio.flac {}", ["C:", "Users", "Example"].join("/"), "x".repeat(2400));
-        for _ in 0..500 {
-            log.write("test", &detail).unwrap();
-        }
-        assert!(log.path(FILES - 1).is_file());
-        assert!(!log.path(FILES).exists());
-        assert!((0..FILES).all(|i| log.path(i).metadata().unwrap().len() <= MAX_BYTES));
-        let tail = log.tail().unwrap();
-        assert_eq!(tail.lines().count(), TAIL);
-        for line in tail.lines() {
-            let value: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(
-                value["detail"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("~/audio.flac ")
+        let log = Log { dir: temp.path().to_owned(), diagnostic: true };
+        fs::write(log.path(0), concat!(
+            "{\"unixMs\":1,\"event\":\"startup\",\"detail\":\"private text\"}\n",
+            "{\"unixMs\":2,\"event\":\"private event\"}\n",
+        )).unwrap();
+        log.write(Event::ExtractionFailed, Some(17)).unwrap();
+        let lines: Vec<_> = log.tail().unwrap().lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).collect();
+        assert_eq!(lines, [json!({"unixMs": 1, "event": "startup"}), json!({
+            "unixMs": lines[1]["unixMs"], "event": "extraction_failed", "number": 17
+        })]);
+    }
+
+    #[test]
+    fn report_log_read_times_out_when_the_writer_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = Log { dir: temp.path().to_owned(), diagnostic: false };
+        let lock = log.lock().unwrap();
+        lock.lock().unwrap();
+        assert_eq!(log.tail().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(lock);
+        assert!(log.tail().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn report_save_rejects_non_local_paths_and_retries_with_the_same_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("reports");
+        let log = Log { dir: temp.path().join("logs"), diagnostic: false };
+        let note = "  Keep the note as entered.\n";
+        let timestamp = "20261201-090000";
+        let unc = ["", "", "server", "share", "reports"].join("\\");
+        for invalid in [Path::new(unc.as_str()), Path::new("relative/reports")] {
+            assert_eq!(
+                save(invalid, timestamp, "Windows", &log, note, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
             );
         }
-        let mut reports = Vec::new();
-        for _ in 0..2 {
-            reports.push(
-                save(
-                    temp.path(),
-                    "20261201-100000",
-                    "Windows test",
-                    &log,
-                    "Example",
-                    |_| Err("Capture unavailable".into()),
-                )
-                .unwrap(),
-            );
-        }
-        assert_ne!(reports[0], reports[1]);
-        let report = &reports[0];
-        assert_eq!(fs::read_to_string(report.join("logs.jsonl")).unwrap(), tail);
-        assert!(report.join("screenshot-error.txt").is_file());
+        fs::create_dir(&root).unwrap();
+        let lock = fs::File::create(root.join(".writer.lock")).unwrap();
+        lock.lock().unwrap();
         assert_eq!(
-            fs::read_to_string(report.join("note.txt")).unwrap(),
-            "Example"
+            save(&root, timestamp, "Windows", &log, note, None).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        drop(lock);
+        let folder = save(&root, timestamp, "Windows", &log, note, None).unwrap();
+        assert_eq!(fs::read_to_string(folder.join("note.txt")).unwrap(), note);
+        assert!(!folder.join("window.png").exists());
     }
 }

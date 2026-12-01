@@ -38,7 +38,7 @@ impl ExtractionRunner {
     pub fn start_with_observer(
         database: &Path,
         root: &Path,
-        observe: impl Fn(&str, &str) + Send + 'static,
+        observe: impl Fn(&str, Option<i64>) + Send + 'static,
     ) -> Result<Self> {
         let root = std::path::absolute(root)?;
         let mut catalogue = Catalogue::open(database)?;
@@ -142,7 +142,7 @@ fn remove_orphan(path: &Path) {
     if let Err(error) = fs::remove_dir_all(path)
         && error.kind() != io::ErrorKind::NotFound
     {
-        eprintln!("Could not remove an unregistered extraction directory: {error}");
+        eprintln!("Could not remove an unregistered extraction directory: {:?}", error.kind());
     }
 }
 
@@ -150,7 +150,7 @@ fn run_queue(
     catalogue: &mut Catalogue,
     staging: &Path,
     shared: &(Mutex<Control>, Condvar),
-    observe: impl Fn(&str, &str),
+    observe: impl Fn(&str, Option<i64>),
 ) {
     loop {
         let control = shared.0.lock().unwrap();
@@ -166,23 +166,19 @@ fn run_queue(
                  RETURNING id", [], |row| row.get::<_, i64>(0)).optional()
         };
         let Ok(Some(id)) = id else {
-            if let Err(error) = id {
-                observe(
-                    "extraction_error",
-                    &format!("Could not claim extraction job: {error}"),
-                );
-                eprintln!("Could not claim extraction job: {error}");
+            if id.is_err() {
+                observe("extraction_error", None);
             }
             drop(shared.1.wait_timeout(control, POLL).unwrap());
             continue;
         };
         drop(control);
 
-        observe("extraction_started", &format!("job={id}"));
+        observe("extraction_started", Some(id));
         let outcome = run_job(catalogue, staging, id, &shared.0);
         let status = match &outcome {
             Ok(Finish::Completed) => {
-                observe("extraction_finished", &format!("job={id} state=completed"));
+                observe("extraction_finished", Some(id));
                 continue;
             }
             Ok(Finish::Stopped) => ("stopped", None),
@@ -192,18 +188,17 @@ fn run_queue(
             ),
             Err(error) => ("failed", Some(error.to_string())),
         };
-        if let Err(error) = catalogue.conn.execute(
+        if catalogue.conn.execute(
             "UPDATE extraction_job SET state = ?2, reason = ?3, finished_at = unixepoch() WHERE id = ?1",
-            params![id, status.0, status.1]) {
-            observe("extraction_error", &format!("Could not finish extraction job {id}: {error}"));
-            eprintln!("Could not finish extraction job {id}: {error}");
+            params![id, status.0, status.1]).is_err() {
+            observe("extraction_error", Some(id));
         }
-        if let Err(error) = outcome {
-            observe("extraction_failed", &format!("job={id}: {error}"));
+        if outcome.is_err() {
+            observe("extraction_failed", Some(id));
         } else {
             observe(
                 "extraction_finished",
-                &format!("job={id} state={}", status.0),
+                Some(id),
             );
         }
     }

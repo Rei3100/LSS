@@ -107,15 +107,28 @@ REPORT_NAME = re.compile(r"\d{8}-\d{6}(?:-\d{3})?")
 
 def reports_root(env):
     if env.get("AN_REPORTS_DIR"):
-        return Path(os.path.abspath(env["AN_REPORTS_DIR"]))
+        return Path(env["AN_REPORTS_DIR"])
     if env.get("LOCALAPPDATA"):
-        return Path(os.path.abspath(env["LOCALAPPDATA"])) / "audio-next" / "reports"
+        return Path(env["LOCALAPPDATA"]) / "audio-next" / "reports"
     return None
 
 
 def report_folders(root):
-    if root is None or not real_directory(root):
-        return []
+    if root is None or not root.is_absolute() or ".." in root.parts:
+        raise ValueError("The reports directory is not configured as an absolute local path")
+    if os.name == "nt":
+        import ctypes
+        if not re.fullmatch(r"[A-Za-z]:", root.drive) or ctypes.windll.kernel32.GetDriveTypeW(
+            ctypes.c_wchar_p(root.anchor)
+        ) not in (2, 3):
+            raise ValueError("The reports directory must be on a local volume")
+    for part in (*reversed(root.parents), root):
+        try:
+            part.lstat()
+        except FileNotFoundError:
+            return []
+        if not real_directory(part):
+            raise ValueError("The reports directory has a link or a non-directory component")
     return [
         path for path in sorted(root.iterdir())
         if REPORT_NAME.fullmatch(path.name) and real_directory(path)
@@ -124,11 +137,15 @@ def report_folders(root):
 
 def unread_reports(root):
     unread = []
-    for path in report_folders(root):
-        try:
-            (path / "read.marker").lstat()
-        except FileNotFoundError:
-            unread.append(str(path))
+    try:
+        for path in report_folders(root):
+            try:
+                (path / "read.marker").lstat()
+            except FileNotFoundError:
+                unread.append(str(path))
+    except (OSError, ValueError) as error:
+        reason = str(error) if isinstance(error, ValueError) else "Could not read the reports directory"
+        return {"status": "UNKNOWN", "reason": reason}
     return {"unread_count": len(unread), "unread_folders": unread}
 
 
@@ -160,10 +177,7 @@ def main():
         return
     volumes, warnings = space()
     result = {"storage_warnings": warnings, "volumes": volumes}
-    try:
-        result["reports"] = unread_reports(root)
-    except OSError:
-        result["reports"] = {"status": "UNKNOWN"}
+    result["reports"] = unread_reports(root)
     result.update(snapshot(args.repo, github=args.github))
     result["storage_leftovers"] = list(inventory())
     print(json.dumps(result))

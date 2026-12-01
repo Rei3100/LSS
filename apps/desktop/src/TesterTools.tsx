@@ -17,36 +17,40 @@ export function TesterTools() {
   const [build, setBuild] = useState<BuildInfo>({ displayName: product.displayName, revision: 'dev', diagnostic: false })
   const [note, setNote] = useState('')
   const [status, setStatus] = useState('')
+  const [image, setImage] = useState<string>()
+  const [capturing, setCapturing] = useState(false)
   const [saving, setSaving] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
 
   useEffect(() => {
     void invoke<BuildInfo>('build_info').then(setBuild).catch(() => {})
     const shortcut = (event: KeyboardEvent) => {
-      if (isReportShortcut(event)) {
+      if (isReportShortcut(event) && !dialog.current?.open && !dialog.current?.dataset.capturing) {
         event.preventDefault()
         dialog.current?.showModal()
       }
     }
-    const log = (message: string) => { void invoke('ui_error', { message }).catch(() => {}) }
-    const error = (event: ErrorEvent) => log(event.message)
-    const rejection = (event: PromiseRejectionEvent) => log(String(event.reason))
+    const log = () => { void invoke('ui_error').catch(() => {}) }
     window.addEventListener('keydown', shortcut)
-    window.addEventListener('error', error)
-    window.addEventListener('unhandledrejection', rejection)
+    window.addEventListener('error', log)
+    window.addEventListener('unhandledrejection', log)
     return () => {
       window.removeEventListener('keydown', shortcut)
-      window.removeEventListener('error', error)
-      window.removeEventListener('unhandledrejection', rejection)
+      window.removeEventListener('error', log)
+      window.removeEventListener('unhandledrejection', log)
     }
   }, [])
 
-  async function save() {
-    setSaving(true)
+  async function capture() {
+    const form = dialog.current
+    if (!form) return
+    setCapturing(true)
     setStatus('')
-    dialog.current?.close()
+    setImage(undefined)
+    form.dataset.capturing = 'true'
+    form.close()
     try {
-      // Let the window paint the underlying screen before requesting native capture.
+      // Allow the report dialog to disappear before capturing the application window.
       await new Promise<void>(resolve => {
         const timeout = window.setTimeout(resolve, 250)
         requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -54,12 +58,27 @@ export function TesterTools() {
           resolve()
         }))
       })
-      const path = await invoke<string>('save_report', { note })
+      setImage(await invoke<string>('preview_report_image'))
+    } catch {
+      setStatus('画像を取得できませんでした。画像なしで保存できます。')
+    } finally {
+      form.showModal()
+      delete form.dataset.capturing
+      setCapturing(false)
+    }
+  }
+
+  async function save() {
+    setSaving(true)
+    setStatus('')
+    try {
+      const path = await invoke<string>('save_report', { note, image: image ?? null })
+      dialog.current?.close()
       setNote('')
-      setStatus('保存しました ' + path)
+      setImage(undefined)
+      setStatus('保存しました。 ' + path)
     } catch (error) {
-      setStatus('保存できませんでした。' + String(error))
-      dialog.current?.showModal()
+      setStatus('保存できませんでした。 ' + String(error))
     } finally {
       setSaving(false)
     }
@@ -68,22 +87,29 @@ export function TesterTools() {
   return <>
     <details className="tester-tools">
       <summary data-testid="build-version">{build.displayName} {build.revision}</summary>
-      <button type="button" data-testid="open-report" onClick={() => { setStatus(''); dialog.current?.showModal() }}>
+      <button type="button" data-testid="open-report" disabled={capturing || saving} onClick={() => { setStatus(''); dialog.current?.showModal() }}>
         不具合を記録
       </button>
       {build.diagnostic && <button type="button" onClick={() => {
         void invoke('open_devtools').catch(error => setStatus(String(error)))
       }}>開発者ツール</button>}
-      {status && <small role="status">{status}</small>}
+      {status && !capturing && !saving && !dialog.current?.open && <small role="status">{status}</small>}
     </details>
-    <dialog ref={dialog} className="report-dialog" aria-label="不具合を記録">
-      <form onSubmit={event => { event.preventDefault(); if (!saving) void save() }}>
+    <dialog ref={dialog} onCancel={event => { if (saving) event.preventDefault(); else setImage(undefined) }} className="report-dialog" aria-label="不具合を記録">
+      <form onSubmit={event => { event.preventDefault(); if (!saving && !capturing) void save() }}>
         <label>不具合を記録
-          <textarea data-testid="report-note" value={note} maxLength={2000} required
+          <textarea data-testid="report-note" value={note} maxLength={2000} required disabled={saving}
             onChange={event => setNote(event.currentTarget.value)} />
         </label>
+        <button type="button" data-testid="capture-report-image" disabled={saving || capturing}
+          onClick={() => void capture()}>画像を確認する</button>
+        {image && <>
+          <img data-testid="report-image" src={`data:image/png;base64,${image}`} alt="保存する画像のプレビュー"
+            style={{ maxWidth: '100%', maxHeight: '45vh', objectFit: 'contain' }} />
+          <button type="button" disabled={saving} onClick={() => setImage(undefined)}>画像を外す</button>
+        </>}
         {status && <small role="status">{status}</small>}
-        <button type="button" onClick={() => dialog.current?.close()}>閉じる</button>
+        <button type="button" disabled={saving} onClick={() => { setImage(undefined); dialog.current?.close() }}>閉じる</button>
         <button type="submit" data-testid="save-report" disabled={saving || !note.trim()}>保存</button>
       </form>
     </dialog>

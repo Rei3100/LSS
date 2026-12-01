@@ -1,6 +1,7 @@
 """Exercise the release app through its isolated WebView2 session."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -586,7 +587,7 @@ def check_extraction(page, track, details, playing_id=None):
     return job_id
 
 
-def check_tester_report(page, directory):
+def check_tester_report(page, directory, *, attach_image):
     from cdp import wait_for
 
     page.key("B", "KeyB", 66, modifiers=10)  # Ctrl + Shift
@@ -594,12 +595,23 @@ def check_tester_report(page, directory):
              "The report keyboard shortcut did not open the dialog")
     page.eval(f"document.querySelector({json.dumps(testid('report-note'))}).focus()")
     page.call("Input.insertText", text="Acceptance report")
+    if attach_image:
+        page.click(testid("capture-report-image"))
+        wait_for(lambda: page.eval(
+            "document.querySelector('[data-testid=report-image]')?.naturalWidth > 0"
+        ), "The report image could not be previewed")
+        require(page.eval("document.querySelector('[data-testid=report-note]').value")
+                == "Acceptance report", "The note changed during image capture")
+        preview = base64.b64decode(page.eval(
+            "document.querySelector('[data-testid=report-image]').src.split(',')[1]"
+        ))
+    existing = set(directory.iterdir()) if directory.is_dir() else set()
     page.click(testid("save-report"))
 
     def saved():
         if directory.is_dir():
             return next((path for path in directory.iterdir()
-                         if not path.name.startswith(".") and path.is_dir()), None)
+                         if path not in existing and not path.name.startswith(".") and path.is_dir()), None)
         return None
 
     folder = wait_for(saved, "No report folder in AN_REPORTS_DIR")
@@ -607,8 +619,13 @@ def check_tester_report(page, directory):
             "The saved note differs")
     require((folder / "metadata.json").is_file() and (folder / "logs.jsonl").is_file(),
             "The report metadata or log snapshot is missing")
-    require(any((folder / name).is_file() for name in ("window.png", "screenshot-error.txt")),
-            "The report has neither a screenshot nor a failure reason")
+    image = folder / "window.png"
+    if attach_image:
+        require(preview.startswith(b"\x89PNG\r\n\x1a\n")
+                and image.is_file() and image.read_bytes() == preview,
+                "The previewed PNG was not saved")
+    else:
+        require(not image.exists(), "The report attached an image without being asked")
     return folder.name
 
 
@@ -628,11 +645,11 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
     muted = False
     worker = {} if deployed_worker else worker_environment(worker_python, models_dir)
 
-    def launch(root):
+    def launch(root, *, diagnostic=False):
         nonlocal page, process
         port = free_port()
         environment = dict(os.environ, AN_STATE_DIR=str(root / "state"),
-                           AN_REPORTS_DIR=str(root / "reports"), AN_DIAGNOSTIC="1",
+                           AN_REPORTS_DIR=str(root / "reports"), AN_DIAGNOSTIC="1" if diagnostic else "0",
                            WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"),
                            WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
                                f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1"))
@@ -718,7 +735,14 @@ def run(executable, evidence, worker_python=None, models_dir=None, real_input=No
             details["startupLogged"] = True
         with report.stage("tester_report", "Saved a local report in the configured reports directory") as details:
             connected()
-            details["folder"] = check_tester_report(page, root / "reports")
+            normal = page.eval("""window.__TAURI_INTERNALS__.invoke('open_devtools')
+                .then(() => 'opened', error => String(error))""")
+            require(normal == "Start the app in diagnostic mode", "Normal startup allowed developer tools")
+            details["normalFolder"] = check_tester_report(page, root / "reports", attach_image=False)
+            close_app()
+            launch(root, diagnostic=True)
+            wait_for(lambda: page.invoke("build_info")["diagnostic"], "Diagnostic startup was not enabled")
+            details["diagnosticFolder"] = check_tester_report(page, root / "reports", attach_image=True)
         with report.stage("volume", "Set and observed zero volume before playback"):
             connected()
             page.invoke("set_volume", volume=0)

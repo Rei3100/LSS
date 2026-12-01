@@ -45,7 +45,7 @@ impl Desktop {
         let database = dir.join("catalogue.sqlite3");
         Catalogue::open(&database)?;
         let extraction =
-            ExtractionRunner::start_with_observer(&database, dir, crate::diagnostics::record)
+            ExtractionRunner::start_with_observer(&database, dir, crate::diagnostics::extraction)
                 .map_err(message);
         Ok(Arc::new(Self {
             database,
@@ -346,7 +346,7 @@ fn duration_ms(samples: Option<u64>, rate: Option<u32>) -> Option<u64> {
 
 fn message(error: impl Display) -> String {
     let text = error.to_string();
-    crate::diagnostics::record("command_error", &text);
+    crate::diagnostics::record(crate::diagnostics::Event::CommandError, None);
     text
 }
 
@@ -560,6 +560,7 @@ pub fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R
     builder.invoke_handler(tauri::generate_handler![
         crate::diagnostics::build_info,
         crate::diagnostics::save_report,
+        crate::diagnostics::preview_report_image,
         crate::diagnostics::ui_error,
         crate::diagnostics::open_devtools,
         list_tracks,
