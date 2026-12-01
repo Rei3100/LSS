@@ -422,6 +422,20 @@ def start_ready(home, model, profile):
     raise RuntimeError('Strata did not become healthy within 1200 seconds; inspect the private runtime logs')
 
 
+def call_until_started(command):
+    """Run a gpu_run launch; a start deferred for the owner's load waits and retries.
+
+    Callers such as the Strata updater's validation expect a run, not a deferral, as the
+    launch formerly waited for the GPU lease.
+    """
+    from pc_state import DEFERRED
+    while (code := subprocess.call(command, creationflags=FLAGS, stdin=subprocess.DEVNULL,
+                                   stdout=sys.stdout, stderr=sys.stderr)) == DEFERRED:
+        print("[strata_dev] start deferred for the owner's load; retrying in 60 s", file=sys.stderr, flush=True)
+        time.sleep(60)
+    return code
+
+
 def worker(home, model, args):
     from gpu_run import memory_headroom
     commit, ram = memory_headroom()
@@ -625,8 +639,7 @@ def main():
         if args.command == 'trial':
             command[4:4] = ['--cap-receipt', str(args.out / 'cap.json')]
             return supervise_trial(command, args.out)
-        return subprocess.call(command,
-                               creationflags=FLAGS, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
+        return call_until_started(command)
     return 0
 
 

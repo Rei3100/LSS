@@ -311,8 +311,9 @@ def test_gpu_revalidates_after_acquiring_and_waits_outside(monkeypatch):
     monkeypatch.setattr(pc_state, "clear_now", lambda needs: events.append("fresh load") or next(readings))
     monkeypatch.setattr(gpu_run, "_run_with_lease", lambda *args: events.append("run") or 0)
     assert gpu_run._run_reserved(SimpleNamespace(purpose="test"), ["unused"], {}) == 0
-    assert events == ["wait memory", "check", "acquire", "fresh memory", "fresh load", "release",
-                      "wait memory", "check", "acquire", "fresh memory", "fresh load", "run", "release"]
+    # Owner load is checked before the memory wait, which follows any stop of the predecessor.
+    assert events == ["check", "wait memory", "acquire", "fresh memory", "fresh load", "release",
+                      "check", "wait memory", "acquire", "fresh memory", "fresh load", "run", "release"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows API")
@@ -640,3 +641,45 @@ def test_storage_query_ignores_jobs_without_enabled_accounting(monkeypatch):
     with pc_state.registered_job("outer", storage=True), pc_state.registered_job("inner"):
         assert pc_state.job_storage() == {"outer": ({11}, (2, 5))}
     assert calls == [("outer", True)]
+
+
+def test_gpu_step_stops_its_predecessor_before_waiting_for_memory(monkeypatch, tmp_path):
+    events = []
+
+    @contextmanager
+    def acquire(*args, **kwargs):
+        yield
+
+    import scripts.batch as batch_module
+    request = tmp_path / "stop.json"
+    pc_state.write_state(request, {"patterns": ["predecessor"]})
+    monkeypatch.setattr(gpu_lease, "WindowsMutexLease", lambda: SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(gpu_run, "wait_for_memory", lambda *args, **kwargs: events.append("wait memory"))
+    monkeypatch.setattr(pc_state, "check", lambda *args, **kwargs: events.append("check") or 0)
+    monkeypatch.setattr(batch_module, "stop_matching", lambda patterns: events.append("stop") or [101])
+    monkeypatch.setattr(gpu_run, "memory_headroom", lambda: (float("inf"), float("inf")))
+    monkeypatch.setattr(pc_state, "clear_now", lambda needs: True)
+    monkeypatch.setattr(gpu_run, "_run_with_lease", lambda *args: events.append("run") or 0)
+    args = SimpleNamespace(purpose="test", stop_request=request)
+    assert gpu_run._run_reserved(args, ["unused"], {}) == 0
+    assert events == ["check", "stop", "wait memory", "run"]
+
+
+def test_a_batch_gpu_step_leaves_the_memory_wait_to_gpu_run(monkeypatch, tmp_path):
+    import storage_budget
+    from contextlib import nullcontext
+
+    import gpu_run as plain_gpu_run  # batch imports it by this name
+
+    waited = []
+    monkeypatch.setenv(storage_budget.TOKEN_ENV, "test")
+    monkeypatch.setattr(storage_budget, "command", lambda command, **kwargs: command)
+    monkeypatch.setattr(plain_gpu_run, "wait_for_memory", lambda *args, **kwargs: waited.append(True))
+    monkeypatch.setattr(storage_budget, "owned_child", lambda *args, **kwargs: nullcontext(SimpleNamespace(pid=1)))
+    monkeypatch.setattr(plain_gpu_run, "_run_capped", lambda *args: 0)
+    for wait_memory in (False, True):
+        waited.clear()
+        assert batch.run_command(["python", "-c", "pass"], tmp_path, tmp_path / "log.txt", 1.0,
+                                 wait_memory=wait_memory) == 0
+        assert waited == ([True] if wait_memory else [])
+

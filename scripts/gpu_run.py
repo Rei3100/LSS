@@ -405,18 +405,19 @@ def _run_reserved(args, command, environment) -> int:
         print(line, file=sys.stderr, flush=True)
 
     while True:
-        wait_for_memory(args.purpose, log=report)
         if not stop_details and pc_state.check(needs, report=report):
             return _deferred(args, "sustained owner load on requested resources", **stop_details)
         if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
             return deferred
-        command, environment_for_child = dev_launch.prepare(command, environment)
         if not stop_details and (patterns := request.pop("patterns", [])):
             from scripts.batch import stop_matching
 
             if stopped := stop_matching(patterns):
                 stop_details["stopped"] = stopped
                 pc_state.write_state(stop_request, stop_details)
+        # The stopped predecessor's memory counts as free from here on.
+        wait_for_memory(args.purpose, log=report)
+        command, environment_for_child = dev_launch.prepare(command, environment)
         with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
             commit, ram = memory_headroom()
             if (deferred := _check_quiet_mode(args, **stop_details)) is not None:

@@ -213,7 +213,7 @@ def publish_marker(marker: Path, text: str) -> None:
 
 
 def run_command(command: list[str], cwd: Path, log: Path, duty: float, *, storage_gb: float | None = None,
-                storage_paths=(), archive_paths=()) -> int:
+                storage_paths=(), archive_paths=(), wait_memory=True) -> int:
     require_evidence_writable(log)
     import storage_budget
     try:
@@ -225,8 +225,9 @@ def run_command(command: list[str], cwd: Path, log: Path, duty: float, *, storag
                                      paths=[str(cwd), str(log.parent), *storage_paths, *archive_paths],
                                      archive_paths=archive_paths)
     import gpu_run  # the one load-cap implementation
-    with open(log, "a", encoding="utf-8") as out:
-        gpu_run.wait_for_memory(log.stem, log=lambda line: out.write(line + "\n"))
+    if wait_memory:  # a GPU step waits inside gpu_run, after its predecessor is stopped
+        with open(log, "a", encoding="utf-8") as out:
+            gpu_run.wait_for_memory(log.stem, log=lambda line: out.write(line + "\n"))
     flags = dev_launch.creation_flags()
     exe = str(Path(shutil.which(command[0]) or command[0]).resolve())
     with open(log, "ab") as out:
@@ -306,7 +307,8 @@ def _run_step(step, command, cwd, log, duty, base, receipt_path, receipt, row, s
                 deferred = False
             rc = run_command(command, cwd, log, duty, storage_gb=step.get("storage_gb"),
                              storage_paths=[str(_resolve(base, p)) for p in step.get("storage_paths", [])],
-                             archive_paths=[str(_resolve(base, p)) for p in step.get("archive_paths", [])])
+                             archive_paths=[str(_resolve(base, p)) for p in step.get("archive_paths", [])],
+                             wait_memory=not gpu)
             result = pc_state.read_state(marker) if gpu and rc == pc_state.DEFERRED else None
             if result is None:
                 return rc

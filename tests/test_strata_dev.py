@@ -255,3 +255,16 @@ def test_profile_engine_args_rejects_engine_profiles_outside_measured_settings(m
         'engine_profiles': {'qwen36': {'--max-context': '9'}}})
     with pytest.raises(ValueError, match='only measured'):
         strata.profile_engine_args('qwen36')
+
+
+def test_a_deferred_launch_waits_and_retries(monkeypatch):
+    from pc_state import DEFERRED
+    strata_dev = strata
+
+    codes = iter([DEFERRED, DEFERRED, 0])
+    sleeps = []
+    monkeypatch.setattr(strata_dev.subprocess, "call", lambda *args, **kwargs: next(codes))
+    monkeypatch.setattr(strata_dev.time, "sleep", sleeps.append)
+    assert strata_dev.call_until_started(["unused"]) == 0
+    assert sleeps == [60, 60]
+
