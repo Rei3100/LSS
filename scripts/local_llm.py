@@ -60,7 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gpu_run  # noqa: E402  (memory admission helpers, holder file)
-from workers.separation.an_separation.gpu_lease import WindowsMutexLease  # noqa: E402
+from scripts.gpu_lease import WindowsMutexLease  # noqa: E402
 from stage import stage_path  # noqa: E402
 from machine_config import load_config  # noqa: E402
 

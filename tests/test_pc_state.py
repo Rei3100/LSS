@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import batch, dev_launch, gpu_run, pc_state, strata_process_job, whatsnext
-from workers.separation.an_separation import gpu_lease
+from scripts import gpu_lease
 
 
 @pytest.fixture(autouse=True)

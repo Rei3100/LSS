@@ -574,7 +574,7 @@ class Embedder:
         return self.embed([f"Instruct: {QUERY_INSTRUCT}\nQuery:{q}"])[0]
 
 
-LEASE_NAME = r"Local\LSS-CUDA-Device-0-v1"  # the named mutex of lss.core.gpu_lease
+LEASE_NAME = r"Local\LSS-CUDA-Device-0-v1"  # the named mutex of scripts/gpu_lease.py (MUTEX_NAME, device 0)
 
 
 def lease_free(wait: float) -> bool:

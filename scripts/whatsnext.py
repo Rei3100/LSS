@@ -109,11 +109,18 @@ def snapshot(root=ROOT, environ=None, github=False):
 REPORT_NAME = re.compile(r"\d{8}-\d{6}(?:-\d{3})?")
 
 
-def reports_root(env):
-    if env.get("AN_REPORTS_DIR"):
-        return Path(env["AN_REPORTS_DIR"])
+def reports_root(env, product_file=None):
+    """Where the product saves tester reports, as its product.json says; None when it has no reports."""
+    try:
+        product = json.loads(Path(product_file or ROOT / "product.json").read_text(encoding="utf-8"))
+        reports = product["testerReports"]
+        variable, relative = reports["environment"], reports["localAppData"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if env.get(variable):
+        return Path(env[variable])
     if env.get("LOCALAPPDATA"):
-        return Path(env["LOCALAPPDATA"]) / "audio-next" / "reports"
+        return Path(env["LOCALAPPDATA"]).joinpath(*relative.split("/"))
     return None
 
 
