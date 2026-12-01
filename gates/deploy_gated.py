@@ -348,10 +348,13 @@ def deploy(state, plan):
         raise ValueError("checkout_clean: deployment checkout has local changes")
     if sha(plan.manifest_path) != plan.manifest_digest:
         raise ValueError("frozen_candidate: manifest changed after preflight")
+    legacy_launcher = repo / "deploy-to-freesoft.ps1"
+    if not legacy_launcher.is_file():
+        raise ValueError("This checkout has no legacy deployment launcher")
     command = [sys.executable, "-B", str(repo / "scripts" / "hidden_run.py"),
                "--log", state["deploy_log"], "--receipt", state["launch_receipt"],
                "--cwd", str(repo), "--", str(plan.pwsh), "-NoProfile", "-NonInteractive", "-File",
-               str(repo / "deploy-to-freesoft.ps1"), "-BuildOutput", str(plan.package_dir),
+               str(legacy_launcher), "-BuildOutput", str(plan.package_dir),
                "-DeployBase", str(plan.deploy_base), "-KeepPrevious"]
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
 

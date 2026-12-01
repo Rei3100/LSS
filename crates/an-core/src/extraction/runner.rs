@@ -1,0 +1,717 @@
+use super::{Result, encode_path, params, source_from_row};
+use crate::{AudioInfo, Catalogue, Source, audio::probe, catalogue::milliseconds};
+
+use std::{
+    env, fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const POLL: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+struct Control {
+    paused: bool,
+    closing: bool,
+}
+
+pub struct ExtractionRunner {
+    root: PathBuf,
+    control: Arc<(Mutex<Control>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ExtractionRunner {
+    pub fn start(database: &Path, root: &Path) -> Result<Self> {
+        let root = std::path::absolute(root)?;
+        let mut catalogue = Catalogue::open(database)?;
+        let staging = root.join("extraction-staging");
+        let derived = root.join("derived");
+        fs::create_dir_all(&staging)?;
+        fs::create_dir_all(&derived)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("extraction.lock"))?;
+        lock.try_lock()?;
+        reconcile(&mut catalogue, &staging, &derived)?;
+
+        let control = Arc::new((Mutex::new(Control::default()), Condvar::new()));
+        let shared = control.clone();
+        let thread = thread::Builder::new()
+            .name("extraction-runner".into())
+            .spawn(move || {
+                let _lock = lock;
+                run_queue(&mut catalogue, &staging, &shared);
+            })?;
+        Ok(Self {
+            root,
+            control,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn paused(&self) -> bool {
+        self.control.0.lock().unwrap().paused
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.control.0.lock().unwrap().paused = paused;
+        self.wake();
+    }
+
+    pub fn wake(&self) {
+        self.control.1.notify_one();
+    }
+}
+
+impl Drop for ExtractionRunner {
+    fn drop(&mut self) {
+        self.control.0.lock().unwrap().closing = true;
+        self.wake();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn reconcile(catalogue: &mut Catalogue, staging: &Path, derived: &Path) -> Result<()> {
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry.file_name().to_string_lossy().starts_with("attempt-")
+        {
+            remove_orphan(&entry.path());
+        }
+    }
+    for entry in fs::read_dir(derived)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("extraction-"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|id| *id > 0)
+        else {
+            continue;
+        };
+        if name != format!("extraction-{id}").as_str() || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let registered = catalogue.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM extraction_job WHERE id = ?1 AND state = 'completed')",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !registered {
+            remove_orphan(&entry.path());
+        }
+    }
+    catalogue.conn.execute(
+        "UPDATE extraction_job SET state = 'resumable', finished_at = unixepoch(),
+         reason = 'The app closed before the job finished'
+         WHERE state IN ('running', 'stop_requested')",
+        [],
+    )?;
+    Ok(())
+}
+
+fn remove_orphan(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("Could not remove an unregistered extraction directory: {error}");
+    }
+}
+
+fn run_queue(catalogue: &mut Catalogue, staging: &Path, shared: &(Mutex<Control>, Condvar)) {
+    loop {
+        let control = shared.0.lock().unwrap();
+        if control.closing {
+            return;
+        }
+        let id = if control.paused {
+            Ok(None)
+        } else {
+            catalogue.conn.query_row(
+                "UPDATE extraction_job SET state = 'running', started_at = unixepoch()
+                 WHERE id = (SELECT id FROM extraction_job WHERE state = 'queued' ORDER BY id LIMIT 1)
+                 RETURNING id", [], |row| row.get::<_, i64>(0)).optional()
+        };
+        let Ok(Some(id)) = id else {
+            if let Err(error) = id {
+                eprintln!("Could not claim extraction job: {error}");
+            }
+            drop(shared.1.wait_timeout(control, POLL).unwrap());
+            continue;
+        };
+        drop(control);
+
+        let outcome = run_job(catalogue, staging, id, &shared.0);
+        let status = match &outcome {
+            Ok(Finish::Completed) => continue,
+            Ok(Finish::Stopped) => ("stopped", None),
+            Ok(Finish::Interrupted) => (
+                "resumable",
+                Some("The app closed during extraction".to_owned()),
+            ),
+            Err(error) => ("failed", Some(error.to_string())),
+        };
+        if let Err(error) = catalogue.conn.execute(
+            "UPDATE extraction_job SET state = ?2, reason = ?3, finished_at = unixepoch() WHERE id = ?1",
+            params![id, status.0, status.1]) {
+            eprintln!("Could not finish extraction job {id}: {error}");
+        }
+    }
+}
+
+enum Finish {
+    Completed,
+    Stopped,
+    Interrupted,
+}
+
+struct Input {
+    source: Source,
+    hash: Vec<u8>,
+    request: String,
+    destination: PathBuf,
+}
+
+struct Worker {
+    child: Child,
+    messages: mpsc::Receiver<io::Result<String>>,
+}
+
+impl Worker {
+    fn start(catalogue: &Catalogue) -> Result<Self> {
+        let exe = env::current_exe().ok();
+        let configured_python = setting(catalogue, "AN_WORKER_PYTHON")?;
+        let deployed_python = configured_python.is_none();
+        let (python, models) = worker_paths(
+            configured_python,
+            setting(catalogue, "AN_MODELS_DIR")?,
+            exe.as_deref(),
+        )?;
+        let mut command = Command::new(&python);
+        if deployed_python {
+            command.args(["-I", "-B", "-X", "utf8"]);
+        }
+        // GUI builds can have no inherited stderr handle. Python redirects diagnostics here.
+        command
+            .args(["-m", "an_separation", "--models-dir"])
+            .arg(models)
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let mut child = command.spawn().map_err(|err| {
+            format!(
+                "Could not start the extraction worker ({}): {err}",
+                python.display()
+            )
+        })?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (send, messages) = mpsc::sync_channel(32);
+        let worker = Self { child, messages };
+        thread::Builder::new()
+            .name("extraction-stdout".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    if send.send(line).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(worker)
+    }
+
+    fn send(&mut self, request: Value) -> Result<()> {
+        let stdin = self.child.stdin.as_mut().expect("piped stdin");
+        serde_json::to_writer(&mut *stdin, &request)?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn setting(catalogue: &Catalogue, name: &str) -> Result<Option<PathBuf>> {
+    let stored = || {
+        catalogue
+            .conn
+            .query_row("SELECT value FROM setting WHERE key = ?1", [name], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+    };
+    if let Some(value) = env::var_os(name).filter(|value| !value.is_empty()) {
+        return Ok(Some(value.into()));
+    }
+    Ok(stored()?
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from))
+}
+
+fn worker_paths(
+    python: Option<PathBuf>,
+    models: Option<PathBuf>,
+    exe: Option<&Path>,
+) -> Result<(PathBuf, PathBuf)> {
+    let releases = exe
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|path| path.file_name().is_some_and(|name| name == "releases"));
+    let root = releases.and_then(Path::parent);
+    let python = match python {
+        Some(path) => path,
+        None => {
+            let pointer = root.map(|root| root.join("runtime/current.txt")).ok_or(
+                "AN_WORKER_PYTHON is not configured and the executable is outside releases/<version>",
+            )?;
+            let name = fs::read_to_string(&pointer).map_err(|err| {
+                format!(
+                    "AN_WORKER_PYTHON is not configured and could not read {}: {err}",
+                    pointer.display()
+                )
+            })?;
+            let name = name.trim_start_matches('\u{feff}').trim();
+            let mut components = Path::new(name).components();
+            if !name.starts_with("worker-")
+                || !matches!(components.next(), Some(Component::Normal(part)) if part == name)
+                || components.next().is_some()
+            {
+                return Err(format!("Invalid worker runtime name in {}", pointer.display()).into());
+            }
+            let path = pointer.with_file_name(name).join("python.exe");
+            if !path.is_file() {
+                return Err(format!(
+                    "AN_WORKER_PYTHON is not configured and the deployed worker was not found: {}",
+                    path.display()
+                )
+                .into());
+            }
+            path
+        }
+    };
+    let (models, source) = match models {
+        Some(path) => (path, "AN_MODELS_DIR"),
+        None => (
+            root.ok_or(
+                "AN_MODELS_DIR is not configured and the executable is outside releases/<version>",
+            )?
+            .join("models"),
+            "The deployed models directory (AN_MODELS_DIR is not configured)",
+        ),
+    };
+    if !models.is_dir() {
+        return Err(format!("{source} is not a directory: {}", models.display()).into());
+    }
+    Ok((python, models))
+}
+
+#[cfg(test)]
+mod worker_path_tests {
+    use super::*;
+
+    #[test]
+    fn finds_deployed_paths_and_preserves_explicit_overrides() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let exe = root.join("releases/v1/audio-next.exe");
+        let models = root.join("models");
+        let python = root.join("runtime/worker-abcd/python.exe");
+        fs::create_dir_all(python.parent().unwrap())?;
+        fs::create_dir(&models)?;
+        fs::write(root.join("runtime/current.txt"), "\u{feff}worker-abcd\r\n")?;
+        fs::write(&python, [])?;
+        assert_eq!(
+            worker_paths(None, None, Some(&exe))?,
+            (python.clone(), models.clone())
+        );
+
+        let configured_python = PathBuf::from("python-on-path");
+        let configured_models = root.join("custom-models");
+        fs::create_dir(&configured_models)?;
+        assert_eq!(
+            worker_paths(Some(configured_python.clone()), None, Some(&exe))?,
+            (configured_python, models)
+        );
+        assert_eq!(
+            worker_paths(None, Some(configured_models.clone()), Some(&exe))?,
+            (python, configured_models)
+        );
+        assert_eq!(
+            worker_paths(
+                None,
+                None,
+                Some(&root.join("releases/older/audio-next.exe"))
+            )?,
+            (
+                root.join("runtime/worker-abcd/python.exe"),
+                root.join("models")
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reports_missing_and_invalid_deployment_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let exe = root.join("releases/v1/audio-next.exe");
+        let pointer = root.join("runtime/current.txt");
+        let error = worker_paths(None, None, Some(&exe))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("AN_WORKER_PYTHON") && error.contains("current.txt"));
+
+        fs::create_dir(root.join("runtime"))?;
+        fs::write(&pointer, "worker-foo/../bar")?;
+        assert!(
+            worker_paths(None, None, Some(&exe))
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid worker runtime name")
+        );
+
+        fs::write(pointer, "worker-foo")?;
+        assert!(
+            worker_paths(None, None, Some(&exe))
+                .unwrap_err()
+                .to_string()
+                .contains("python.exe")
+        );
+        assert!(
+            worker_paths(Some("python".into()), None, Some(&exe))
+                .unwrap_err()
+                .to_string()
+                .contains("AN_MODELS_DIR")
+        );
+        Ok(())
+    }
+}
+
+fn stop_requested(catalogue: &Catalogue, id: i64) -> Result<bool> {
+    Ok(catalogue.conn.query_row(
+        "SELECT state = 'stop_requested' FROM extraction_job WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn event(catalogue: &Catalogue, id: i64, phase: &str, details: &Value) -> Result<()> {
+    catalogue.conn.execute(
+        "INSERT INTO extraction_event (job_id, phase, details) VALUES (?1, ?2, ?3)",
+        params![id, phase, details.to_string()],
+    )?;
+    Ok(())
+}
+
+fn run_job(
+    catalogue: &mut Catalogue,
+    staging: &Path,
+    id: i64,
+    control: &Mutex<Control>,
+) -> Result<Finish> {
+    let input = catalogue.conn.query_row(
+        "SELECT j.input_path, j.archive_entry, j.archive_index, c.content_hash, j.request, j.output_dir
+         FROM extraction_job j JOIN content c ON c.id = j.content_id WHERE j.id = ?1",
+        [id], |row| Ok(Input { source: source_from_row(row, 0)?, hash: row.get(3)?,
+            request: row.get(4)?, destination: row.get::<_, String>(5)?.into() }))?;
+    if stop_requested(catalogue, id)? {
+        return Ok(Finish::Stopped);
+    }
+    let attempt = tempfile::Builder::new()
+        .prefix("attempt-")
+        .tempdir_in(staging)?;
+    event(catalogue, id, "preparing_input", &Value::Null)?;
+    let (path, sha) = prepare_input(&input, attempt.path())?;
+    if control.lock().unwrap().closing {
+        return Ok(Finish::Interrupted);
+    }
+    if stop_requested(catalogue, id)? {
+        return Ok(Finish::Stopped);
+    }
+
+    let output = attempt.path().join("output");
+    let mut worker = Worker::start(catalogue)?;
+    let request_id = id.to_string();
+    worker.send(
+        json!({"v":1,"op":"extract","id":request_id,"input":unicode_path(&path)?,
+        "sounds":[input.request],"output_dir":unicode_path(&output)?}),
+    )?;
+    let mut cancelled = false;
+    loop {
+        if control.lock().unwrap().closing {
+            return Ok(Finish::Interrupted);
+        }
+        if !cancelled && stop_requested(catalogue, id)? {
+            // The result may already be buffered when the worker closes its input.
+            let _ = worker.send(json!({"v":1,"op":"cancel","id":request_id}));
+            cancelled = true;
+        }
+        let line = match worker.messages.recv_timeout(POLL) {
+            Ok(line) => line?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let status = worker
+                    .child
+                    .try_wait()?
+                    .map(|status| format!(" ({status})"))
+                    .unwrap_or_default();
+                return Err(format!("Separation worker closed stdout before sending a result{status}. Check the Python installation and worker dependencies.").into());
+            }
+        };
+        let message: Value = serde_json::from_str(&line)?;
+        if message["v"] != 1 || message["id"] != request_id {
+            return Err("Unexpected separation protocol version or job ID".into());
+        }
+        match message["type"].as_str() {
+            Some("progress") => event(
+                catalogue,
+                id,
+                message["phase"].as_str().ok_or("Missing phase")?,
+                &message,
+            )?,
+            Some("result") => {
+                drop(worker);
+                return match message["status"].as_str() {
+                    Some("cancelled") => Ok(Finish::Stopped),
+                    Some("error") => Err(format!(
+                        "{}: {}",
+                        message["code"].as_str().unwrap_or("worker_error"),
+                        message["message"]
+                            .as_str()
+                            .unwrap_or("Unknown worker error")
+                    )
+                    .into()),
+                    Some("ok") => {
+                        if message["input_sha256"] != sha {
+                            return Err("Worker input differs from the queued content".into());
+                        }
+                        event(catalogue, id, "registering", &Value::Null)?;
+                        publish(catalogue, id, &output, &input.destination, &message)?;
+                        Ok(Finish::Completed)
+                    }
+                    _ => Err("Unknown separation result status".into()),
+                };
+            }
+            _ => return Err("Unknown separation message type".into()),
+        }
+    }
+}
+
+fn unicode_path(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| "The worker requires Unicode paths".into())
+}
+
+fn prepare_input(input: &Input, staging: &Path) -> Result<(PathBuf, String)> {
+    let mut extracted = None;
+    let (path, reader): (PathBuf, Box<dyn Read>) = match &input.source {
+        Source::File(path) => (std::path::absolute(path)?, Box::new(fs::File::open(path)?)),
+        Source::ZipEntry {
+            archive: path,
+            entry,
+            index,
+        } => {
+            let name = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
+            let extension = Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .filter(|ext| ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()));
+            let path_out = staging.join(match extension {
+                Some(ext) => format!("input.{ext}"),
+                None => "input".to_owned(),
+            });
+            extracted = Some(fs::File::create(&path_out)?);
+            (path_out, crate::open_zip_audio(path, *index, entry)?)
+        }
+    };
+    let mut reader = BufReader::new(reader);
+    let mut blake = blake3::Hasher::new();
+    let mut sha = Sha256::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        blake.update(chunk);
+        sha.update(chunk);
+        if let Some(file) = &mut extracted {
+            file.write_all(chunk)?;
+        }
+        let size = chunk.len();
+        reader.consume(size);
+    }
+    if blake.finalize().as_bytes().as_slice() != input.hash {
+        return Err("Input content changed since it was registered".into());
+    }
+    Ok((path, format!("{:x}", sha.finalize())))
+}
+
+#[derive(Deserialize)]
+struct Item {
+    text: String,
+    status: String,
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+struct Output {
+    hash: blake3::Hash,
+    audio: AudioInfo,
+    size: i64,
+    mtime: i64,
+    name: String,
+}
+
+fn inspect_output(staging: &Path, file: &str) -> Result<Output> {
+    let name = Path::new(file);
+    if !matches!(name.components().next(), Some(Component::Normal(n)) if n == name.as_os_str())
+        || file.contains(['/', '\\', ':'])
+    {
+        return Err("Worker returned a path outside its output directory".into());
+    }
+    let path = staging.join(name);
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err("Worker output must be a regular file".into());
+    }
+    let hash = blake3::Hasher::new()
+        .update_reader(fs::File::open(&path)?)?
+        .finalize();
+    let file_handle = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    let metadata = file_handle.metadata()?;
+    file_handle.sync_all()?;
+    let audio = probe(
+        Box::new(file_handle),
+        name.extension().and_then(|ext| ext.to_str()),
+    )?;
+    Ok(Output {
+        hash,
+        audio,
+        size: metadata.len().try_into()?,
+        mtime: milliseconds(metadata.modified()?)?,
+        name: file.into(),
+    })
+}
+
+fn publish(
+    catalogue: &mut Catalogue,
+    id: i64,
+    staging: &Path,
+    destination: &Path,
+    response: &Value,
+) -> Result<()> {
+    let provenance = response["provenance"]
+        .as_object()
+        .ok_or("Missing worker provenance")?;
+    let items = response["items"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or("Missing worker results")?;
+    if !fs::symlink_metadata(staging)?.file_type().is_dir() {
+        return Err("Worker output directory is invalid".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut prepared = Vec::new();
+    for details in items {
+        let item: Item = serde_json::from_value(details.clone())?;
+        match (item.status.as_str(), item.files.is_empty()) {
+            ("done", false) | ("none" | "held" | "unsupported", true) => {}
+            _ => return Err("Worker result status and files disagree".into()),
+        }
+        let mut files = Vec::new();
+        for name in &item.files {
+            if !names.insert(name.to_lowercase()) {
+                return Err("Duplicate worker output path".into());
+            }
+            files.push(inspect_output(staging, name)?);
+        }
+        prepared.push((item, details, files));
+    }
+    if fs::read_dir(staging)?.count() != names.len() || destination.exists() {
+        return Err("Unexpected files or existing extraction destination".into());
+    }
+    fs::rename(staging, destination)?;
+    let registered = (|| -> Result<()> {
+        let tx = catalogue.conn.transaction()?;
+        for (item, details, files) in prepared {
+            if files.is_empty() {
+                tx.execute("INSERT INTO extraction_result (job_id, label, status, details) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, item.text, item.status, details.to_string()])?;
+            }
+            for file in files {
+                let path = encode_path(&destination.join(&file.name));
+                let hash = file.hash.as_bytes().as_slice();
+                tx.execute("INSERT INTO content (content_hash, codec, sample_rate, channels, bit_depth, duration_samples)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(content_hash) DO NOTHING",
+                    params![hash, file.audio.codec, file.audio.sample_rate, file.audio.channels, file.audio.bit_depth,
+                        file.audio.duration_samples.map(i64::try_from).transpose()?])?;
+                let content: i64 = tx.query_row(
+                    "SELECT id FROM content WHERE content_hash = ?1",
+                    [hash],
+                    |row| row.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO location (content_id, path, name, size, mtime, last_seen_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, unixepoch()*1000)",
+                    params![content, path, file.name, file.size, file.mtime],
+                )?;
+                let derived: i64 = tx.query_row(
+                    "INSERT INTO derived_item (content_id, kind, label)
+                    VALUES (?1, 'extraction', ?2) RETURNING id",
+                    params![content, item.text],
+                    |row| row.get(0),
+                )?;
+                let p: i64 = tx.query_row("INSERT INTO provenance (derived_item_id, tool, tool_version, model,
+                    runtime_version, parameters_json, output_hash)
+                    VALUES (?1, 'an_separation', ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                    params![derived, provenance.get("worker_version").and_then(Value::as_str).unwrap_or("unknown"),
+                        provenance.get("engines_used").map(Value::to_string), provenance.get("runtime").map(Value::to_string),
+                        json!({"worker":provenance,"item":details,"file":file.name,"input_sha256":response["input_sha256"]}).to_string(), hash],
+                    |row| row.get(0))?;
+                tx.execute("INSERT INTO provenance_input (provenance_id, input_index, content_id, start_sample, end_sample)
+                    SELECT ?2, 0, content_id, range_start, range_end FROM extraction_job WHERE id = ?1", params![id, p])?;
+                tx.execute("INSERT INTO extraction_result (job_id, derived_id, label, status, path, details)
+                    VALUES (?1, ?2, ?3, 'done', ?4, ?5)", params![id, derived, item.text, path, details.to_string()])?;
+            }
+        }
+        tx.execute("INSERT INTO extraction_event (job_id, phase, details) VALUES (?1, 'registered', 'null')", [id])?;
+        tx.execute("UPDATE extraction_job SET state = 'completed', finished_at = unixepoch(), worker_result = ?2
+            WHERE id = ?1", params![id, response.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if registered.is_err() {
+        // If cleanup is interrupted, startup reconciliation removes the unregistered directory.
+        let _ = fs::remove_dir_all(destination);
+    }
+    registered
+}

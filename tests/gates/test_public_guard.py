@@ -18,9 +18,9 @@ class PublicGuardTests(RepoTest):
         self.assertEqual(result["findings"], [])
 
     def test_delivered_sources_need_no_content_exceptions(self):
-        paths = ["gates/public_guard.py", "gates/migrate_to_public.py", "gates/README.md",
+        paths = ["gates/public_guard.py", "gates/README.md",
                  ".githooks/pre-commit", ".githooks/pre-push", "tests/gates/gate_support.py",
-                 "tests/gates/test_public_guard.py", "tests/gates/test_migrate_to_public.py"]
+                 "tests/gates/test_public_guard.py"]
         self.policy["include"] = ["*"]
         self.policy["max_blob_bytes"] = 1024 * 1024
         for path in paths:
@@ -117,6 +117,15 @@ class PublicGuardTests(RepoTest):
                 path = "src/fake." + suffix
                 self.admit_code(path, b"plain misleading data\n")
                 self.blocked("BINARY_OR_MEDIA")
+
+    def test_typescript_source_is_text(self):
+        self.admit_code("src/fake.ts", b"export const value = 1;\n")
+        proc, result = self.guard()
+        self.assertEqual(proc.returncode, 0, result)
+
+    def test_binary_transport_stream_is_blocked(self):
+        self.admit_code("src/fake.ts", (b"\x47\x40\x00\x10" + b"\x00" * 184) * 2)
+        self.blocked("BINARY_OR_MEDIA")
 
     def test_magic_misleading_extension(self):
         samples = {

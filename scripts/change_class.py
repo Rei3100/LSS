@@ -36,7 +36,7 @@ def classify_path(path: str, policy: dict) -> str:
         return "C"
     if path == POLICY:
         return "C"
-    # Highest class wins, independent of rule order; fnmatchcase '*' includes '/'.
+    # Protection paths take precedence over code and docs; fnmatchcase '*' includes '/'.
     return next((c for c in ("C", "B", "A") if any(
         fnmatch.fnmatchcase(path, p) for p in policy["classes"][c])), policy["default"])
 

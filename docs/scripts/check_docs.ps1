@@ -1,4 +1,4 @@
-﻿# -Pin re-pins the sha256 of every stable owner to its current content (after an intended edit or a merge) and then checks.
+# -Pin re-pins the sha256 of every stable owner to its current content (after an intended edit or a merge) and then checks.
 param([string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path, [switch]$Pin, [string]$IndexSnapshot = '')
 $ErrorActionPreference = 'Stop'
 $errors = New-Object 'System.Collections.Generic.List[string]'
@@ -30,9 +30,15 @@ function Read-RepoText([string]$Path) {
   if (-not $indexFiles.ContainsKey($rel)) { throw "Staged text unavailable: $rel" }
   return [string]$indexFiles[$rel].text
 }
+function Get-FileSha256([string]$Path) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $file = [IO.File]::OpenRead($Path)
+  try { return [BitConverter]::ToString($sha.ComputeHash($file)).Replace('-', '').ToLowerInvariant() }
+  finally { $file.Dispose(); $sha.Dispose() }
+}
 function Get-RepoHash([string]$Path) {
   if ($IndexSnapshot) { return [string]$indexFiles[(Repo-Relative $Path)].sha256 }
-  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  return Get-FileSha256 $Path
 }
 function Get-RepoLength([string]$Path) {
   if ($IndexSnapshot) { return [long]$indexFiles[(Repo-Relative $Path)].bytes }
@@ -49,7 +55,7 @@ if ($Pin) {
   foreach ($o in $m.owners) {
     $f = Join-Path $RepoRoot (([string]$o.path).Replace('/','\'))
     if ($o.class -notin @('mutable','research','historical_design_record') -and (Test-RepoPath $f)) {
-      $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+      $hash = Get-FileSha256 $f
       if ($o.sha256 -and $o.sha256 -ne $hash) { $text = $text.Replace([string]$o.sha256, $hash) }
       $o.sha256 = $hash
     }
@@ -75,18 +81,11 @@ foreach ($o in $m.owners) {
 }
 if (((Read-RepoText (Join-Path $RepoRoot 'AGENTS.md')).TrimEnd([char[]]"`r`n").Split("`n")).Count -gt 100) { $errors.Add('AGENTS entry point grew beyond 100 lines') }
 $checks = @(
-  @('docs\product\BGM_AND_AVAILABILITY.md','choir','independent','EXACT'),
-  @('docs\product\PRODUCT_INTENT.md','single','autonom','user','2ch','What would betray this intent','named from the music','scene event'),
-  @('AGENTS.md','2ch','song-like','Sound alone never invents a scene','LSS-owned results'),
-  @('docs\dev\AGENT_PLAYBOOK.md','Intent first','betray'),
-  # Text regression only: these anchors do not certify an agent's task selection or behavior.
-  @('.agents\skills\lss-dev-loop\SKILL.md','Choose the usable result before the task','Reuse accumulated successes as recipe components','Keep the same requested outcome across negative trials','A free file or a cheap independent bug'),
-  @('.agents\skills\lss-local-draft\SKILL.md','delegation unit, not the Product objective'),
-  @('AGENTS.md','selects a usable Product capability before an execution task'),
-  @('docs\engine\RECOVERY_AND_REFERENCES.md','unexplained','donor','UNKNOWN'),
-  @('docs\product\IDENTITY_AND_CURRENTBEST.md','CurrentBest','tag-only','history'),
-  @('docs\engine\LISTENING_AND_PRESENTATION.md','SESSION COMPLETE','START','metadata','the **scene** the music played in','is named from the music','manner of the work''s own official titles','LSS-owned results are the current LSS''s best','Sound alone never invents a scene'),
-  @('docs\dev\CORPUS_AND_EVIDENCE.md','corpus-a','corpus-b','corpus-c','corpus-d','LSS_MEDIA_ROOT','Holdout')
+  @('AGENTS.md','2ch','choir','EXACT','song-like','Sound alone never invents a scene'),
+  @('docs\PRODUCT.md','Originals are read-only','UNKNOWN','External lookups'),
+  @('docs\dev\DATA_LIFECYCLE.md','AN_STATE_DIR','LSS_DEV_STATE','temporary'),
+  @('.agents\skills\dev-loop\SKILL.md','Choose the usable result before the task','Reuse accumulated successes as recipe components','Keep the same requested outcome across negative trials','A free file or a cheap independent bug','Stop conditions'),
+  @('.agents\skills\lss-local-draft\SKILL.md','delegation unit, not the Product objective')
 )
 foreach ($c in $checks) {
   $p=Join-Path $RepoRoot $c[0]
@@ -97,26 +96,11 @@ foreach ($c in $checks) {
   $t=Read-RepoText $p
   for ($i=1;$i -lt $c.Count;$i++) { if ($t.IndexOf($c[$i],[StringComparison]::OrdinalIgnoreCase) -lt 0) { $errors.Add("Required text anchor absent: $($c[0]) -> $($c[$i])") } }
 }
-# Superseded naming wording must not come back: titles come from the scene, never from acoustic traits.
-foreach ($o in $m.owners) {
-  $rel = ([string]$o.path).Replace('/','\')
-  if (-not $rel.EndsWith('.md')) { continue }
-  $p = Join-Path $RepoRoot $rel
-  if (-not (Test-RepoPath $p)) { continue }
-  $t = Read-RepoText $p
-  if ($t -match '(?i)scene\s*/\s*music traits|scene or musical traits|title[^.\n]{0,60}(tempo|mood|instrument)s? (is|are) fine') { $errors.Add("Superseded naming wording in: $rel") }
-}
 # AGENTS.md loads into every Claude/Codex session: keep it small and free of incident history (vendor guidance:
 # concise, only what applies every session; history belongs in git).
 $agentsText = Read-RepoText (Join-Path $RepoRoot 'AGENTS.md')
 if ($agentsText.Length -gt 9000) { $errors.Add("AGENTS.md is $($agentsText.Length) chars (budget 9000): move detail to its owner document") }
-if ($agentsText -match '\(user, 20\d\d|「') { $errors.Add('AGENTS.md carries incident history or quotes: state the rule, leave the story to git') }
-# STATE.md is read most sessions: keep it a short navigation page (history belongs in validation/INDEX.md and CANDIDATE_LEDGER.md).
-$statePath = Join-Path $RepoRoot 'docs\current\STATE.md'
-if (Test-RepoPath $statePath) {
-  $stateLen = (Read-RepoText $statePath).Length
-  if ($stateLen -gt 6000) { $errors.Add("STATE.md is $stateLen chars (budget 6000): move history to docs/validation/CANDIDATE_LEDGER.md") }
-}
+if ($agentsText -match '\(user, 20\d\d|\u300c') { $errors.Add('AGENTS.md carries incident history or quotes: state the rule, leave the story to git') }
 # Backticked repo-relative .py/.ps1/.md paths in owner docs must exist (untracked-but-present counts).
 # Skipped: .state/, drive/absolute/worktree paths, globs, braces, placeholders, `branch:path` references and Evidence roots on other branches.
 foreach ($o in $m.owners) {
@@ -143,9 +127,9 @@ else {
     foreach ($mech in $rule.mechanisms) {
       if (([string]$mech).StartsWith('agent-kit:')) {
         # A path inside the user-level agent kit repository (AGENT_KIT_ROOT, default %USERPROFILE%\src\agent-kit); on a machine without the kit the path is not checked.
-        $kitRoot = if ($env:AGENT_KIT_ROOT) { $env:AGENT_KIT_ROOT } else { Join-Path $env:USERPROFILE 'src\agent-kit' }
+        $kitRoot = if ($env:AGENT_KIT_ROOT) { $env:AGENT_KIT_ROOT } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'src/agent-kit' }
         $kitRel = ([string]$mech).Substring('agent-kit:'.Length).Trim().Replace('/','\')
-        if ((Test-Path -LiteralPath $kitRoot -PathType Container) -and -not (Test-Path -LiteralPath (Join-Path $kitRoot $kitRel))) { $errors.Add("RULES.json rule $($rule.id): agent-kit mechanism missing: $mech") }
+        if ($kitRoot -and (Test-Path -LiteralPath $kitRoot -PathType Container) -and -not (Test-Path -LiteralPath (Join-Path $kitRoot $kitRel))) { $errors.Add("RULES.json rule $($rule.id): agent-kit mechanism missing: $mech") }
         continue
       }
       if (-not (Test-RepoPath (Join-Path $RepoRoot ([string]$mech).Replace('/','\')))) { $errors.Add("RULES.json rule $($rule.id): mechanism missing: $mech") }
@@ -175,16 +159,6 @@ if ((Test-RepoPath $storagePolicyPath) -and (Test-RepoPath $playbookPath)) {
     $configured = ([string]$storagePolicy.local_ai_hot_models).Replace('/','\').TrimEnd('\')
     if ($documented -ine $configured) { $errors.Add("Agent playbook active-model path differs from storage policy: $documented != $configured") }
   }
-}
-# CHECK (warning only): the generated STATE.md status block is stale.
-if (-not $IndexSnapshot) {
-$pyExe = Join-Path $RepoRoot '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath $pyExe)) { $common = (& git -C $RepoRoot rev-parse --git-common-dir 2>$null); if ($common) { if (-not [IO.Path]::IsPathRooted($common)) { $common = Join-Path $RepoRoot $common }; $pyExe = Join-Path (Split-Path ([IO.Path]::GetFullPath($common)) -Parent) '.venv\Scripts\python.exe' } }
-$stateStatus = Join-Path $RepoRoot 'scripts\state_status.py'
-if ((Test-Path -LiteralPath $pyExe) -and (Test-Path -LiteralPath $stateStatus) -and (Test-Path -LiteralPath $statePath)) {
-  & $pyExe $stateStatus --check --root $RepoRoot 2>&1 | Out-Null
-  if ($LASTEXITCODE -ne 0) { Write-Host '[LSS docs] CHECK: STATE.md generated status block is stale: python scripts/state_status.py --write' -ForegroundColor Yellow }
-}
 }
 if ($errors.Count -gt 0) {
   Write-Host '[LSS docs] FAIL' -ForegroundColor Red

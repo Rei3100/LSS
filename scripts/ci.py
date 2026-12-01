@@ -24,11 +24,11 @@ ROOT = Path(os.environ.get("LSS_CI_REPO", Path(__file__).resolve().parents[1]))
 def required_jobs(kind, event):
     if kind not in ("A", "B", "C") or event not in ("push", "pull_request", "pull_request_review"):
         raise ValueError("Unknown classification/event")
-    jobs = {"classify", "public-guard", "docs-check"}
+    jobs = {"classify", "public-guard", "docs-check", "test-linux"}
     if event != "push":
         jobs.add("pr-form")
     if kind in ("B", "C"):
-        jobs.update(("test-linux", "test-windows"))
+        jobs.update(("test-windows", "test-worker"))
         if event != "push":
             jobs.add("review-gate")
     return jobs

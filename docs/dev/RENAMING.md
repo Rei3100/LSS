@@ -1,0 +1,7 @@
+# Renaming the repository and display name
+
+1. The owner renames the repository on GitHub and updates the fetch and push remote URLs in each clone. Update `LSS_GITHUB_REPOSITORY` and, if the checkout moves, `LSS_REPO_ROOT` in the trusted publication configuration before resuming publication. Recheck the single required Actions check, `result`, and the publishing configuration.
+2. Change `displayName` in `product.json` and rebuild the application. The Tauri product name and main window title, React brand and deployment shortcut take their name from that file.
+3. Deploy the rebuilt version through the approved release route. Once the new Start menu shortcut works, retire the old shortcut with the owner's authorization.
+
+Retain `local.audio-next`, the state and deployment roots, the `AN_` and `LSS_` environment variable names, and `audio-next.exe` across a display-name change.

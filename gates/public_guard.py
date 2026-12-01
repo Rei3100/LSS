@@ -426,8 +426,14 @@ def magic_type(data: bytes) -> bool:
     return False
 
 
+# ".ts" names both MPEG transport streams and TypeScript source. It is judged by content alone:
+# a transport stream is binary and fails the text checks below.
+SHARED_TEXT_SUFFIXES = frozenset({".ts"})
+
+
 def forbidden_type(path: str, data: bytes) -> bool:
-    if PurePosixPath(path).suffix.casefold() in TYPE_EXTENSIONS or magic_type(data):
+    suffix = PurePosixPath(path).suffix.casefold()
+    if (suffix in TYPE_EXTENSIONS and suffix not in SHARED_TEXT_SUFFIXES) or magic_type(data):
         return True
     try:
         value = data.decode("utf-8-sig")

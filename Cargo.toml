@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/an-core", "crates/an-playback", "crates/an-tags", "apps/desktop/src-tauri"]
+resolver = "2"
