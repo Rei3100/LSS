@@ -21,7 +21,7 @@
     {
       "path": "docs/scripts/check_docs.ps1",
       "class": "tool",
-      "sha256": "cab9e037c3a46ae0b4d12a42aa9a1dc3da6689a140d1ea6ea074fb4c7ec49c99"
+      "sha256": "02dd7a8dde5a67d7f8ea8fb173d06121bdbb100debee472aab484b2bc08a58db"
     },
     {
       "path": "docs/dev/AGENT_PLAYBOOK.md",

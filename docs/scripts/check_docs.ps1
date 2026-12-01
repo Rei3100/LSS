@@ -85,7 +85,7 @@ $checks = @(
   @('docs\PRODUCT.md','Originals are read-only','UNKNOWN','External lookups'),
   @('docs\dev\DATA_LIFECYCLE.md','AN_STATE_DIR','LSS_DEV_STATE','temporary'),
   @('.agents\skills\dev-loop\SKILL.md','Choose the usable result before the task','Reuse accumulated successes as recipe components','Keep the same requested outcome across negative trials','A free file or a cheap independent bug','Stop conditions'),
-  @('.agents\skills\lss-local-draft\SKILL.md','delegation unit, not the Product objective')
+  @('.agents\skills\local-draft\SKILL.md','delegation unit, not the product objective')
 )
 foreach ($c in $checks) {
   $p=Join-Path $RepoRoot $c[0]

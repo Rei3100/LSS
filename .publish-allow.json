@@ -998,6 +998,8 @@
     "tests/test_freeze_constraints.py",
     ".agents/skills/dev-loop/SKILL.md",
     ".claude/skills/dev-loop/SKILL.md",
+    ".agents/skills/local-draft/SKILL.md",
+    ".claude/skills/local-draft/SKILL.md",
     "Cargo.lock",
     "Cargo.toml",
     "apps/desktop/index.html",
@@ -1638,7 +1640,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11); external leads record with public primary sources only (2026-11-15)"
     },
     "docs/scripts/check_docs.ps1": {
-      "blob_oid": "7a77b5a8461ed448b867a74c0f70074f47781f38",
+      "blob_oid": "28fd148682a6b0f28f7d2bcd3043b53099f07bd1",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "ledger/model_stem_semantics.tsv": {
