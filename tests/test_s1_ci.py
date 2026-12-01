@@ -546,7 +546,24 @@ def test_examples_inside_other_blocks_are_not_records(tag, wrap):
     block = _fence(tag, '{"a": 1}')
     tags = ci.RECORD_TAGS if tag.endswith("record") else ci.RECEIPT_TAGS
     assert ci.embedded_records(wrap(block), tags) == []
-    assert ci.embedded_records(wrap(block) + "\n\n" + block, tags) == [{"a": 1}]
+    assert ci.embedded_records(wrap(block) + "\n\n" + block, tags) == []
+    assert ci.embedded_records(block, tags) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("body", [
+    "Note:\n- item\n  ```dev-review-record\n  {\"a\": 1}\n  ```",
+    "<!--\n```dev-review-record\n{\"a\": 1}\n```\n-->",
+    "```dev-review-record\n{\"a\": 1}\n```\ntrailing text",
+    "```dev-review-record\n{\"a\": 1}\n```\n\n```dev-review-record\n{\"a\": 1}\n```",
+    "```dev-review-record\n{\"a\": 1}\n```\u00a0",
+    "```dev-review-record \n{\"a\": 1}\n```",
+])
+def test_only_a_comment_that_is_exactly_one_record_counts(body):
+    assert ci.embedded_records(body, ci.RECORD_TAGS) == []
+
+
+def test_a_record_comment_with_surrounding_blank_lines_is_read():
+    assert ci.embedded_records("\n```dev-review-record\n{\"a\": 1}\n```\n", ci.RECORD_TAGS) == [{"a": 1}]
 
 
 def test_an_unclosed_fence_is_not_a_record():

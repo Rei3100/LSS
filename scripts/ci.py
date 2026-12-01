@@ -87,47 +87,31 @@ RECORD_TAGS = ("lss-review-record", "dev-review-record")
 RECEIPT_TAGS = ("lss-review-receipt", "dev-review-receipt")
 
 
-FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 
 def embedded_records(body, tags):
-    """Return the JSON objects of top-level fenced blocks whose info string is one of the tags.
+    """Return the record of a comment whose whole body is one fenced block tagged with one of the tags.
 
-    A block counts only when it is itself a fence of the comment, not text
-    inside another fence, a quotation or an indented code block, so an example
-    shown in a comment is never read as a record. The old and new tags are
+    The gate entry posts a record as a comment that holds nothing else: an
+    opening line of three backticks and the tag, the JSON, and a closing line
+    of three backticks. Any other comment, including one that shows a record
+    as an example among other text, holds no record. The old and new tags are
     read identically during the transition.
     """
     if isinstance(tags, str):
         tags = (tags,)
-    records = []
-    lines = body.replace("\r\n", "\n").split("\n")
-    index = 0
-    while index < len(lines):
-        opening = FENCE.fullmatch(lines[index])
-        index += 1
-        if not opening:
-            continue
-        marker, info = opening.group(1), opening.group(2).strip()
-        if marker[0] == "`" and "`" in info:
-            continue  # not a fence: an info string after backticks cannot hold a backtick
-        content = []
-        while index < len(lines):
-            closing = FENCE.fullmatch(lines[index])
-            index += 1
-            if (closing and closing.group(1)[0] == marker[0] and len(closing.group(1)) >= len(marker)
-                    and not closing.group(2).strip()):
-                break
-            content.append(lines[index - 1])
-        else:
-            break  # an unclosed fence is not a record
-        if info in tags:
-            row = json.loads("\n".join(content))
-            if not isinstance(row, dict):
-                raise ValueError("Invalid receipt")
-            records.append(row)
-    return records
-
+    lines = body.replace("\r\n", "\n").strip(" \t\n").split("\n")
+    if len(lines) < 3 or lines[-1] != "```" or not lines[0].startswith("```"):
+        return []
+    if lines[0][3:] not in tags:
+        return []
+    content = lines[1:-1]
+    if any(line.lstrip(" ").startswith(("```", "~~~")) for line in content):
+        return []
+    row = json.loads("\n".join(content))
+    if not isinstance(row, dict):
+        raise ValueError("Invalid receipt")
+    return [row]
 
 class GitHub:
     def __init__(self, repo, token):
