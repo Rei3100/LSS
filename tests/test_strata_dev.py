@@ -255,3 +255,51 @@ def test_profile_engine_args_rejects_engine_profiles_outside_measured_settings(m
         'engine_profiles': {'qwen36': {'--max-context': '9'}}})
     with pytest.raises(ValueError, match='only measured'):
         strata.profile_engine_args('qwen36')
+
+
+def test_a_deferred_launch_waits_and_retries(monkeypatch):
+    from pc_state import DEFERRED
+    strata_dev = strata
+
+    import json as json_module
+    reasons = iter(["sustained owner load on requested resources", "sustained owner load", None])
+    sleeps = []
+
+    def call(command, **kwargs):
+        reason = next(reasons)
+        if reason is None:
+            return 0
+        marker = Path(command[command.index("--defer-marker") + 1])
+        marker.write_text(json_module.dumps({"reason": reason}), encoding="utf-8")
+        return DEFERRED
+
+    monkeypatch.setattr(strata_dev.subprocess, "call", call)
+    monkeypatch.setattr(strata_dev.time, "sleep", sleeps.append)
+    assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == 0
+    assert sleeps == [60, 60]
+    # Quiet mode is not waited out: the deferral returns to the caller, as before.
+    reasons = iter(["quiet mode"])
+    sleeps.clear()
+    assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
+    assert sleeps == []
+    # Ctrl+C during the wait returns the deferral, so the caller's failure handling (rollback) runs.
+    reasons = iter(["sustained owner load on requested resources"])
+
+    def interrupted(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(strata_dev.time, "sleep", interrupted)
+    assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
+
+
+
+def test_the_updater_validation_does_not_wait_for_the_owner(monkeypatch):
+    from types import SimpleNamespace
+    import strata_update
+    assert strata_update.VALIDATION_ENV == strata.VALIDATION_ENV
+    seen = []
+    monkeypatch.setattr(strata_update.subprocess, "run",
+                        lambda command, **kwargs: seen.append(kwargs["env"].get(strata.VALIDATION_ENV))
+                        or SimpleNamespace(returncode=1))
+    strata_update.Ops.gate(SimpleNamespace(), "label", Path("unused-out"))
+    assert seen == ["1"]

@@ -10,7 +10,7 @@ all writers exit and pass child_env() to nested wrappers.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import math
@@ -412,7 +412,8 @@ class _Job:
         self.k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         self.k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         self.k.CloseHandle.argtypes = [wintypes.HANDLE]
-        self.handle = self.k.CreateJobObjectW(None, None)
+        self.name = "Local\\LSS-Storage-" + uuid.uuid4().hex
+        self.handle = self.k.CreateJobObjectW(None, self.name)
         if not self.handle:
             raise OSError(f"CreateJobObject failed: {ctypes.get_last_error()}")
         info = Extended()
@@ -421,6 +422,12 @@ class _Job:
         if not self.k.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
             self.close()
             raise OSError(f"SetInformationJobObject failed: {ctypes.get_last_error()}")
+
+        try:
+            from .strata_process_job import storage_accounting_job
+        except ImportError:
+            from strata_process_job import storage_accounting_job
+        self.storage_job = storage_accounting_job(self.k, self.handle, self.name)
 
     def assign(self, child):
         if not self.k.AssignProcessToJobObject(self.handle, int(child._handle)):
@@ -448,12 +455,22 @@ def streams():
 @contextmanager
 def owned_child(command, **options):
     """Own a spawned tree through exit, exceptions and Windows controller death."""
+    try:
+        from . import pc_state
+        from .strata_process_job import storage_job_environment
+    except ImportError:
+        import pc_state
+        from strata_process_job import storage_job_environment
+
     job = None
     child = None
+    registration = ExitStack()
     try:
         flags = options.pop('creationflags', 0)
         if os.name == "nt":
             job = _Job()
+            registration.enter_context(pc_state.registered_job(job.name, storage=job.storage_job == job.name))
+            options["env"] = storage_job_environment(options.get("env"), job.storage_job)
             flags |= subprocess.CREATE_NO_WINDOW | 0x4  # suspended until Job assignment
         child = subprocess.Popen(command, creationflags=flags, **options)
         if job is not None:
@@ -469,6 +486,7 @@ def owned_child(command, **options):
     finally:
         if job is not None:
             job.close()
+        registration.close()
         if child is not None and child.poll() is None:
             child.kill()
             child.wait()
@@ -476,7 +494,13 @@ def owned_child(command, **options):
 
 def run(command, reservation):
     """Own the child until exit; Windows job ownership survives runner termination."""
-    with owned_child(command, env=reservation.child_env(), **streams()) as child:
+    try:
+        from . import dev_launch
+    except ImportError:
+        import dev_launch
+
+    command, environment = dev_launch.prepare(command, reservation.child_env())
+    with owned_child(command, env=environment, creationflags=dev_launch.creation_flags(), **streams()) as child:
         return child.wait()
 
 

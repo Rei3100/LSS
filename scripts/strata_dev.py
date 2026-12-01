@@ -74,6 +74,8 @@ INSTALL_HASH = PIN['install_sha256']
 PORT = 18766
 URL = f'http://127.0.0.1:{PORT}'
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+# The Strata updater sets this for an installed candidate's validation (strata_update.VALIDATION_ENV).
+VALIDATION_ENV = 'DEV_STRATA_VALIDATION'
 ACTIVE_VARIANT = 'standard'
 QUIET_ARGS = {'--prefill': '512', '--resident-budget-gib': '6', '--vram-reserve-mib': '2048'}
 BOUNDED_ARGS = dict(QUIET_ARGS, **{'--resident-budget-gib': '4', '--conversation-cache-mib': '0',
@@ -422,6 +424,36 @@ def start_ready(home, model, profile):
     raise RuntimeError('Strata did not become healthy within 1200 seconds; inspect the private runtime logs')
 
 
+def call_until_started(command):
+    """Run a gpu_run launch; a start deferred for the owner's load waits and retries.
+
+    Callers such as the Strata updater's validation expect a run, not a deferral, as the
+    launch formerly waited for the GPU lease.
+    """
+    from pc_state import DEFERRED, read_state
+    marker = ROOT / '.cache' / f'strata-launch-{os.getpid()}.defer.json'
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    command = [*command[:2], '--defer-marker', str(marker), *command[2:]]
+    try:
+        while True:
+            marker.unlink(missing_ok=True)
+            code = subprocess.call(command, creationflags=FLAGS, stdin=subprocess.DEVNULL,
+                                   stdout=sys.stdout, stderr=sys.stderr)
+            reason = (read_state(marker) or {}).get('reason', '') if code == DEFERRED else ''
+            # Only the owner's load is waited out; quiet mode and other refusals return as before.
+            if not reason.startswith('sustained owner load'):
+                return code
+            print("[strata_dev] start deferred for the owner's load; retrying in 60 s", file=sys.stderr, flush=True)
+            try:
+                time.sleep(60)
+            except KeyboardInterrupt:
+                # The caller treats the deferral as a failed start and runs its own rollback.
+                print('[strata_dev] interrupted while waiting; the start stays deferred', file=sys.stderr, flush=True)
+                return code
+    finally:
+        marker.unlink(missing_ok=True)
+
+
 def worker(home, model, args):
     from gpu_run import memory_headroom
     commit, ram = memory_headroom()
@@ -613,7 +645,9 @@ def main():
         from dev_hot_paths import require_hot
         require_hot(home, 'Strata runtime')
         require_hot(model, 'Strata model')
-        command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata development', '--owned-job',
+        command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata development',
+                                '--needs', 'cpu,disk', '--owned-job',
+                                *(['--ignore-owner-load'] if os.environ.get(VALIDATION_ENV) == '1' else []),
                                 '--duty', str(args.duty), '--protect', str(home), '--protect', str(model.parent), '--',
                                 sys.executable, str(Path(__file__).resolve()), args.command, '--worker',
                                 '--profile', args.profile, '--out', str(args.out), '--duty', str(args.duty),
@@ -624,8 +658,7 @@ def main():
         if args.command == 'trial':
             command[4:4] = ['--cap-receipt', str(args.out / 'cap.json')]
             return supervise_trial(command, args.out)
-        return subprocess.call(command,
-                               creationflags=FLAGS, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
+        return call_until_started(command)
     return 0
 
 

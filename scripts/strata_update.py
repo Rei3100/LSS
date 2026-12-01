@@ -47,6 +47,8 @@ import strata_pin  # noqa: E402
 REPO = 'https://github.com/Niko1221/Strata'
 RECEIPTS = dev_state_root(ROOT) / 'strata-updates'
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+# Set for the validation run of an installed candidate: it starts despite the owner's load, as before.
+VALIDATION_ENV = 'DEV_STRATA_VALIDATION'
 GATE_TASKS = ('parse_duration,split_csv_line,merge_intervals,shortest_path,find_duplicate_files,safe_join,LRUCache,'
               'extract_semver,toposort,fix_rolling_average,write_test_slugify,longctx_add_trimmed_mean,longctx_fix_quantiles')
 SPEED_FLOOR = 0.70
@@ -200,7 +202,9 @@ class Ops:
         """Smoke + generic bench in ONE model load under the lease; returns the summary the comparison needs."""
         smoke = out / 'smoke.json'
         code = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'strata_dev.py'), 'smoke', '--out', str(smoke), '--bench', label,
-                               '--bench-only', GATE_TASKS], creationflags=FLAGS, stdin=subprocess.DEVNULL).returncode
+                               '--bench-only', GATE_TASKS], creationflags=FLAGS, stdin=subprocess.DEVNULL,
+                              # The candidate is installed: validate it now instead of waiting for the owner.
+                              env={**os.environ, VALIDATION_ENV: '1'}).returncode
         result = {'smoke_passed': False, 'exit': code}
         with contextlib.suppress(OSError, ValueError):
             result['smoke_passed'] = bool(json.loads(smoke.read_text(encoding='utf-8')).get('passed'))

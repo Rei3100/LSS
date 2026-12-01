@@ -1,4 +1,4 @@
-"""Start a development command in the background with no window, at idle CPU priority, output to a log file.
+"""Start a development command in the background with no window, at BelowNormal CPU priority, output to a log file.
 
     python scripts/hidden_run.py --log path/to/job.log -- python explore.py judge ...
     python scripts/hidden_run.py --log path/to/job.log --receipt path/to/launch.json -- python probe.py
@@ -74,7 +74,11 @@ def main(argv=None, *, storage_supervisor: bool = False) -> int:
                                              paths=[str(Path(args.cwd or Path.cwd()).resolve()), str(log.parent), *args.protect,
                                                     *args.archive], archive_paths=args.archive)
         exe = str(Path(shutil.which(command[0]) or command[0]).resolve())
-        flags = 0 if os.name != "nt" else subprocess.CREATE_NO_WINDOW | subprocess.IDLE_PRIORITY_CLASS
+        try:
+            from . import dev_launch
+        except ImportError:
+            import dev_launch
+        flags = dev_launch.creation_flags()
         phase = 'spawn'
         with open(log, "ab") as out:
             # The job outlives its launcher, so it is admitted afresh instead of borrowing the launcher's reservation.
