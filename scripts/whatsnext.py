@@ -11,12 +11,14 @@ import shutil
 import subprocess
 
 try:
+    from . import pc_state
     from .env_check import check, ROOT
     from .storage_sweep import inventory, real_directory, space
 except ImportError:
     import sys
     # Run as a script (also under -I, which leaves the script folder off sys.path).
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import pc_state
     from env_check import check, ROOT
     from storage_sweep import inventory, real_directory, space
 
@@ -179,6 +181,7 @@ def main():
     result = {"storage_warnings": warnings, "volumes": volumes}
     result["reports"] = unread_reports(root)
     result.update(snapshot(args.repo, github=args.github))
+    result["owner_load"] = pc_state.format_load(pc_state.sample_load())
     result["storage_leftovers"] = list(inventory())
     print(json.dumps(result))
 

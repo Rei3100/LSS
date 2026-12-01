@@ -54,4 +54,4 @@ After each break point (a unit integrated, a unit closed as not adopted, or a dr
 4. the owner says stop (a question gets an answer and a stop; an added remark is folded into the running work);
 5. the context nears compaction: compact right after a break point, or save notes first when in the middle of a step.
 
-The owner using the PC or GPU is not a stop: defer GPU work and continue with the rest. When no safe work remains, record the concrete blocker and wait; never create work to spend usage.
+The owner using the PC is not a stop. Before starting heavy development work, run `scripts/pc_state.py --needs ...` with the resources it will use (GPU work goes through `scripts/gpu_run.py`, which does this). If sustained owner load defers it, continue work that uses other resources and retry as soon as the load clears. Brief spikes do not defer starts, running jobs continue, and resources the owner is not using are not held back. When no safe work remains, record the concrete blocker and wait; never create work to spend usage.

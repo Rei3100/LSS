@@ -102,6 +102,8 @@
   ],
   "max_blob_bytes": 8388608,
   "reviewed_code_paths": [
+    "scripts/pc_state.py",
+    "tests/test_pc_state.py",
     "docs/dev/CI.md",
     "tests/test_s1_ci.py",
     "tests/test_env_check_user_layer.py",

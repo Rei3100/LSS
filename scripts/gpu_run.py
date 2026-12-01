@@ -6,6 +6,8 @@ Waits for the lease (another agent's probe or a real LSS run), shows who holds i
 releases the lease when the command ends. The lease is a named OS mutex (`WindowsMutexLease`): if the holder
 crashes the OS releases it, so there is no lock file to forget or clean up.
 
+Before starting the command, sustained owner GPU or GPU memory load defers it with exit status 3.
+
 The command runs at idle CPU priority and without a console window, so development jobs never compete with the
 user's desktop: lower load never lowers output quality. Outputs are unchanged; `--normal-priority` opts out.
 
@@ -339,6 +341,7 @@ def main(argv=None) -> int:
 
 
 def _run_reserved(args, command, environment) -> int:
+    from scripts import pc_state
     from workers.separation.an_separation.gpu_lease import WindowsMutexLease
 
     waited = []
@@ -349,6 +352,9 @@ def _run_reserved(args, command, environment) -> int:
         waited.append(1)
     with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
         wait_for_memory(args.purpose, log=lambda line: print(line, flush=True))
+        decision = pc_state.check(pc_state.GPU_NEEDS, report=lambda line: print(line, file=sys.stderr))
+        if decision:
+            return decision
         HOLDER.parent.mkdir(parents=True, exist_ok=True)
         holder = {"purpose": args.purpose, "pid": os.getpid(), "command": command,
                   "since": time.strftime("%Y-%m-%d %H:%M:%S")}
