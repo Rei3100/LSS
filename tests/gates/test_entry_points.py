@@ -238,6 +238,62 @@ def test_rerun_requires_current_head(publication, capsys):
     assert gh.main(["--dry-run", "ci-rerun", "--run-id", "12"], runner=runner) == 1
 
 
+def thread_page(nodes, cursor=None, branch="codex/test"):
+    return {"data": {"repository": {"pullRequest": {
+        "headRefOid": HEAD, "headRefName": branch, "isCrossRepository": False,
+        "reviewThreads": {"nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}}}}}}
+
+
+def thread(name, body, more=False):
+    return {"id": name, "isResolved": False, "isOutdated": True, "path": "x.py", "line": 3,
+            "comments": {"nodes": [{"author": {"login": "bot"}, "body": body}], "pageInfo": {"hasNextPage": more}}}
+
+
+def listing_runner(runner, calls, pages):
+    def listing(argv, *, cwd, input=None):
+        if argv[:3] == ["gh", "api", "graphql"] and any("reviewThreads" in x for x in argv):
+            calls.append((argv, input))
+            count = sum(1 for c in calls if c[0][:3] == ["gh", "api", "graphql"])
+            return SimpleNamespace(stdout=json.dumps(pages[count - 1]))
+        return runner(argv, cwd=cwd, input=input)
+    return listing
+
+
+def test_thread_list_reads_only_the_assigned_branch_threads(publication, capsys):
+    runner, calls, replies = publication
+    pages = [thread_page([thread("PRRT_a", "P1 do something")], "c1"),
+             thread_page([thread("PRRT_b", "x" * 4001, more=True)])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["thread"] for row in rows] == ["PRRT_a", "PRRT_b"]
+    assert rows[0]["comments"] == [{"author": "bot", "body": "P1 do something", "truncated": False}]
+    assert rows[1]["comments"][0]["truncated"] and rows[1]["more_comments"]
+    graphql = [c[0] for c in calls if c[0][:3] == ["gh", "api", "graphql"]]
+    assert all(argv[3:5] == ["--hostname", "github.com"] for argv in graphql)
+    assert "cursor=c1" in graphql[1]
+    assert not any("mutation" in " ".join(argv) for argv, _ in calls)
+
+
+@pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor", "private_text",
+                                  "private_text_at_cut"])
+def test_thread_list_prints_nothing_unless_complete_and_clean(publication, capsys, case):
+    runner, calls, replies = publication
+    pages = [thread_page([thread("PRRT_a", "fine")], "c1"), thread_page([thread("PRRT_b", "fine")])]
+    if case == "other_branch":
+        replies["pr_branch"] = "codex/other"
+    elif case == "page_branch":
+        pages[1] = thread_page([thread("PRRT_b", "fine")], branch="codex/other")
+    elif case == "repeated_cursor":
+        pages = [thread_page([], "c1"), thread_page([], "c1"), thread_page([])]
+    elif case == "private_text":
+        pages[1] = thread_page([thread("PRRT_b", "synthetic-" + "private-phrase")])
+    else:
+        pages[1] = thread_page([thread("PRRT_b", "x" * 3990 + "synthetic-" + "private-phrase")])
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "BLOCK" in captured.err
+
+
 def test_resolve_records_reason_before_resolution(publication, tmp_path, capsys):
     runner, _, _ = publication
     reason = tmp_path / "reason.txt"
