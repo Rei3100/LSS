@@ -38,10 +38,6 @@ HOLDER = Path(os.path.expandvars(r"%LOCALAPPDATA%\LSS-dev\gpu-holder.json"))
 _BASE_INTERPRETER_ENV = "LSS_GPU_RUN_BASE_INTERPRETER"
 
 
-class _LeaseBusy(RuntimeError):
-    pass
-
-
 def _holder() -> str:
     try:
         row = json.loads(HOLDER.read_text(encoding="utf-8"))
@@ -330,7 +326,6 @@ def main(argv=None) -> int:
     parser.add_argument("--needs", type=pc_state.parse_needs, default=(),
                         help="additional heavy resources, comma-separated")
     parser.add_argument("--defer-marker", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--defer-if-lease-held", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-request", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--duty", type=float, default=0.25, help="fraction of each period the job runs (1 = no cap)")
     parser.add_argument("--period", type=float, default=1.0, help="suspend/resume cycle in seconds")
@@ -402,8 +397,6 @@ def _run_reserved(args, command, environment) -> int:
 
     def on_wait():
         nonlocal reported_wait
-        if getattr(args, "defer_if_lease_held", False):
-            raise _LeaseBusy
         if not reported_wait:
             print(f"[gpu_run] waiting for the GPU: held by {_holder()}", flush=True)
             reported_wait = True
@@ -424,11 +417,7 @@ def _run_reserved(args, command, environment) -> int:
             if stopped := stop_matching(patterns):
                 stop_details["stopped"] = stopped
                 pc_state.write_state(stop_request, stop_details)
-        try:
-            lease = WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None)
-        except _LeaseBusy:
-            return _deferred(args, "GPU lease held", **stop_details)
-        with lease:
+        with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
             commit, ram = memory_headroom()
             if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
                 return deferred
