@@ -369,7 +369,7 @@ def test_workflow_contract():
     assert set(jobs["result"]["needs"]) == set(jobs) - {"result"}
     runs = {job: [step.get("run") for step in jobs[job]["steps"]]
             for job in ("test-linux", "test-windows", "test-worker")}
-    assert {"npm ci", "npm test", "npm run build", "cargo test --workspace --locked",
+    assert {"npm ci", "npm test", "npm run build", "cargo test --workspace --locked --no-fail-fast",
             "cargo clippy --workspace --all-targets --locked -- -D warnings"} <= set(runs["test-windows"])
     assert 'python -m pip install ".[test]"' in runs["test-worker"]
     assert "python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py" in runs["test-linux"]
