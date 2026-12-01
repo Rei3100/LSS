@@ -118,6 +118,22 @@ class PublicGuardTests(RepoTest):
                 self.admit_code(path, b"plain misleading data\n")
                 self.blocked("BINARY_OR_MEDIA")
 
+    def test_typescript_source_is_text(self):
+        # Two coinciding "G" characters at packet offsets are not a transport stream.
+        source = b"GUI.start(); // " + b"x" * 172 + b"G" + b"y" * 40 + b"\n"
+        self.admit_code("src/fake.ts", source)
+        proc, result = self.guard()
+        self.assertEqual(proc.returncode, 0, result)
+
+    # Printable packets pass the generic text checks; only the packet structure identifies them.
+    def test_transport_stream_structure_is_blocked(self):
+        self.admit_code("src/fake.ts", (b"G" + b"a" * 187) * 3)
+        self.blocked("BINARY_OR_MEDIA")
+
+    def test_m2ts_structure_is_blocked(self):
+        self.admit_code("src/fake.ts", (b"abcdG" + b"a" * 187) * 3)
+        self.blocked("BINARY_OR_MEDIA")
+
     def test_magic_misleading_extension(self):
         samples = {
             "wav": b"RIFF" + struct.pack("<I", 4) + b"WAVE",

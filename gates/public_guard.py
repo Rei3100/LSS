@@ -398,6 +398,16 @@ def read_entry(repo: Path, entry: Entry, reader: BlobReader | None = None) -> by
     return data
 
 
+def transport_stream(data: bytes) -> bool:
+    """MPEG transport stream: a 0x47 sync byte at the start of three consecutive packets.
+
+    Packets are 188 bytes (192 in M2TS). Two sync bytes can coincide in short text; a shorter
+    fragment is binary and fails the text checks instead.
+    """
+    return any(len(data) > start + 2 * size and all(data[start + i * size] == 0x47 for i in range(3))
+               for start, size in ((0, 188), (4, 192)))
+
+
 def magic_type(data: bytes) -> bool:
     signatures = (b"fLaC", b"OggS", b"ID3", b"MThd", b"\x1aE\xdf\xa3", b"FLV",
                   b"GGUF", b"ggml", b"lmgg", b"ggmf", b"ggjt", b"\x93NUMPY",
@@ -418,6 +428,8 @@ def magic_type(data: bytes) -> bool:
         return True
     if data[257:262] == b"ustar":
         return True
+    if transport_stream(data):
+        return True
     # Safetensors starts with an unsigned little-endian JSON-header length.
     if len(data) >= 10:
         length = int.from_bytes(data[:8], "little")
@@ -426,8 +438,14 @@ def magic_type(data: bytes) -> bool:
     return False
 
 
+# ".ts" names both MPEG transport streams and TypeScript source. It is judged by content:
+# the transport-stream packet structure, binary signatures and the text checks below.
+SHARED_TEXT_SUFFIXES = frozenset({".ts"})
+
+
 def forbidden_type(path: str, data: bytes) -> bool:
-    if PurePosixPath(path).suffix.casefold() in TYPE_EXTENSIONS or magic_type(data):
+    suffix = PurePosixPath(path).suffix.casefold()
+    if (suffix in TYPE_EXTENSIONS and suffix not in SHARED_TEXT_SUFFIXES) or magic_type(data):
         return True
     try:
         value = data.decode("utf-8-sig")
