@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -11,7 +12,7 @@ import shutil
 import subprocess
 
 try:
-    from . import devenv_vars, pc_state, process_state
+    from . import devenv_vars, pc_state, process_state, strata_ledger
     from .env_check import check, ROOT
     from .storage_sweep import inventory, real_directory, space
 except ImportError:
@@ -21,8 +22,12 @@ except ImportError:
     import devenv_vars
     import pc_state
     import process_state
+    import strata_ledger
     from env_check import check, ROOT
     from storage_sweep import inventory, real_directory, space
+
+
+DRAFT_KINDS = ("code", "test", "harness")
 
 
 def command(root, args):
@@ -186,6 +191,92 @@ def deferred_batches():
     return pending
 
 
+def delegation_check(delegations, ledger_rows, open_kinds):
+    """Cloud drafts of a kind Strata could take, without a recorded local attempt or reason.
+
+    ``delegations`` are rows of the private delegation record (``at``, ``job``, ``kind``, ``local``),
+    ``ledger_rows`` the Strata ledger and ``open_kinds`` the kinds whose ledger gate admits a draft.
+    """
+    drafts = [row.get("at") for row in ledger_rows if "reopen" not in row and row.get("at")]
+    unexplained = [row.get("job") for row in delegations
+                   if row.get("kind") in open_kinds and not str(row.get("local") or "").strip()]
+    return {"last_local_draft": max(drafts) if drafts else None,
+            "open_kinds": sorted(open_kinds), "unexplained_cloud_drafts": unexplained}
+
+
+def read_rows(path):
+    rows = []
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def local_drafting(private, ledger, verdict):
+    """Delegation check against the private record; UNKNOWN when either side cannot be read."""
+    delegations = read_rows(Path(private) / "run" / "delegations.jsonl") if private else None
+    ledger_rows = read_rows(ledger)
+    if delegations is None or ledger_rows is None:
+        return {"status": "UNKNOWN"}
+    kinds = {kind for kind in DRAFT_KINDS if verdict(kind)["state"] != "closed"}
+    return {"status": "PASS", **delegation_check(delegations, ledger_rows, kinds)}
+
+
+def task_health(rows, now, max_age_hours):
+    """Latest result and age of each watched scheduled task; a stale or failed run is a warning."""
+    health = []
+    for row in rows:
+        last = row.get("last_run")
+        age = (now - last).total_seconds() / 3600 if last else None
+        result = row.get("last_result")
+        warning = (row.get("state") == "missing" or age is None or age > max_age_hours.get(row["name"], 26)
+                   or result not in (0, None))
+        health.append({"name": row["name"], "state": row.get("state"), "last_result": result,
+                       "age_hours": round(age, 1) if age is not None else None, "warning": warning})
+    return health
+
+
+def scheduled_tasks(names):
+    """Read watched tasks through Get-ScheduledTaskInfo; None when Task Scheduler cannot be read."""
+    if not names or not shutil.which("pwsh"):
+        return None
+    names_json = json.dumps(list(names)).replace("'", "''")
+    script = (f"$names=ConvertFrom-Json '{names_json}';" "$r=foreach($n in $names){$t=Get-ScheduledTask -TaskPath * -TaskName $n -ErrorAction SilentlyContinue"
+              "|Select-Object -First 1;if(-not $t){@{name=$n;state='missing'}}else{$i=$t|Get-ScheduledTaskInfo;"
+              "@{name=$n;state=[string]$t.State;last_result=$i.LastTaskResult;"
+              "last_run=if($i.LastRunTime.Year -gt 2000){$i.LastRunTime.ToString('o')}else{$null}}}};"
+              "ConvertTo-Json -Compress -InputObject @($r)")
+    raw = command(ROOT, ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script])
+    if raw is None:
+        return None
+    rows = json.loads(raw)
+    for row in rows:
+        if row.get("last_run"):
+            row["last_run"] = datetime.fromisoformat(row["last_run"]).astimezone(timezone.utc)
+    return rows
+
+
+def watched_tasks(state_root):
+    """Tasks named in ``watched-tasks.json`` of the development state, with their health."""
+    try:
+        config = json.loads((Path(state_root) / "watched-tasks.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "UNKNOWN"}
+    limits = {item["name"]: item.get("max_age_hours", 26) for item in config.get("tasks", [])}
+    rows = scheduled_tasks(list(limits))
+    if rows is None:
+        return {"status": "UNKNOWN"}
+    return {"status": "PASS", "tasks": task_health(rows, datetime.now(timezone.utc), limits)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
@@ -207,6 +298,9 @@ def main():
     result["disk_load_scope"] = "physical-disks-minus-attributed-development-storage"
     result["deferred_batches"] = deferred_batches()
     result["storage_leftovers"] = list(inventory())
+    result["local_drafting"] = local_drafting(devenv_vars.get("PRIVATE_ROOT"), strata_ledger.LEDGER,
+                                              strata_ledger.verdict)
+    result["scheduled_tasks"] = watched_tasks(strata_ledger.LEDGER.parent)
     print(json.dumps(result))
 
 

@@ -31,7 +31,7 @@ Read the existing decisions first and settle what a command or record can settle
 
 ## Delegation
 
-Decide once per unit, in this order, and record why an earlier option was unsuitable:
+Decide once per unit, in this order, and record the decision before the job starts: append one line to `<private root>/run/delegations.jsonl` with `at`, `job`, `kind` (`code`, `test`, `harness`, `review`, `research`, ...) and `local` (the Strata attempt, or why local drafting was unsuitable). `scripts/whatsnext.py` reports a `code`, `test` or `harness` job with an empty `local` while that kind is open in the Strata ledger, together with the date of the last local draft, so a skipped step is visible at the next break point instead of when someone asks:
 
 1. **Local AI** (Strata through `scripts/strata_task.py` in this checkout, see `../local-draft/SKILL.md`) for a test or small function draft that a command can judge, within the ledger's open job kinds.
 2. **Codex** for research, prototypes, implementation drafts and reviews that do not need this session's context.
