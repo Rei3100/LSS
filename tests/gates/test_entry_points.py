@@ -341,6 +341,7 @@ def test_thread_list_prints_no_backslash_so_nothing_decodes_further(publication,
     assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
     out = capsys.readouterr().out
     printed = json.loads(out)["comments"][0]["body"]
+    assert out.isascii()
     assert "\\" not in printed and printed == body.replace("\\", "\u2216")
     # A backslash inside a private literal prints as U+2216 and no longer forms it.
     pages = [thread_page([thread("PRRT_b", "see synthetic\\-private-phrase")])]

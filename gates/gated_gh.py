@@ -77,7 +77,7 @@ def numeric_id(value):
 
 def positive_number(value):
     # The rejected value is never echoed: argparse would otherwise print it before any check runs.
-    if not re.fullmatch(r"[0-9]{1,12}", value) or not int(value):
+    if not re.fullmatch(r"[0-9]{1,20}", value) or not int(value):
         raise argparse.ArgumentTypeError("Expected a positive number")
     return int(value)
 
@@ -355,7 +355,8 @@ def main(argv=None, *, runner=run):
                                 # Nothing derived from withheld text (not even its length) is printed.
                                 del comment["truncated"]
                                 comment["body"], comment["body_withheld"] = None, True
-                        lines.append(json.dumps(row, ensure_ascii=False))
+                        # ASCII: any console code page can write it; its only backslashes are JSON's own escapes.
+                        lines.append(json.dumps(row, ensure_ascii=True))
                     for line in lines:
                         print(line)
                     return 0
