@@ -379,6 +379,77 @@ fn engine_fixture(
 }
 
 #[test]
+fn saved_region_commands_check_the_track_and_stop_at_the_saved_end() {
+    let (fixture, _handle, events) = engine_fixture(an_playback::NullSink::default());
+    let source = fixture.wav_frames("source.wav", 1, 16_000);
+    let other = fixture.wav_frames("other.wav", 2, 16_000);
+    let scanned = fixture.scan(&[&source, &other]);
+    fixture.call(
+        "register_candidates",
+        json!({ "ids": [scanned[0]["candidates"][0]["id"], scanned[1]["candidates"][0]["id"]] }),
+    );
+    let rows = fixture.call("list_tracks", json!({ "offset": 0, "limit": 2 }));
+    let source = &rows["rows"][0]["id"];
+    let other = &rows["rows"][1]["id"];
+    assert!(
+        fixture
+            .invoke(
+                "save_region",
+                json!({ "trackId": source, "startSample": 0, "endSample": 16001 })
+            )
+            .is_err()
+    );
+    let region = fixture.call(
+        "save_region",
+        json!({ "trackId": source, "startSample": 1603, "endSample": 8011 }),
+    );
+    assert_eq!(region["sampleRate"], 16_000);
+    assert_eq!(region["startSample"], 1603);
+    assert_eq!(region["endSample"], 8011);
+    assert_eq!(
+        fixture.call("list_regions", json!({ "trackId": source })),
+        json!([region])
+    );
+    assert_eq!(
+        fixture.call("list_regions", json!({ "trackId": other })),
+        json!([])
+    );
+    let region_id = &region["id"];
+    assert!(
+        fixture
+            .invoke(
+                "play_region",
+                json!({ "trackId": other, "regionId": region_id })
+            )
+            .is_err()
+    );
+    fixture.call(
+        "play_region",
+        json!({ "trackId": source, "regionId": region_id }),
+    );
+    fixture.call("enqueue_track", json!({ "trackId": other }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut started = false;
+    loop {
+        let state = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        assert!(state["error"].is_null(), "{state}");
+        assert_eq!(&state["track"]["id"], source);
+        if state["playing"] == true && !started {
+            assert_eq!(state["positionMs"], 100);
+            started = true;
+        }
+        if started && state["playing"] == false {
+            assert_eq!(state["positionMs"], 500);
+            assert_eq!(state["upcoming"], 1);
+            assert!(state["outputRate"].is_null());
+            break;
+        }
+    }
+}
+
+#[test]
 fn playback_view_commands_emit_engine_state_with_null_sink() {
     let (fixture, _handle, receive) = engine_fixture(an_playback::NullSink::default());
     let earlier = fixture.wav_frames("aa earlier.wav", 1, 48_000);

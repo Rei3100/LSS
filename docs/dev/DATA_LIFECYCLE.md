@@ -13,10 +13,21 @@
    ```powershell
    python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --commit $env:AN_RELEASE_COMMIT --worker $env:AN_RELEASE_WORKER
    $acceptanceExe = python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --prepare-acceptance $env:AN_ACCEPT_COPY
+   ```
+
+   Set `AN_EVIDENCE_DIR` to a directory outside the checkout and `AN_ACCEPT_REAL_INPUT` to an authorized local recording. Run this command from a standard (non-elevated) session:
+
+   ```powershell
    python -B tests/acceptance/run_acceptance.py --exe $acceptanceExe --deployed-worker
    ```
 
-   Set `AN_EVIDENCE_DIR` and supply an authorized local recording via `--real-input` or `AN_ACCEPT_REAL_INPUT`. Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
+   From an elevated shell for the same signed-in Windows account, use `tests/acceptance/run_limited.ps1`. WebView2 requires a standard token to create the app window on the hidden desktop. The helper passes absolute paths to a one-time interactive task at the Limited run level. It waits for the task to finish, removes it, and prints its log from the evidence directory. The account's PATH must include Git and FFmpeg. Use `-Python` to select a Python installation with the acceptance dependencies and `pythonw.exe` alongside `python.exe` if the default Python is a shim or lacks the dependencies.
+
+   ```powershell
+   .\tests\acceptance\run_limited.ps1 -Exe $acceptanceExe -EvidenceDir $env:AN_EVIDENCE_DIR -RealInput $env:AN_ACCEPT_REAL_INPUT
+   ```
+
+   Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
 
    ```powershell
    python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance
