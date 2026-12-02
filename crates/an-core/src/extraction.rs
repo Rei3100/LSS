@@ -2,6 +2,7 @@
 mod runner;
 
 pub use runner::ExtractionRunner;
+pub(crate) use runner::video_probe;
 
 use std::{
     error::Error,
@@ -66,7 +67,7 @@ impl Catalogue {
             return Err("Enter a sound request of 1–500 characters".into());
         }
         let track = self
-            .playable_track(track_id)?
+            .extraction_track(track_id)?
             .ok_or("No readable input location")?;
         let (entry, index) = match &track.hit.source {
             Source::File(_) => (None, None),
@@ -198,6 +199,7 @@ impl Catalogue {
              JOIN content c ON c.id = d.content_id JOIN location l ON l.content_id = c.id AND l.path = r.path
              JOIN extraction_job j ON j.id = r.job_id JOIN track t ON t.id = j.track_id WHERE r.id = ?1",
             [id], |row| Ok(TrackDetails {
+                extraction_only: false,
                 hit: SearchHit {
                     track_id: -id, file_id: row.get(7)?,
                     source: Source::File(PathBuf::from(decode_path(&row.get::<_, Vec<u8>>(1)?)?)),

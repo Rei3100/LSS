@@ -65,6 +65,7 @@ pub struct Candidate {
     pub(crate) classification: Classification,
     pub(crate) hash: Option<blake3::Hash>,
     pub(crate) audio: Option<AudioInfo>,
+    pub(crate) extraction_only: bool,
     pub(crate) size: Option<u64>,
     pub(crate) stamp: Option<SourceStamp>,
     pub(crate) tags: Option<Vec<ObservedTag>>,
@@ -175,6 +176,7 @@ impl Candidate {
             },
             hash: None,
             audio: None,
+            extraction_only: false,
             size: None,
             stamp: None,
             tags: None,
@@ -205,6 +207,7 @@ impl Candidate {
             classification,
             hash: Some(hash),
             audio,
+            extraction_only: false,
             size: Some(size),
             stamp: Some(stamp),
             tags: None,
@@ -274,7 +277,11 @@ impl SourceStamp {
 
 type ScanError = Box<dyn Error>;
 
-pub(crate) fn scan_paths<I, P>(paths: I, mut progress: impl FnMut(usize)) -> Vec<Candidate>
+pub(crate) fn scan_paths<I, P>(
+    paths: I,
+    mut progress: impl FnMut(usize),
+    mut video_probe: impl FnMut(&Path) -> Result<AudioInfo, String>,
+) -> Vec<Candidate>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
@@ -316,9 +323,13 @@ where
             }
             Ok(metadata) if metadata.is_file() => {
                 let range = files.entry(path.clone()).or_insert_with(|| {
-                    if let Err(error) =
-                        scan_file(&path, &mut candidates, &mut folder_pictures, || advance(1))
-                    {
+                    if let Err(error) = scan_file(
+                        &path,
+                        &mut candidates,
+                        &mut folder_pictures,
+                        || advance(1),
+                        &mut video_probe,
+                    ) {
                         candidates.push(Candidate::unreadable(Source::File(path), error));
                         advance(1);
                     }
@@ -380,6 +391,7 @@ fn scan_file(
     candidates: &mut Vec<Candidate>,
     folder_pictures: &mut HashMap<PathBuf, Vec<PictureLocation>>,
     mut on_probe: impl FnMut(),
+    video_probe: &mut impl FnMut(&Path) -> Result<AudioInfo, String>,
 ) -> Result<(), ScanError> {
     let mut file = File::open(path)?;
     let stamp = SourceStamp::read(file.metadata()?)?;
@@ -426,12 +438,45 @@ fn scan_file(
                     .collect()
             });
             candidate.pictures.extend(pictures.iter().cloned());
+        } else if extension.is_some_and(is_video_extension) {
+            match video_probe(path) {
+                Ok(audio) => {
+                    candidate.audio = Some(audio);
+                    candidate.extraction_only = true;
+                    candidate.classification = Classification::New;
+                }
+                Err(reason) => candidate.classification = Classification::Unreadable { reason },
+            }
         }
         stamp.verify(path)?;
         candidates.push(candidate);
         on_probe();
     }
     Ok(())
+}
+
+fn is_video_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "avi"
+            | "flv"
+            | "m2t"
+            | "m2ts"
+            | "m4v"
+            | "mkv"
+            | "mov"
+            | "mp4"
+            | "mpeg"
+            | "mpg"
+            | "mts"
+            | "ogv"
+            | "ts"
+            | "vob"
+            | "webm"
+            | "wmv"
+            | "3gp"
+            | "3g2"
+    )
 }
 
 fn scan_archive(

@@ -1,5 +1,6 @@
 """Read an input in place or decode the selected mix in job scratch."""
 import json
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 import shutil
@@ -7,10 +8,11 @@ import subprocess
 import time
 import unicodedata
 
-import soundfile as sf
-
-
 class InvalidInput(ValueError):
+    pass
+
+
+class ProbeUnavailable(InvalidInput):
     pass
 
 
@@ -32,11 +34,12 @@ ALTERNATE_TITLE = re.compile(
 def _probe_streams(source: Path, checkpoint) -> list[dict]:
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
-        raise InvalidInput("Input requires FFprobe on PATH")
+        raise ProbeUnavailable("Input requires FFprobe on PATH")
     checkpoint()
     try:
         probe = subprocess.run(
-            [ffprobe, "-v", "error", "-show_streams", "-of", "json", "-i", str(source)],
+            [ffprobe, "-v", "error", "-show_streams", "-of", "json",
+             "-protocol_whitelist", "file", "-i", str(source)],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -65,10 +68,14 @@ def _names_finished_mix(stream: dict) -> bool:
                for key, value in stream.get("tags", {}).items() if key.casefold() in ("title", "handler_name"))
 
 
+def _has_video(streams: list[dict]) -> bool:
+    return any(stream.get("codec_type") == "video" and not stream.get("disposition", {}).get("attached_pic")
+               for stream in streams)
+
+
 def _select_audio_stream(streams: list[dict]) -> int:
-    audio = [stream for stream in streams if stream["codec_type"] == "audio"]
-    video = any(stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")
-                for stream in streams)
+    audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    video = _has_video(streams)
     channels = (1, 2) if not video and len(audio) == 1 else (2,)
     candidates = []
     for index, stream in enumerate(audio):
@@ -89,7 +96,48 @@ def _select_audio_stream(streams: list[dict]) -> int:
     raise InputHeld("ambiguous_stereo_mix" if candidates else "no_eligible_stereo_mix")
 
 
+def probe_video(path: str) -> dict:
+    if not isinstance(path, str) or not path:
+        raise InvalidInput("Expected a local video path")
+    source = Path(path)
+    if not source.is_absolute() or not source.is_file():
+        raise InvalidInput("Expected a local video file")
+    streams = _probe_streams(source, lambda: None)
+    audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    if not _has_video(streams) or not audio:
+        raise InvalidInput("The file needs both video and audio streams")
+    try:
+        stream = audio[_select_audio_stream(streams)]
+    except InputHeld as exc:
+        return {"audio": None, "reason": str(exc)}
+
+    def positive_integer(field):
+        value = stream.get(field)
+        return int(value) if str(value).isdigit() and int(value) > 0 else None
+
+    rate = positive_integer("sample_rate")
+    frames = None
+    if rate is not None and (duration := stream.get("duration")) is not None:
+        try:
+            seconds = Decimal(duration)
+            if seconds.is_finite() and seconds >= 0:
+                count = round(seconds * rate)
+                if count <= 2**63 - 1:
+                    frames = count
+        except InvalidOperation:
+            pass
+    return {"audio": {
+        "codec": stream.get("codec_name"),
+        "sample_rate": rate,
+        "channels": stream["channels"],
+        "bit_depth": positive_integer("bits_per_raw_sample") or positive_integer("bits_per_sample"),
+        "duration_samples": frames,
+    }}
+
+
 def prepare_input(source: Path, scratch: Path, checkpoint) -> tuple[Path, str, int | None]:
+    import soundfile as sf
+
     try:
         info = sf.info(source)
     except sf.LibsndfileError:

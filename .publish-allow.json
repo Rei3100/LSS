@@ -1070,6 +1070,7 @@
     "crates/an-core/migrations/004_extraction.sql",
     "crates/an-core/migrations/005_listening.sql",
     "crates/an-core/migrations/006_source_groups.sql",
+    "crates/an-core/migrations/007_extraction_sources.sql",
     "crates/an-core/src/audio.rs",
     "crates/an-core/src/catalogue.rs",
     "crates/an-core/src/catalogue_regions.rs",
