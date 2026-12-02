@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextvars import ContextVar
 from dataclasses import dataclass
 import fnmatch
 import hashlib
@@ -100,6 +101,57 @@ class GuardError(Exception):
     """An incomplete check; messages must never contain input values."""
 
 
+class ToolVerificationError(ValueError):
+    """An installed executable could not be verified."""
+
+
+GIT_EXECUTABLE = ContextVar("git_executable", default=None)
+
+
+def git_for_windows_wrapper(path: Path) -> bool:
+    if path.name.lower() != "git.exe":
+        return False
+    directory = path.parent
+    if directory.name.lower() == "cmd":
+        return True
+    if directory.name.lower() != "bin":
+        return False
+    # A standalone bin/git.exe is valid. The Git for Windows root also has cmd or an architecture directory.
+    root = directory.parent
+    return any((root / relative).is_file() for relative in (
+        "cmd/git.exe", "mingw64/bin/git.exe", "mingw32/bin/git.exe", "ucrt64/bin/git.exe", "clangarm64/bin/git.exe",
+    ))
+
+
+def verified_tools(installation):
+    programs = {}
+    for name in ("git", "gh"):
+        try:
+            entry = installation["tools"][name]
+            path = Path(entry["path"])
+            expected = entry["sha256"]
+            if not path.is_absolute() or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise ToolVerificationError(f"Missing or invalid {name} entry in gates-manifest.json. Reinstall the gates.") from None
+        try:
+            require_plain_path(path)
+            if name == "git" and git_for_windows_wrapper(path):
+                raise ToolVerificationError("The recorded Git path points to a launcher. Reinstall the gates.")
+            if not path.is_file():
+                raise OSError
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        except ToolVerificationError:
+            raise
+        except (OSError, ValueError, GuardError):
+            raise ToolVerificationError(f"Cannot read the recorded {name} executable. Reinstall the gates.") from None
+        if actual != expected:
+            raise ToolVerificationError(f"Recorded {name} executable SHA-256 mismatch. Reinstall the gates.")
+        programs[name] = str(path)
+    return programs
+
+
 def url_rewrites(repo: Path) -> bool:
     """Whether git may rewrite URLs (url.*.insteadOf / pushInsteadOf); then a query can reach another place.
 
@@ -109,7 +161,8 @@ def url_rewrites(repo: Path) -> bool:
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     # GIT_CONFIG narrows `git config` to one file but does not change what ls-remote reads.
     env.pop("GIT_CONFIG", None)
-    proc = subprocess.run(["git", "-C", str(repo), "config", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"],
+    proc = subprocess.run([GIT_EXECUTABLE.get() or "git", "-C", str(repo), "config", "--get-regexp",
+                           r"^url\..*\.(insteadof|pushinsteadof)$"],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     return proc.returncode != 1
 
@@ -139,11 +192,12 @@ LS_REMOTE_TIMEOUT = 30
 
 
 def git(repo: Path, *args: str, input_data: bytes | None = None, timeout: float | None = None) -> bytes:
+    command = [GIT_EXECUTABLE.get() or "git", "-C", str(repo), *args]
     env = os.environ.copy()
     # Replacements can hide the actual objects sent by push.
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     if timeout is None:
-        proc = subprocess.run(["git", "-C", str(repo), *args], input=input_data,
+        proc = subprocess.run(command, input=input_data,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         if proc.returncode:
             raise GuardError("Git operation failed")
@@ -152,7 +206,7 @@ def git(repo: Path, *args: str, input_data: bytes | None = None, timeout: float 
     # ssh) can outlive git and would keep a pipe open past the timeout. Its whole process tree is ended.
     env["GIT_TERMINAL_PROMPT"] = "0"
     with tempfile.TemporaryFile() as out:
-        proc = subprocess.Popen(["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, stdout=out,
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=subprocess.DEVNULL, env=env)
         try:
             code = proc.wait(timeout=timeout)
@@ -345,7 +399,7 @@ class BlobReader:
     def __init__(self, repo: Path):
         env = os.environ.copy()
         env["GIT_NO_REPLACE_OBJECTS"] = "1"
-        self.proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
+        self.proc = subprocess.Popen([GIT_EXECUTABLE.get() or "git", "-C", str(repo), "cat-file", "--batch"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, env=env)
 

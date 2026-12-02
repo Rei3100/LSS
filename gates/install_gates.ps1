@@ -18,23 +18,78 @@ $pythonPath = if ($Python) { [IO.Path]::GetFullPath($Python) }
 if ($pythonPath -match '["%!\r\n]' -or $targetPath -eq [IO.Path]::GetPathRoot($targetPath)) {
     throw 'Unsafe target or Python path'
 }
+$trustedSids = @('S-1-5-32-544', 'S-1-5-18',
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$replaceRights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+$parentRights = $replaceRights -bor [Security.AccessControl.FileSystemRights]'CreateDirectories, CreateFiles'
+function Assert-AdministratorPath([string]$Path, [string]$DirectParent) {
+    for ($cursor = $Path; $cursor; $cursor = [IO.Path]::GetDirectoryName($cursor)) {
+        if ((Get-Item -LiteralPath $cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Administrator-controlled path has a reparse point: $cursor"
+        }
+        $acl = Get-Acl -LiteralPath $cursor
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        $rights = if ($cursor -in @($Path, $DirectParent)) { $parentRights } else { $replaceRights }
+        if ($owner -notin $trustedSids) { throw "Path requires administrator ownership: $cursor" }
+        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trustedSids -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($rule.FileSystemRights -band $rights)) {
+                throw "Path can be changed by a non-administrator: $cursor"
+            }
+        }
+    }
+}
+function Resolve-GateGitPath([string]$Path) {
+    $directory = Split-Path -Parent $Path
+    $location = Split-Path -Leaf $directory
+    if ($location -notin @('cmd', 'bin')) { return $Path }
+
+    # Git for Windows ships identical launchers in cmd and the top-level bin.
+    $root = Split-Path -Parent $directory
+    $executables = @(foreach ($arch in @('mingw64', 'mingw32', 'ucrt64', 'clangarm64')) {
+        $candidate = Join-Path $root "$arch/bin/git.exe"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
+    })
+    if ($location -eq 'bin' -and $executables.Count -eq 0 -and
+        -not (Test-Path -LiteralPath (Join-Path $root 'cmd/git.exe') -PathType Leaf)) { return $Path }
+    if ($executables.Count -ne 1) {
+        throw 'Cannot identify the Git for Windows executable. Put its real executable on PATH.'
+    }
+    return [IO.Path]::GetFullPath($executables[0])
+}
+function Get-GateToolRecord([string]$Name, [string]$Path) {
+    $Path = [IO.Path]::GetFullPath($Path)
+    if ($Name -eq 'git') { $Path = Resolve-GateGitPath $Path }
+    Assert-AdministratorPath $Path (Split-Path -Parent $Path)
+    return @{path=$Path; sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+}
 $plan = [ordered]@{ trusted_main=$TrustedMain; repository=$Repository; target=$targetPath;
     python=$pythonPath; source='gates/'; manifest='gates-manifest.json';
     acl='Administrators and SYSTEM: FullControl; normal user: ReadAndExecute';
     normal_user_sid=$NormalUserSid; elevation_required=$true; mutates=(-not $WhatIfPreference) }
+$gitPath = 'git'
 if (-not $WhatIfPreference) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Elevation required; no files were changed'
     }
     if (-not $PSCmdlet.ShouldProcess($targetPath, 'Install integrated gate copy and protect ACL')) { return }
+    $tools = [ordered]@{}
+    foreach ($name in @('git', 'gh')) {
+        $command = Get-Command -Name "$name.exe" -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $command) { throw "Cannot find $name.exe in the administrator's PATH" }
+        $tools[$name] = Get-GateToolRecord $name $command.Path
+    }
+    $gitPath = $tools.git.path
 }
 if (-not $WhatIfPreference -or $TrustedMain) {
     if ($TrustedMain -cnotmatch '^[0-9a-f]{40}$') { throw 'Supply -TrustedMain verified out of band.' }
-    $commit = (& git --no-replace-objects -C $Repository rev-parse --verify "$TrustedMain`^{commit}")
+    $commit = (& $gitPath --no-replace-objects -C $Repository rev-parse --verify "$TrustedMain`^{commit}")
     if ($LASTEXITCODE -ne 0 -or $commit -cne $TrustedMain) { throw 'Trusted main commit is unavailable' }
     if (-not $DeployRoot) {
-        $layout = & git --no-replace-objects -C $Repository cat-file blob "${commit}:gates/deploy-layout.json"
+        $layout = & $gitPath --no-replace-objects -C $Repository cat-file blob "${commit}:gates/deploy-layout.json"
         if ($LASTEXITCODE -ne 0) { throw 'Cannot read the trusted deployment layout' }
         $variable = (($layout -join "`n") | ConvertFrom-Json).environment.deploy_root
         if ($variable -isnot [string] -or $variable -cnotmatch '^[A-Z][A-Z0-9_]*$') {
@@ -79,14 +134,14 @@ while ($cursor) {
     $cursor = $parent
 }
 foreach ($record in $approvals.Values) {
-    & git --no-replace-objects -C $Repository merge-base --is-ancestor $record.source_commit $commit
+    & $gitPath --no-replace-objects -C $Repository merge-base --is-ancestor $record.source_commit $commit
     if ($LASTEXITCODE -ne 0) { throw 'Approved build is outside the trusted main history' }
 }
-$repositoryGitDir = (& git -C $Repository rev-parse --path-format=absolute --git-common-dir).Trim()
+$repositoryGitDir = (& $gitPath -C $Repository rev-parse --path-format=absolute --git-common-dir).Trim()
 if ($LASTEXITCODE -ne 0 -or -not [IO.Path]::IsPathFullyQualified($repositoryGitDir)) {
     throw 'Cannot locate the common Git directory'
 }
-$entries = @(& git --no-replace-objects -C $Repository ls-tree -r $commit -- gates/)
+$entries = @(& $gitPath --no-replace-objects -C $Repository ls-tree -r $commit -- gates/)
 if ($LASTEXITCODE -ne 0 -or $entries.Count -eq 0) { throw 'Missing gates tree' }
 $files = @()
 foreach ($entry in $entries) {
@@ -116,38 +171,16 @@ $parent = Split-Path $targetPath -Parent
 if (-not (Test-Path -LiteralPath $parent -PathType Container)) { throw 'Gate target parent must exist.' }
 # A child ACL alone cannot stop replacement by a user who controls its parent.
 # Require an administrator-controlled parent and refuse replace rights on ancestors.
-$trustedSids = @('S-1-5-32-544', 'S-1-5-18',
-    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-$replaceRights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
-$parentRights = $replaceRights -bor [Security.AccessControl.FileSystemRights]'CreateDirectories, CreateFiles'
-function Assert-AdministratorPath([string]$Path, [string]$DirectParent) {
-    for ($cursor = $Path; $cursor; $cursor = [IO.Path]::GetDirectoryName($cursor)) {
-        if ((Get-Item -LiteralPath $cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Administrator-controlled path has a reparse point: $cursor"
-        }
-        $acl = Get-Acl -LiteralPath $cursor
-        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-        $rights = if ($cursor -in @($Path, $DirectParent)) { $parentRights } else { $replaceRights }
-        if ($owner -notin $trustedSids) { throw "Path requires administrator ownership: $cursor" }
-        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trustedSids -and
-                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
-                ($rule.FileSystemRights -band $rights)) {
-                throw "Path can be changed by a non-administrator: $cursor"
-            }
-        }
-    }
-}
 Assert-AdministratorPath $parent $parent
 Assert-AdministratorPath $pythonPath (Split-Path -Parent $pythonPath)
 $staging = Join-Path $parent ('.gates-' + [guid]::NewGuid().ToString('N'))
 [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($staging), (New-GateAcl $true))
 $manifest = [ordered]@{schema_version=2; source_commit=$commit; repository_git_dir=$repositoryGitDir;
-    python=$pythonPath; deploy_root=$deployPath; approved_receipts=$approvals; files=@()}
+    python=$pythonPath; deploy_root=$deployPath; approved_receipts=$approvals; tools=$tools; files=@()}
 foreach ($file in $files) {
     $destination = Join-Path $staging $file.path
     New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
-    $start = [Diagnostics.ProcessStartInfo]::new('git')
+    $start = [Diagnostics.ProcessStartInfo]::new($gitPath)
     foreach ($arg in @('--no-replace-objects', '-C', $Repository, 'cat-file', 'blob', $file.blob)) { $start.ArgumentList.Add($arg) }
     $start.UseShellExecute = $false; $start.CreateNoWindow = $true; $start.RedirectStandardOutput = $true
     $process = [Diagnostics.Process]::Start($start)

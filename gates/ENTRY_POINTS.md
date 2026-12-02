@@ -36,6 +36,14 @@ the installed hashes. It builds a new directory with protected ACLs and publishe
 it after writing the full set. Administrators and SYSTEM have FullControl; the
 ordinary SID has ReadAndExecute.
 
+Before installing, put administrator-controlled copies of `git.exe` and `gh.exe`
+on the administrator's PATH. The installer checks that ordinary users cannot
+replace them and records each absolute path and SHA-256 digest in the `tools`
+object in `gates-manifest.json`. Both installed gates require those records and
+verify the digests. Reinstall the gates if a tool is moved or updated, or if the
+installed manifest is missing the tool records. Checkout development continues
+to use PATH.
+
 ## GitHub publication
 
 Set `LSS_REPO_ROOT` to the intended checkout. Origin and every effective push URL

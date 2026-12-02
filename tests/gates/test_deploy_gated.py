@@ -24,6 +24,7 @@ spec = importlib.util.spec_from_file_location("freeze_candidate", ROOT / "script
 freeze = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(freeze)
 gate = freeze.gate
+checkout_git = gate.git
 LAYOUT_BYTES = (ROOT / gate.LAYOUT_PATH).read_bytes()
 LAYOUT = gate.parse_layout(LAYOUT_BYTES)
 CATALOG = LAYOUT["models"]["catalog"]
@@ -39,6 +40,16 @@ LAYOUT_BLOB, LAYOUT_ENTRY = layout_entry(LAYOUT_BYTES)
 
 def write_json(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def tool_records(home):
+    records = {}
+    for name in ("git", "gh"):
+        path = home / (name + (".exe" if os.name == "nt" else ""))
+        path.write_bytes(f"recorded {name}".encode())
+        path.chmod(0o755)
+        records[name] = {"path": str(path), "sha256": gate.sha(path)}
+    return records
 
 
 @pytest.fixture
@@ -97,7 +108,7 @@ assets = {{ tokenizer = {{ path = "tokenizer.json", sha256 = "{gate.sha(models /
     monkeypatch.setattr(gate, "__file__", str(home / "deploy_gated.py"))
     installation = {
         "schema_version": 2, "source_commit": TIP, "repository_git_dir": str(repo),
-        "deploy_root": str(deploy_root), "approved_receipts": {},
+        "deploy_root": str(deploy_root), "approved_receipts": {}, "tools": tool_records(home),
     }
     freeze.freeze(repo, root, COMMIT, WORKER, None)
     approve(repo, root, installation)
@@ -127,6 +138,51 @@ def approve(repo, root, installation):
 def run(candidate, *args):
     repo, root, _, _ = candidate
     return gate.main(["--installed", "--repo", str(repo), "--candidate", str(root), *args])
+
+
+def test_installed_deploy_uses_recorded_git_and_checkout_uses_path(candidate, tmp_path, monkeypatch):
+    installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
+    fake_bin = tmp_path / "caller path"
+    fake_bin.mkdir()
+    fake_tools = tool_records(fake_bin)
+    monkeypatch.setenv("PATH", str(fake_bin), prepend=os.pathsep)
+    git_reply = gate.git
+    programs = []
+
+    def run_git(argv, **kwargs):
+        programs.append(argv[0])
+        return SimpleNamespace(stdout=git_reply(Path(argv[3]), *argv[4:]))
+
+    monkeypatch.setattr(gate, "git", checkout_git)
+    monkeypatch.setattr(gate.subprocess, "run", run_git)
+    assert run(candidate, "--check-only") == 0
+    assert programs and set(programs) == {installation["tools"]["git"]["path"]}
+    gate.git(candidate[0], "rev-parse", "--path-format=absolute", "--git-common-dir")
+    assert programs[-1] == fake_tools["git"]["path"]
+
+
+@pytest.mark.parametrize("damage, reason", [
+    ("manifest", "gates-manifest.json"),
+    ("entry", "Missing or invalid git entry"),
+    ("hash", "Recorded git executable SHA-256 mismatch"),
+])
+def test_installed_deploy_refuses_unverified_tools(candidate, monkeypatch, capsys, damage, reason):
+    path = Path(gate.__file__).with_name("gates-manifest.json")
+    installation = gate.load(path)
+    if damage == "manifest":
+        path.unlink()
+    elif damage == "entry":
+        del installation["tools"]["git"]
+        write_json(path, installation)
+    else:
+        Path(installation["tools"]["git"]["path"]).write_bytes(b"changed executable")
+
+    def unexpected_git(*args):
+        pytest.fail("Git must not run before executable verification")
+
+    monkeypatch.setattr(gate, "git", unexpected_git)
+    assert run(candidate, "--check-only") == 1
+    assert reason in json.loads(capsys.readouterr().out)["reason"]
 
 
 def next_candidate(candidate, tmp_path, name):
@@ -182,6 +238,28 @@ def test_launch_does_not_read_models(candidate, monkeypatch):
     assert len(visibility) == 2
     with gate.deployment_lock(candidate[2]):
         pass
+
+
+def test_launch_starts_after_a_tool_update_and_never_runs_git(candidate, monkeypatch):
+    assert run(candidate) == 0
+    installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
+    Path(installation["tools"]["git"]["path"]).write_bytes(b"updated executable")
+    launched = []
+
+    def launch(command, *, cwd):
+        launched.append(command)
+        return SimpleNamespace(pid=123, poll=lambda: None)
+
+    def unexpected_git(*args):
+        pytest.fail("Launch must not run Git")
+
+    monkeypatch.setattr(gate, "git", unexpected_git)
+    monkeypatch.setattr(gate, "running_executables", lambda pid: [Path(launched[0][0])])
+    monkeypatch.setattr(gate.subprocess, "Popen", launch)
+    assert gate.main(["--installed", "--launch"]) == 0
+    assert len(launched) == 1
+    # Operations that do run Git still refuse the changed tool.
+    assert run(candidate, "--check-only") == 1
 
 
 @pytest.mark.parametrize("release_lock", [True, False])
@@ -749,6 +827,7 @@ def test_powershell_deploy_blocks_changed_bundle_and_rolls_back(candidate, tmp_p
     home = private / "bin"
     home.mkdir(parents=True)
     shutil.copyfile(ROOT / "gates/deploy_gated.py", home / "gate.py")
+    shutil.copyfile(ROOT / "gates/public_guard.py", home / "public_guard.py")
     # The request variable's name is read from the installed layout, which must be the candidate's.
     (home / "deploy-layout.json").write_bytes(LAYOUT_BYTES)
     installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))

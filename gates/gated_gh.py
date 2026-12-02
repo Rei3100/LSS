@@ -29,12 +29,29 @@ COMMAND_TIMEOUT = 120
 PUSH_TIMEOUT = 900
 
 
-def run(argv, *, cwd, input=None):
-    push = argv[:1] == ["git"] and argv[3:4] == ["push"]
-    return run_bounded(argv, cwd=cwd, input=input, timeout=PUSH_TIMEOUT if push else COMMAND_TIMEOUT)
+def gh_environment(tools):
+    git = Path(tools["git"])
+    windows = os.name == "nt"
+    name = git.name.lower() if windows else git.name
+    directory = str(git.parent)
+    if name != ("git.exe" if windows else "git") or os.pathsep in directory:
+        raise guard.ToolVerificationError("The recorded Git path cannot be used by gh. Reinstall the gates.")
+    env = os.environ.copy()
+    env["PATH"] = directory
+    env["GH_PATH"] = tools["gh"]
+    env.pop("GIT_EXEC_PATH", None)  # Use the installed Git's own helpers.
+    if windows:
+        env["NODEFAULTCURRENTDIRECTORYINEXEPATH"] = "1"
+        env["PATHEXT"] = ".EXE"
+    return env
 
 
-def run_bounded(argv, *, cwd, input=None, timeout):
+def run(argv, *, cwd, input=None, env=None):
+    push = argv[3:4] == ["push"] and Path(argv[0]).name.lower() in {"git", "git.exe"}
+    return run_bounded(argv, cwd=cwd, input=input, env=env, timeout=PUSH_TIMEOUT if push else COMMAND_TIMEOUT)
+
+
+def run_bounded(argv, *, cwd, input=None, env=None, timeout):
     """subprocess.run(check=True) whose timeout also ends the command's children.
 
     A hook started by git can keep the output pipes open after git itself is killed, and reading them would then
@@ -42,7 +59,8 @@ def run_bounded(argv, *, cwd, input=None, timeout):
     """
     # UTF-8 explicitly: the Windows default code page cannot carry every character of a body.
     options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+    process = subprocess.Popen(argv, cwd=cwd, env=env,
+                               stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                                **options)
     try:
@@ -102,6 +120,7 @@ def format_review_record(record, head):
 def main(argv=None, *, runner=run):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="operation", required=True)
     pr = sub.add_parser("pr-create", allow_abbrev=False)
     pr.add_argument("--title", required=True)
@@ -140,14 +159,33 @@ def main(argv=None, *, runner=run):
     p = sub.add_parser("ci-rerun", allow_abbrev=False)
     p.add_argument("--run-id", type=positive_number, required=True)
     args = parser.parse_args(argv)
+    git_token = None
     try:
+        home = Path(__file__).absolute().parent
+        tools = {}
+        # The CMD entry points pass --installed. Only a checkout may use PATH directly.
+        if args.installed or not (home.parent / ".git").exists():
+            try:
+                installation = json.loads((home / "gates-manifest.json").read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                raise guard.ToolVerificationError("Cannot read gates-manifest.json. Reinstall the gates.") from None
+            tools = guard.verified_tools(installation)
+            git_token = guard.GIT_EXECUTABLE.set(tools["git"])
+
+        def command_argv(parts):
+            return [tools.get(parts[0], parts[0]), *parts[1:]]
+
+        def invoke(parts, *, cwd, input=None):
+            options = {"env": gh_environment(tools)} if tools and parts[0] == "gh" else {}
+            return runner(command_argv(parts), cwd=cwd, input=input, **options)
+
         # owner/name comes from the machine, not the public tree (no account names in it).
         REPOSITORY = os.environ["LSS_GITHUB_REPOSITORY"]
         if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", REPOSITORY):
             raise ValueError("Invalid repository name")
         repo = Path(os.environ["LSS_REPO_ROOT"]).resolve(strict=True)
         def git(*parts):
-            return runner(["git", "-C", str(repo), *parts], cwd=repo).stdout.strip()
+            return invoke(["git", "-C", str(repo), *parts], cwd=repo).stdout.strip()
         origin = git("remote", "get-url", "origin")
         allowed = ("https://github.com/" + REPOSITORY + ".git", "git@github.com:" + REPOSITORY + ".git")
         push_urls = git("remote", "get-url", "--push", "--all", "origin").splitlines()
@@ -204,7 +242,7 @@ def main(argv=None, *, runner=run):
         def require_issue(number):
             # gh issue commands also accept pull request numbers; closing or relabelling a pull
             # request must stay behind the assigned-branch check of the pr-* operations.
-            info = json.loads(runner(["gh", "issue", "view", number, "--repo", REPOSITORY,
+            info = json.loads(invoke(["gh", "issue", "view", number, "--repo", REPOSITORY,
                                       "--json", "url"], cwd=repo).stdout)
             if info != {"url": "https://github.com/" + REPOSITORY + "/issues/" + str(int(number))}:
                 raise ValueError("Not an issue of the fixed repository")
@@ -257,7 +295,7 @@ def main(argv=None, *, runner=run):
             kind = "issue" if args.operation == "issue-close" else "pr"
             number = args.issue if kind == "issue" else args.pr
             if kind == "pr":
-                info = json.loads(runner(["gh", "pr", "view", number, "--repo", REPOSITORY,
+                info = json.loads(invoke(["gh", "pr", "view", number, "--repo", REPOSITORY,
                                           "--json", "headRefName,isCrossRepository"], cwd=repo).stdout)
                 if info != {"headRefName": branch, "isCrossRepository": False}:
                     raise ValueError("PR does not belong to assigned branch")
@@ -281,7 +319,7 @@ def main(argv=None, *, runner=run):
             # the listing is complete; each value that fails the publication checks is withheld.
             if args.pr <= 0:
                 raise ValueError("Invalid pull request")
-            info = json.loads(runner(["gh", "pr", "view", str(args.pr), "--repo", "github.com/" + REPOSITORY,
+            info = json.loads(invoke(["gh", "pr", "view", str(args.pr), "--repo", "github.com/" + REPOSITORY,
                                       "--json", "headRefOid,headRefName,isCrossRepository"], cwd=repo).stdout)
             if info != {"headRefOid": head, "headRefName": branch, "isCrossRepository": False}:
                 raise ValueError("PR does not belong to assigned branch")
@@ -297,7 +335,7 @@ def main(argv=None, *, runner=run):
                          "-f", "owner=" + owner, "-f", "name=" + name, "-F", "number=" + str(args.pr)]
                 if cursor:
                     parts += ["-f", "cursor=" + cursor]
-                pull = json.loads(runner(parts, cwd=repo).stdout)["data"]["repository"]["pullRequest"]
+                pull = json.loads(invoke(parts, cwd=repo).stdout)["data"]["repository"]["pullRequest"]
                 if (pull["headRefOid"], pull["headRefName"], pull["isCrossRepository"]) != (head, branch, False):
                     raise ValueError("PR changed or does not belong to assigned branch")
                 threads = pull["reviewThreads"]
@@ -368,7 +406,7 @@ def main(argv=None, *, runner=run):
         elif args.operation == "ci-rerun":
             if args.run_id <= 0:
                 raise ValueError("Invalid run")
-            info = json.loads(runner(["gh", "run", "view", str(args.run_id), "--repo", REPOSITORY,
+            info = json.loads(invoke(["gh", "run", "view", str(args.run_id), "--repo", REPOSITORY,
                                       "--json", "headSha,headBranch,event"], cwd=repo).stdout)
             if info != {"headSha": head, "headBranch": branch, "event": "pull_request"}:
                 raise ValueError("Run does not belong to current HEAD")
@@ -380,7 +418,7 @@ def main(argv=None, *, runner=run):
                 text = format_review_record(record, head)
                 if args.pr <= 0:
                     raise ValueError("Stale review record")
-                info = json.loads(runner(["gh", "pr", "view", str(args.pr), "--repo", REPOSITORY,
+                info = json.loads(invoke(["gh", "pr", "view", str(args.pr), "--repo", REPOSITORY,
                                           "--json", "headRefOid,headRefName,isCrossRepository"], cwd=repo).stdout)
                 if info != {"headRefOid": head, "headRefName": branch, "isCrossRepository": False}:
                     raise ValueError("PR does not belong to assigned branch")
@@ -391,7 +429,7 @@ def main(argv=None, *, runner=run):
                     raise ValueError("Invalid thread")
                 query = ('query($id:ID!){node(id:$id){... on PullRequestReviewThread{'
                          'pullRequest{headRefOid headRefName repository{nameWithOwner}}}}}')
-                info = json.loads(runner(["gh", "api", "graphql", "-f", "query=" + query,
+                info = json.loads(invoke(["gh", "api", "graphql", "-f", "query=" + query,
                                           "-f", "id=" + args.thread], cwd=repo).stdout)
                 pr_info = info["data"]["node"]["pullRequest"]
                 if (pr_info["repository"]["nameWithOwner"] != REPOSITORY or
@@ -411,17 +449,22 @@ def main(argv=None, *, runner=run):
             require_issue(issue_target)
         for command, text in commands:
             if args.dry_run:
-                print(json.dumps({"argv": command, "stdin": text}))
+                print(json.dumps({"argv": command_argv(command), "stdin": text}))
             else:
-                result = runner(command, cwd=repo, input=text)
+                result = invoke(command, cwd=repo, input=text)
                 if args.operation == "issue-create":
                     print(result.stdout, end="")
         return 0
-    except (KeyError, TypeError, OSError, ValueError, guard.GuardError, subprocess.SubprocessError):
+    except (KeyError, TypeError, OSError, ValueError, guard.GuardError, subprocess.SubprocessError) as error:
         # A listing keeps stdout for thread lines only.
-        print(json.dumps({"result": "BLOCK", "reason": "Repository, identity, guard or command check failed"}),
+        reason = (str(error) if isinstance(error, guard.ToolVerificationError)
+                  else "Repository, identity, guard or command check failed")
+        print(json.dumps({"result": "BLOCK", "reason": reason}),
               file=sys.stderr if getattr(args, "operation", None) == "thread-list" else sys.stdout)
         return 1
+    finally:
+        if git_token is not None:
+            guard.GIT_EXECUTABLE.reset(git_token)
 
 
 if __name__ == "__main__":
