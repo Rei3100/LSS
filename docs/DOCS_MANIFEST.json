@@ -31,7 +31,7 @@
     {
       "path": "docs/dev/CI.md",
       "class": "development",
-      "sha256": "fd69068a5a736ef6fb5e45c1424edd1f255ef24d6f25502e40cf5e9d7b31a6d4"
+      "sha256": "f7e33aa6cb62e9ae98739cb4d6dea94869030da684c42b3475d7bd062cc2221d"
     },
     {
       "path": "docs/dev/CORPUS_AND_EVIDENCE.md",
@@ -41,12 +41,12 @@
     {
       "path": "docs/dev/DATA_LIFECYCLE.md",
       "class": "development",
-      "sha256": "8d38e8dfa59dcb21b733791e7133aa213914ea1434ebdebb4097df37a6f81044"
+      "sha256": "c4b646db554ec42a5add49139154239314fedbce120c4652f6aea33580a83b0d"
     },
     {
       "path": "docs/dev/RENAMING.md",
       "class": "development",
-      "sha256": "ad89bc47690305d418f97744faf68e7ba7e7d790a5b8624d9da1c9287a616fbc"
+      "sha256": "114c289d48462f3990bfdb6c42eeea6ad8238f1c2fba58af1045bd5f20acc973"
     },
     {
       "path": "docs/dev/RESEARCH_TESTS.md",

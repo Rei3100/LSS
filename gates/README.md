@@ -1,8 +1,8 @@
 # 公開前ガードと審査候補の移送
 
 Python 3.11+ と Git だけを使用する。通常の仮想環境は不要。
-`LSS_PUBLISH_DENYLIST` selects the private UTF-8 denylist. Otherwise the default
-is `publish-denylist.txt` under `LSS_PRIVATE_ROOT`. Missing configuration, missing
+`DEVENV_PUBLISH_DENYLIST` selects the private UTF-8 denylist. Otherwise the default
+is `publish-denylist.txt` under `DEVENV_PRIVATE_ROOT`. Missing configuration, missing
 files, empty lists and read failures block publication. Blank lines and lines
 starting with `#` are ignored. Never display the private list's contents.
 
@@ -32,7 +32,7 @@ fixed repository. It supports issue creation, comments, reason-first closure and
 label changes; PR comments, draft creation, draft/ready changes and reason-first
 closure; and deletion of individual issue/PR comments. PR creation and state
 changes require the assigned branch. Issue operations, PR comments and comment
-deletion also work from main without `LSS_AGENT_BRANCH`. Only
+deletion also work from main without `DEVENV_AGENT_BRANCH`. Only
 `issue-comment --allow-canary-test` permits a body consisting of exactly one canary token; private
 literal hits still block. See `ENTRY_POINTS.md` for the operation inputs.
 

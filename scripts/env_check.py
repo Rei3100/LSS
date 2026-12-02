@@ -76,7 +76,7 @@ foreach ($path in @($gateHome, [IO.Path]::GetDirectoryName($gateHome))) {
 
 def gate_home(env) -> Path | None:
     """The installed gate directory: an override for test installations, else the fixed path."""
-    value = env.get("LSS_DEPLOY_GATE_HOME")
+    value = devenv_vars.get("DEPLOY_GATE_HOME", env)
     if value:
         return Path(value) if Path(value).is_absolute() else None
     return GATE_HOME if os.name == "nt" else None
