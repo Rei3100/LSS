@@ -772,7 +772,20 @@ def test_candidate_rejects_external_hardlink(candidate, tmp_path, capsys, name):
     path.replace(outside)
     path.hardlink_to(outside)
     assert run(candidate, "--check-only") == 1
-    assert "independent file" in json.loads(capsys.readouterr().out)["reason"]
+    reason = json.loads(capsys.readouterr().out)["reason"]
+    assert "independent file" in reason
+    assert "2 hard links" in reason
+    assert "copy it instead of linking" in reason
+
+
+def test_freeze_rejects_external_model_hardlink(candidate, tmp_path):
+    repo, root, _, _ = candidate
+    path = root / "models" / "model.bin"
+    outside = path.replace(tmp_path / "external")
+    path.hardlink_to(outside)
+    (root / gate.MANIFEST).unlink()
+    with pytest.raises(ValueError, match="hard links"):
+        freeze.freeze(repo, root, COMMIT, WORKER, None)
 
 
 def test_candidate_junction_rejected(candidate, tmp_path, capsys):

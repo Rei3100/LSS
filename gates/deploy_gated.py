@@ -124,8 +124,12 @@ def file_at(root, relative, *, shared=False):
         require(stat.S_ISDIR(plain(path).st_mode), f"Expected directory: {path}")
     path /= parts[-1]
     info = plain(path)
-    require(stat.S_ISREG(info.st_mode) and (shared or info.st_nlink == 1),
+    require(stat.S_ISREG(info.st_mode),
             f"Expected regular {'shared' if shared else 'independent'} file: {path}")
+    if not shared:
+        require(info.st_nlink == 1,
+                f"Expected regular independent file: {path} has {info.st_nlink} hard links; "
+                "copy it instead of linking")
     return path
 
 
