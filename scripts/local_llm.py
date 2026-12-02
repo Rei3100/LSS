@@ -636,7 +636,8 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
             if not cpu:
                 row["vram_release_s"], row["vram_after_mib"] = _vram_release(row["vram_before_mib"])
         if lease is not None:
-            holder.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # another process may hold the holder file open; still release
+                holder.unlink(missing_ok=True)
             lease.close()
         row["wall_s"] = round(time.time() - started, 2)
         try:

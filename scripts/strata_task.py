@@ -374,7 +374,11 @@ def summary_snapshot(path, accept):
 
 
 def ingest_own_summary(path, accept, ingest, **kwargs):
-    snapshot = summary_snapshot(path, accept)
+    try:
+        snapshot = summary_snapshot(path, accept)
+    except OSError as exc:   # the judged work is done; a ledger copy that cannot be written is reported, not fatal
+        print(f'ledger not updated: {exc}', file=sys.stderr)
+        return False
     if snapshot is None:
         return False
     try:
