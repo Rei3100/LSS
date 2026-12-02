@@ -2,13 +2,13 @@
   "permissions": {
     "allow": [
       "Bash(gh pr merge --auto --squash *)",
-      "Bash(\"$LSS_DEPLOY_GATE_HOME/gated-gh.cmd\" *)",
-      "Bash(\"$LSS_DEPLOY_GATE_HOME/lss-gh.cmd\" *)",
-      "Bash(\"$LSS_DEPLOY_GATE_HOME/deploy-gated.cmd\" *)",
       "PowerShell(gh pr merge --auto --squash *)",
-      "PowerShell(\"$env:LSS_DEPLOY_GATE_HOME/gated-gh.cmd\" *)",
-      "PowerShell(\"$env:LSS_DEPLOY_GATE_HOME/lss-gh.cmd\" *)",
-      "PowerShell(\"$env:LSS_DEPLOY_GATE_HOME/deploy-gated.cmd\" *)"
+      "Bash(C:/ProgramData/DevEnv/gates/gated-gh.cmd *)",
+      "PowerShell(C:/ProgramData/DevEnv/gates/gated-gh.cmd *)",
+      "Bash(C:/ProgramData/DevEnv/gates/lss-gh.cmd *)",
+      "PowerShell(C:/ProgramData/DevEnv/gates/lss-gh.cmd *)",
+      "Bash(C:/ProgramData/DevEnv/gates/deploy-gated.cmd *)",
+      "PowerShell(C:/ProgramData/DevEnv/gates/deploy-gated.cmd *)"
     ],
     "deny": [
       "Bash(gh pr merge *--admin*)",

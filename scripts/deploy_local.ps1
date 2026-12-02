@@ -11,7 +11,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $gateHome = $env:LSS_DEPLOY_GATE_HOME
-if (-not $gateHome -and $env:LSS_PRIVATE_ROOT) { $gateHome = Join-Path $env:LSS_PRIVATE_ROOT 'bin' }
+if (-not $gateHome) { $gateHome = 'C:\ProgramData\DevEnv\gates' }
 if (-not $gateHome) { throw 'Set LSS_DEPLOY_GATE_HOME to locate the installed deployment gate.' }
 $gate = Join-Path $gateHome 'deploy-gated.cmd'
 if (-not (Test-Path -LiteralPath $gate -PathType Leaf)) { throw 'Install the protected deployment gate first.' }

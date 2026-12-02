@@ -17,12 +17,14 @@ Use PowerShell 7. Preview without elevation or mutation:
 
 An administrator supplies the independently verified main commit with `-TrustedMain`,
 the repository with `-Repository`, and the release inputs `-DeployRoot` and
-`-ApprovalFile`. The default target is `LSS_DEPLOY_GATE_HOME`. Use a fresh
-target for each installed commit under an administrator-owned parent, for example
-`C:\ProgramData\DevEnv\gates-<commit>` with the parent restricted to Administrators and SYSTEM
-(users read and execute), and point `LSS_DEPLOY_GATE_HOME` at it; the agent permissions run the
-entry points from there. The private root is owned by the ordinary user, so the installer refuses it.
-The `-Python` interpreter must be administrator-owned as well; the gates use only the standard library. Pass the ordinary user's SID
+`-ApprovalFile`. The default target is `C:\ProgramData\DevEnv\gates`; `LSS_DEPLOY_GATE_HOME` overrides it
+for a test installation. The agent permissions name that fixed path literally, because a rule
+cannot match a command name built from a variable. Create `C:\ProgramData\DevEnv` once with
+Administrators as owner and Administrators and SYSTEM as the only principals with write access
+(users read and execute). To update, rename the current `gates` directory to `gates-<old commit>`
+and install into the freed path; to roll back, rename them back. The private root is owned by
+the ordinary user, so the installer refuses it. The `-Python` interpreter must be
+administrator-owned as well; the gates use only the standard library. Pass the ordinary user's SID
 via `-NormalUserSid` when using a separate administrator account. The installer
 never elevates itself.
 
