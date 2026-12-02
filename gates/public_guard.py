@@ -108,6 +108,21 @@ class ToolVerificationError(ValueError):
 GIT_EXECUTABLE = ContextVar("git_executable", default=None)
 
 
+def git_for_windows_wrapper(path: Path) -> bool:
+    if path.name.lower() != "git.exe":
+        return False
+    directory = path.parent
+    if directory.name.lower() == "cmd":
+        return True
+    if directory.name.lower() != "bin":
+        return False
+    # A standalone bin/git.exe is valid. The Git for Windows root also has cmd or an architecture directory.
+    root = directory.parent
+    return any((root / relative).is_file() for relative in (
+        "cmd/git.exe", "mingw64/bin/git.exe", "mingw32/bin/git.exe", "ucrt64/bin/git.exe", "clangarm64/bin/git.exe",
+    ))
+
+
 def verified_tools(installation):
     programs = {}
     for name in ("git", "gh"):
@@ -120,11 +135,16 @@ def verified_tools(installation):
         except (KeyError, TypeError, ValueError):
             raise ToolVerificationError(f"Missing or invalid {name} entry in gates-manifest.json. Reinstall the gates.") from None
         try:
+            require_plain_path(path)
+            if name == "git" and git_for_windows_wrapper(path):
+                raise ToolVerificationError("The recorded Git path points to a launcher. Reinstall the gates.")
             if not path.is_file():
                 raise OSError
             with path.open("rb") as stream:
                 actual = hashlib.file_digest(stream, "sha256").hexdigest()
-        except (OSError, ValueError):
+        except ToolVerificationError:
+            raise
+        except (OSError, ValueError, GuardError):
             raise ToolVerificationError(f"Cannot read the recorded {name} executable. Reinstall the gates.") from None
         if actual != expected:
             raise ToolVerificationError(f"Recorded {name} executable SHA-256 mismatch. Reinstall the gates.")

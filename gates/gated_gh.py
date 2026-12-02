@@ -29,12 +29,29 @@ COMMAND_TIMEOUT = 120
 PUSH_TIMEOUT = 900
 
 
-def run(argv, *, cwd, input=None):
+def gh_environment(tools):
+    git = Path(tools["git"])
+    windows = os.name == "nt"
+    name = git.name.lower() if windows else git.name
+    directory = str(git.parent)
+    if name != ("git.exe" if windows else "git") or os.pathsep in directory:
+        raise guard.ToolVerificationError("The recorded Git path cannot be used by gh. Reinstall the gates.")
+    env = os.environ.copy()
+    env["PATH"] = directory
+    env["GH_PATH"] = tools["gh"]
+    env.pop("GIT_EXEC_PATH", None)  # Use the installed Git's own helpers.
+    if windows:
+        env["NODEFAULTCURRENTDIRECTORYINEXEPATH"] = "1"
+        env["PATHEXT"] = ".EXE"
+    return env
+
+
+def run(argv, *, cwd, input=None, env=None):
     push = argv[3:4] == ["push"] and Path(argv[0]).name.lower() in {"git", "git.exe"}
-    return run_bounded(argv, cwd=cwd, input=input, timeout=PUSH_TIMEOUT if push else COMMAND_TIMEOUT)
+    return run_bounded(argv, cwd=cwd, input=input, env=env, timeout=PUSH_TIMEOUT if push else COMMAND_TIMEOUT)
 
 
-def run_bounded(argv, *, cwd, input=None, timeout):
+def run_bounded(argv, *, cwd, input=None, env=None, timeout):
     """subprocess.run(check=True) whose timeout also ends the command's children.
 
     A hook started by git can keep the output pipes open after git itself is killed, and reading them would then
@@ -42,7 +59,8 @@ def run_bounded(argv, *, cwd, input=None, timeout):
     """
     # UTF-8 explicitly: the Windows default code page cannot carry every character of a body.
     options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+    process = subprocess.Popen(argv, cwd=cwd, env=env,
+                               stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                                **options)
     try:
@@ -158,7 +176,8 @@ def main(argv=None, *, runner=run):
             return [tools.get(parts[0], parts[0]), *parts[1:]]
 
         def invoke(parts, *, cwd, input=None):
-            return runner(command_argv(parts), cwd=cwd, input=input)
+            options = {"env": gh_environment(tools)} if tools and parts[0] == "gh" else {}
+            return runner(command_argv(parts), cwd=cwd, input=input, **options)
 
         # owner/name comes from the machine, not the public tree (no account names in it).
         REPOSITORY = os.environ["LSS_GITHUB_REPOSITORY"]

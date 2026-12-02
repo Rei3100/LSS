@@ -94,8 +94,11 @@ def installed_publication(publication, tmp_path, monkeypatch):
         fake = fake_bin / filename
         fake.write_bytes(b"caller executable")
         fake.chmod(0o755)
-        path = home / filename
+        tool_bin = home / name
+        tool_bin.mkdir()
+        path = tool_bin / filename
         path.write_bytes(f"recorded {name}".encode())
+        path.chmod(0o755)
         tools[name] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     manifest = home / "gates-manifest.json"
     manifest.write_text(json.dumps({"tools": tools}), encoding="utf-8")
@@ -108,10 +111,33 @@ def test_installed_publication_uses_recorded_tools(installed_publication, public
     names = {entry["path"]: name for name, entry in tools.items()}
     started = []
     inspected = []
+    git_path = Path(tools["git"]["path"])
+    gh_path = Path(tools["gh"]["path"])
+    other_git = gh_path.with_name(git_path.name)
+    other_git.write_bytes(b"other Git next to gh")
+    other_git.chmod(0o755)
+    caller_path = os.environ["PATH"]
+    assert shutil.which(git_path.name, path=caller_path) != str(git_path)
+    monkeypatch.setenv("GH_PATH", str(other_git))
+    monkeypatch.setenv("GIT_EXEC_PATH", str(other_git.parent))
 
-    def run_bounded(argv, *, cwd, input, timeout):
+    def popen(argv, *, cwd, env, **options):
         started.append(argv[0])
-        return runner([names[argv[0]], *argv[1:]], cwd=cwd, input=input)
+        if names[argv[0]] == "gh":
+            assert env["PATH"] == str(git_path.parent)
+            assert shutil.which(git_path.name, path=env["PATH"]) == str(git_path)
+            assert env["GH_PATH"] == str(gh_path)
+            assert "GIT_EXEC_PATH" not in env
+            if os.name == "nt":
+                assert env["PATHEXT"] == ".EXE"
+                assert env["NODEFAULTCURRENTDIRECTORYINEXEPATH"] == "1"
+        else:
+            assert env is None
+
+        def communicate(input=None, timeout=None):
+            return runner([names[argv[0]], *argv[1:]], cwd=cwd, input=input).stdout, ""
+
+        return SimpleNamespace(returncode=0, communicate=communicate)
 
     def run_guard_git(argv, **kwargs):
         inspected.append(argv[0])
@@ -121,15 +147,18 @@ def test_installed_publication_uses_recorded_tools(installed_publication, public
         gh.guard.git(repo, "cat-file", "-t", oid)
         return {"result": "PASS"}
 
-    monkeypatch.setattr(gh, "run_bounded", run_bounded)
+    monkeypatch.setattr(gh.subprocess, "Popen", popen)
     monkeypatch.setattr(gh.guard.subprocess, "run", run_guard_git)
     monkeypatch.setattr(gh.guard, "scan", scan)
     body = tmp_path / "body.txt"
     body.write_text("Reviewed\n", encoding="utf-8")
     assert gh.main(["--installed", "pr-create", "--title", "Reviewed", "--body-file", str(body)]) == 0
+    assert gh.main(["--installed", "pr-close", "--pr", "7", "--reason-file", str(body)]) == 0
     assert set(started) == set(names)
+    assert started.count(str(gh_path)) == 4  # Creation, PR lookup, comment, and closure.
     assert inspected == [tools["git"]["path"]]
     assert gh.guard.GIT_EXECUTABLE.get() is None
+    assert os.environ["PATH"] == caller_path
 
 
 @pytest.mark.parametrize("damage, reason", [
@@ -153,6 +182,49 @@ def test_installed_publication_refuses_unverified_tools(installed_publication, c
     for flags in ([], ["--installed"]):
         assert gh.main([*flags, "comment-delete", "--comment-id", "7"], runner=unexpected_command) == 1
         assert reason in json.loads(capsys.readouterr().out)["reason"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows gate installer")
+@pytest.mark.parametrize("location, arch", [("cmd", "mingw64"), ("bin", "ucrt64")])
+def test_installer_records_real_git_and_verifier_checks_its_hash(installed_publication, tmp_path, location, arch):
+    _, tools = installed_publication
+    root = tmp_path / "Git for Windows"
+    wrapper = root / location / "git.exe"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_bytes(b"Git launcher")
+    real = root / arch / "bin" / "git.exe"
+    real.parent.mkdir(parents=True)
+    real.write_bytes(b"real Git")
+    driver = tmp_path / "record-git.ps1"
+    driver.write_text("""\
+param($Installer, $Wrapper, $Real)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$null, [ref]$null)
+$functions = $ast.FindAll({param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -in @('Resolve-GateGitPath', 'Get-GateToolRecord')
+}, $false)
+foreach ($function in $functions) { Invoke-Expression $function.Extent.Text }
+function Assert-AdministratorPath($Path, $DirectParent) {
+    if ($Path -ne $Real -or $DirectParent -ne (Split-Path -Parent $Real)) { throw 'Wrong ACL target' }
+}
+Get-GateToolRecord git $Wrapper | ConvertTo-Json
+""", encoding="utf-8")
+    result = subprocess.run([
+        "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver),
+        str(ROOT / "gates" / "install_gates.ps1"), str(wrapper), str(real),
+    ], capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    assert result.returncode == 0, result.stderr
+    tools["git"] = json.loads(result.stdout)
+    assert gh.guard.verified_tools({"tools": tools})["git"] == str(real)
+
+    real.write_bytes(b"changed Git")
+    with pytest.raises(gh.guard.ToolVerificationError, match="Recorded git executable SHA-256 mismatch"):
+        gh.guard.verified_tools({"tools": tools})
+
+    tools["git"] = {"path": str(wrapper), "sha256": hashlib.sha256(wrapper.read_bytes()).hexdigest()}
+    with pytest.raises(gh.guard.ToolVerificationError, match="recorded Git path points to a launcher"):
+        gh.guard.verified_tools({"tools": tools})
 
 
 @pytest.mark.parametrize("argv", [["push", "--force"], ["push", "-f"], ["push", "--no-verify"],

@@ -40,6 +40,30 @@ function Assert-AdministratorPath([string]$Path, [string]$DirectParent) {
         }
     }
 }
+function Resolve-GateGitPath([string]$Path) {
+    $directory = Split-Path -Parent $Path
+    $location = Split-Path -Leaf $directory
+    if ($location -notin @('cmd', 'bin')) { return $Path }
+
+    # Git for Windows ships identical launchers in cmd and the top-level bin.
+    $root = Split-Path -Parent $directory
+    $executables = @(foreach ($arch in @('mingw64', 'mingw32', 'ucrt64', 'clangarm64')) {
+        $candidate = Join-Path $root "$arch/bin/git.exe"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
+    })
+    if ($location -eq 'bin' -and $executables.Count -eq 0 -and
+        -not (Test-Path -LiteralPath (Join-Path $root 'cmd/git.exe') -PathType Leaf)) { return $Path }
+    if ($executables.Count -ne 1) {
+        throw 'Cannot identify the Git for Windows executable. Put its real executable on PATH.'
+    }
+    return [IO.Path]::GetFullPath($executables[0])
+}
+function Get-GateToolRecord([string]$Name, [string]$Path) {
+    $Path = [IO.Path]::GetFullPath($Path)
+    if ($Name -eq 'git') { $Path = Resolve-GateGitPath $Path }
+    Assert-AdministratorPath $Path (Split-Path -Parent $Path)
+    return @{path=$Path; sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+}
 $plan = [ordered]@{ trusted_main=$TrustedMain; repository=$Repository; target=$targetPath;
     python=$pythonPath; source='gates/'; manifest='gates-manifest.json';
     acl='Administrators and SYSTEM: FullControl; normal user: ReadAndExecute';
@@ -56,9 +80,7 @@ if (-not $WhatIfPreference) {
         $command = Get-Command -Name "$name.exe" -CommandType Application -ErrorAction SilentlyContinue |
             Select-Object -First 1
         if (-not $command) { throw "Cannot find $name.exe in the administrator's PATH" }
-        $path = [IO.Path]::GetFullPath($command.Path)
-        Assert-AdministratorPath $path (Split-Path -Parent $path)
-        $tools[$name] = @{path=$path; sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+        $tools[$name] = Get-GateToolRecord $name $command.Path
     }
     $gitPath = $tools.git.path
 }
