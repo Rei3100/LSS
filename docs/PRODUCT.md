@@ -46,6 +46,8 @@ Value and reach are 1–5 judgements (value = time saved or new activity enabled
 
 ## 3. Delivery order and why
 
+The product foundation comes before individual capabilities: the structure that lets one application do everything the owner wants with audio. Existing tools (the old LSS, DSRE, yt-dlp front ends and similar) are material: a part is taken over only where that is less work and sound; everything else is built here.
+
 1. **Library, playback and import (rows 1–3).** Everything else stands on the asset model and on daily use; a product the owner opens every day is the place where every later capability is reached.
 2. **Tags and artwork, recording identity (rows 4–5).** They improve every library view and are needed before versions can be compared.
 3. **Wanted-sound extraction (row 6).** The old LSS separation code and its results move into the inference worker; the extraction screen works on regions from the library and from video.

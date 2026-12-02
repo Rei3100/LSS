@@ -1,19 +1,21 @@
 ---
 name: dev-loop
-description: Develop the integrated audio product toward usable capabilities and keep going until a stop condition. Use for any development work in this repository, and also when about to ask the owner a question, about to stop or end a turn, or about to delegate work to another model or agent. Not for questions or status-only reports.
+description: Develop this repository's product toward usable capabilities and keep going until a stop condition. Use for any development work in this repository, and also when about to ask the owner a question, about to stop or end a turn, or about to delegate work to another model or agent. Not for questions or status-only reports.
 ---
 
 # Development loop
 
+This procedure is shared by every product that uses this development environment. It holds no product meaning. The product's purpose, promises, capability order and verification commands are in the files that `AGENTS.md` routes to.
+
 ## One unit of work
 
-1. **Read**: `AGENTS.md`, the owner document it routes to, and the head of `$LSS_PRIVATE_ROOT/env-build/PROGRESS.md`. `git status --short` and `git worktree list` show unfinished work; existing edits have owners.
-2. **Choose**: follow the scope of an explicit owner request. Otherwise select the first tier with open work: the development environment (gates, CI, review records, Skills, continuation, deployment, the owner's report path), the product foundation that lets one application do what the owner wants (existing tools are material: take over a part only where that is less work and sound, otherwise build it here), then individual features. Finish open work within that tier before choosing a new item from `docs/PRODUCT.md` by usable value, stress removed, frequency, difficulty, reach into other capabilities and safety. `scripts/whatsnext.py` shows deferred batches, unread tester reports and storage warnings. Add `--github` only when GitHub queries are authorized.
+1. **Read**: `AGENTS.md`, the owner document it routes to, and the head of the progress record named in `AGENTS.md` (under `$LSS_PRIVATE_ROOT`). `git status --short` and `git worktree list` show unfinished work; existing edits have owners.
+2. **Choose**: follow the scope of an explicit owner request. Otherwise select the first tier with open work: the development environment (gates, CI, review records, Skills, continuation, deployment, the owner's report path), then the product's own start order from the capability document that `AGENTS.md` routes to; when that document names none, the product foundation before individual features. Finish open work within that tier before choosing a new item from the product's capability document by usable value, stress removed, frequency, difficulty, reach into other capabilities and safety. `scripts/whatsnext.py` shows deferred batches, unread tester reports and storage warnings. Add `--github` only when GitHub queries are authorized.
 3. **Build**: one purpose per unit, in its own worktree and branch. Decide the delegate once (below).
-4. **Measure**: deterministic checks first. Evidence goes to private storage. What cannot be measured is `Not checked` or `UNRESOLVED`, with the decision it would change.
+4. **Measure**: deterministic checks first, using the product's verification commands. Evidence goes to private storage. What cannot be measured is `Not checked` or `UNRESOLVED`, with the decision it would change.
 5. **Review**: the engine that did not implement reviews the diff against the purpose. Fix and re-review once.
 6. **Integrate**: merge into `main` after the check and review pass. Deploy a packaged build when it makes the owner's use better, with a rollback path.
-7. **Record**: rewrite the PROGRESS head (current state, HEAD, checked/unchecked, next 1–3 items, owner-only decisions).
+7. **Record**: rewrite the progress record (below).
 
 ## Choose the usable result before the task
 
@@ -21,19 +23,21 @@ When environment work turns up a product weakness that the change did not introd
 
 Reuse accumulated successes as recipe components, not just as a list of tried technologies: decide what each prior output can supply, what remains missing, and which new role, input or order could fill it.
 
-A function, test or trial is an execution unit, not the Product objective. Keep the same requested outcome across negative trials: change the technical route or establish the missing capability rather than closing at a small negative result or switching to an unrelated safe defect. A free file or a cheap independent bug is not by itself a reason to select work. State honestly when no usable improvement has yet been achieved.
+A function, test or trial is an execution unit, not the product objective. Keep the same requested outcome across negative trials: change the technical route or establish the missing capability rather than closing at a small negative result or switching to an unrelated safe defect. A free file or a cheap independent bug is not by itself a reason to select work. State honestly when no usable improvement has yet been achieved.
 
 ## Before asking
 
-Read the existing decisions first and settle what a command or record can settle. Ask only for what is genuinely the owner's: Product meaning reversals, the product name, an outward action the gates and permissions do not allow, a security setting. Hold only that part and continue everything else. Never ask "may I merge" or "is this OK"; do not send design links or check requests during development.
+Read the existing decisions first and settle what a command or record can settle. Ask only for what is genuinely the owner's: product meaning reversals, the product name, an outward action the gates and permissions do not allow, a security setting. Hold only that part and continue everything else. Never ask "may I merge" or "is this OK"; do not send design links or check requests during development.
 
 ## Delegation
 
 Decide once per unit, in this order, and record why an earlier option was unsuitable:
 
-1. **Local AI** (Strata through `scripts/strata_task.py` in this checkout, see `../lss-local-draft/SKILL.md`) for a test or small function draft that a command can judge, within the ledger's open job kinds.
+1. **Local AI** (Strata through `scripts/strata_task.py` in this checkout, see `../local-draft/SKILL.md`) for a test or small function draft that a command can judge, within the ledger's open job kinds.
 2. **Codex** for research, prototypes, implementation drafts and reviews that do not need this session's context.
-3. **Claude** (this session) for Product decisions, design work in Claude's Design feature, review of every kept diff, integration and reports. Claude subagents are not used; if Codex and local AI are both unavailable, record why before using one.
+3. **Claude** (this session) for product decisions, design work in Claude's Design feature, review of every kept diff, integration and reports.
+
+Usage is allocated within each five-hour window, not spent in a hurry. Codex may be used up at every reset; Claude ends each window close to its limit without reaching it. A Claude subagent is used only when Codex is exhausted and Claude would clearly be left over before its reset, with a lighter model and a bounded task, and never while Codex is working on the same unit. Record the reason when one is used.
 
 The brief states purpose, inputs, write scope, output and stop condition. Reading jobs run with `-s read-only`. Codex cannot run this checkout's git; Claude runs tests, reviews and commits. PowerShell 7:
 
@@ -43,6 +47,17 @@ Get-Content -Raw -LiteralPath "$run/$job.txt" | codex exec -c 'model_reasoning_e
 ```
 
 Record the session ID (`thread.started`) and HEADs. Resume with `codex exec resume <id>`.
+
+## Progress record
+
+The progress record is a private file that always shows the present state only. Rewrite it in place at each break point; its history is the git history of the private folder. It has these parts:
+
+- **Current state**: what the owner can use now (deployed build, its location), open branches and pull requests with their HEADs, what was checked and what was not.
+- **Next**: the next one to three units in the order this procedure selects them, each with what ends it.
+- **Waiting on the owner**: only decisions that are genuinely the owner's, each with the exact action and the condition it unblocks.
+- **Stages**: one row per environment stage with its result, target, date and evidence.
+
+Write it in ordinary complete sentences in the owner's language. Do not copy private handoff text into it; write the intent and where the source is.
 
 ## Stop conditions
 
