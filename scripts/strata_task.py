@@ -352,15 +352,36 @@ def server_context(_url):
     return DEFAULT_CTX
 
 
-def summary_engine(path, accept):
-    """True when ``path`` is a summary whose identity engine passes ``accept``: a summary written into the same
-    --out by a concurrent run of the other model is never ingested under this run's kinds."""
+def summary_snapshot(path, accept):
+    """A private copy of ``path`` when its identity engine passes ``accept``, else None.
+
+    The summary is read once and the copy is what gets ingested, so a concurrent run of the other model that
+    replaces ``summary.json`` in the same --out between the check and the ingest cannot be counted under this
+    run's kinds. The caller deletes the copy."""
+    import tempfile
     try:
-        identity = json.loads(Path(path).read_text(encoding='utf-8')).get('identity')
+        raw = Path(path).read_bytes()
+        identity = json.loads(raw.decode('utf-8')).get('identity')
     except (OSError, ValueError, AttributeError):
-        return False
+        return None
     engine = identity.get('engine') if isinstance(identity, dict) else None
-    return accept(str(engine or ''))
+    if not accept(str(engine or '')):
+        return None
+    handle, copy = tempfile.mkstemp(prefix='summary-', suffix='.json', dir=Path(path).parent)
+    with os.fdopen(handle, 'wb') as stream:
+        stream.write(raw)
+    return Path(copy)
+
+
+def ingest_own_summary(path, accept, ingest, **kwargs):
+    snapshot = summary_snapshot(path, accept)
+    if snapshot is None:
+        return False
+    try:
+        ingest(snapshot, **kwargs)
+    finally:
+        snapshot.unlink(missing_ok=True)
+    return True
 
 
 def _quiet_gate():
@@ -404,8 +425,8 @@ def run_local_model(name, tasks, repo, out, *, attempts, ledger, llm=None, inges
         if ingest is None:
             import strata_ledger
             ingest = strata_ledger.ingest
-        if summary_engine(out / 'summary.json', lambda engine: engine == f'llama.cpp:{name}'):
-            ingest(out / 'summary.json', note=f'local model {name}', kind_suffix=f'@{name}')
+        ingest_own_summary(out / 'summary.json', lambda engine: engine == f'llama.cpp:{name}', ingest,
+                           note=f'local model {name}', kind_suffix=f'@{name}')
     return 0 if summary['status'] == 'PASS' else 1
 
 
@@ -472,9 +493,10 @@ def main(argv=None):
                    '--repo', str(repo), '--out', str(out), '--attempts', str(args.attempts), '--worker']
         command[4:4] = runtime.performance_args()
         status = runtime.supervise_trial(command, out, admission=runtime.admission_requirements(profile))
-        if not args.no_ledger and summary_engine(out / 'summary.json', lambda engine: not engine.startswith('llama.cpp:')):
+        if not args.no_ledger:
             import strata_ledger
-            strata_ledger.ingest(out / 'summary.json', note=None if profile == 'coder' else f'profile {profile}')   # net-value ledger: strata_ledger.py gate <kind>
+            ingest_own_summary(out / 'summary.json', lambda engine: not engine.startswith('llama.cpp:'),
+                               strata_ledger.ingest, note=None if profile == 'coder' else f'profile {profile}')   # net-value ledger: strata_ledger.py gate <kind>
         return status
     except (OSError, ValueError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)

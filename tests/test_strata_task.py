@@ -184,7 +184,7 @@ def test_local_model_runs_registry_chat_model_with_ledger_suffix(tmp_path):
                                      ingest=lambda path, note=None, kind_suffix='': ingested.append((path.name, note, kind_suffix)),
                                      quiet_gate=lambda: (Deferred, lambda: None), output_directory=lambda out: out)
     assert status == 0 and served == [('m', 4096)] and extras == [{'k': 1}]
-    assert ingested == [('summary.json', 'local model m', '@m')]
+    assert [(name.startswith('summary-'), note, suffix) for name, note, suffix in ingested] == [(True, 'local model m', '@m')]
     assert json.loads((tmp_path / 'out/summary.json').read_text())['identity']['engine'] == 'llama.cpp:m'
 
 
@@ -228,14 +228,19 @@ def test_local_model_output_must_pass_the_trial_output_check(tmp_path):
                                 quiet_gate=lambda: (Deferred, lambda: None), output_directory=refuse)
 
 
-def test_summary_engine_keeps_each_models_summary_apart(tmp_path):
+def test_own_summary_is_ingested_from_a_snapshot_read_once(tmp_path):
     path = tmp_path / 'summary.json'
-    assert not subject.summary_engine(path, lambda engine: True)
+    seen = []
+
+    def ingest(snapshot, **kwargs):
+        path.write_text(json.dumps({'identity': {'engine': '0.2.10'}}), encoding='utf-8')   # replaced meanwhile
+        seen.append((json.loads(snapshot.read_text(encoding='utf-8'))['identity']['engine'], kwargs))
+    assert not subject.ingest_own_summary(path, lambda engine: True, ingest)
     path.write_text(json.dumps({'identity': {'engine': 'llama.cpp:m'}}), encoding='utf-8')
-    assert subject.summary_engine(path, lambda engine: engine == 'llama.cpp:m')
-    assert not subject.summary_engine(path, lambda engine: not engine.startswith('llama.cpp:'))
-    path.write_text(json.dumps({'identity': {'engine': '0.2.10'}}), encoding='utf-8')
-    assert subject.summary_engine(path, lambda engine: not engine.startswith('llama.cpp:'))
+    assert not subject.ingest_own_summary(path, lambda engine: not engine.startswith('llama.cpp:'), ingest)
+    assert subject.ingest_own_summary(path, lambda engine: engine == 'llama.cpp:m', ingest, kind_suffix='@m')
+    assert seen == [('llama.cpp:m', {'kind_suffix': '@m'})]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['summary.json']
 
 
 def test_main_checks_the_output_location_before_removing_an_old_summary(tmp_path, monkeypatch):
