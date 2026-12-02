@@ -226,3 +226,32 @@ def test_local_model_output_must_pass_the_trial_output_check(tmp_path):
     with pytest.raises(ValueError, match='trial output'):
         subject.run_local_model('m', [], tmp_path, tmp_path / 'elsewhere', attempts=1, ledger=False, llm=fake,
                                 quiet_gate=lambda: (Deferred, lambda: None), output_directory=refuse)
+
+
+def test_summary_engine_keeps_each_models_summary_apart(tmp_path):
+    path = tmp_path / 'summary.json'
+    assert not subject.summary_engine(path, lambda engine: True)
+    path.write_text(json.dumps({'identity': {'engine': 'llama.cpp:m'}}), encoding='utf-8')
+    assert subject.summary_engine(path, lambda engine: engine == 'llama.cpp:m')
+    assert not subject.summary_engine(path, lambda engine: not engine.startswith('llama.cpp:'))
+    path.write_text(json.dumps({'identity': {'engine': '0.2.10'}}), encoding='utf-8')
+    assert subject.summary_engine(path, lambda engine: not engine.startswith('llama.cpp:'))
+
+
+def test_main_checks_the_output_location_before_removing_an_old_summary(tmp_path, monkeypatch):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'm.py').write_text(SOURCE, encoding='utf-8')
+    tasks = tmp_path / 'tasks.jsonl'
+    tasks.write_text(json.dumps({'id': 't', 'file': 'm.py', 'function': 'add', 'spec': 's', 'test': 'x'}) + '\n',
+                     encoding='utf-8')
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (elsewhere / 'summary.json').write_text('{}', encoding='utf-8')
+
+    def refuse(out):
+        raise ValueError('trial output must be inside .cache/local-ai or release-evidence')
+    monkeypatch.setattr(subject, '_trial_output', refuse)
+    monkeypatch.setattr(subject, 'preflight_judges', lambda tasks, repo: None)
+    assert subject.main([str(tasks), '--repo', str(repo), '--out', str(elsewhere), '--local-model', 'm']) == 2
+    assert (elsewhere / 'summary.json').read_text(encoding='utf-8') == '{}'

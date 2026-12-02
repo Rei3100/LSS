@@ -352,6 +352,17 @@ def server_context(_url):
     return DEFAULT_CTX
 
 
+def summary_engine(path, accept):
+    """True when ``path`` is a summary whose identity engine passes ``accept``: a summary written into the same
+    --out by a concurrent run of the other model is never ingested under this run's kinds."""
+    try:
+        identity = json.loads(Path(path).read_text(encoding='utf-8')).get('identity')
+    except (OSError, ValueError, AttributeError):
+        return False
+    engine = identity.get('engine') if isinstance(identity, dict) else None
+    return accept(str(engine or ''))
+
+
 def _quiet_gate():
     from dev_quiet_mode import GPUDeferred, require_gpu_allowed
     return GPUDeferred, require_gpu_allowed
@@ -393,7 +404,8 @@ def run_local_model(name, tasks, repo, out, *, attempts, ledger, llm=None, inges
         if ingest is None:
             import strata_ledger
             ingest = strata_ledger.ingest
-        ingest(out / 'summary.json', note=f'local model {name}', kind_suffix=f'@{name}')
+        if summary_engine(out / 'summary.json', lambda engine: engine == f'llama.cpp:{name}'):
+            ingest(out / 'summary.json', note=f'local model {name}', kind_suffix=f'@{name}')
     return 0 if summary['status'] == 'PASS' else 1
 
 
@@ -428,7 +440,9 @@ def main(argv=None):
             raise ValueError('--out must not be the repository root')
         if not args.worker:
             preflight_judges(tasks, repo)
-            # A summary left by an earlier run (of either model) must never be ingested as this run's result.
+            # Check the location first, then drop a summary left by an earlier run (of either model), so it can
+            # never be ingested as this run's result.
+            out = _trial_output(out)
             (out / 'summary.json').unlink(missing_ok=True)
         if args.local_model:
             return run_local_model(args.local_model, tasks, repo, out, attempts=args.attempts,
@@ -458,7 +472,7 @@ def main(argv=None):
                    '--repo', str(repo), '--out', str(out), '--attempts', str(args.attempts), '--worker']
         command[4:4] = runtime.performance_args()
         status = runtime.supervise_trial(command, out, admission=runtime.admission_requirements(profile))
-        if (out / 'summary.json').is_file() and not args.no_ledger:
+        if not args.no_ledger and summary_engine(out / 'summary.json', lambda engine: not engine.startswith('llama.cpp:')):
             import strata_ledger
             strata_ledger.ingest(out / 'summary.json', note=None if profile == 'coder' else f'profile {profile}')   # net-value ledger: strata_ledger.py gate <kind>
         return status

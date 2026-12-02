@@ -568,13 +568,13 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
             t0 = time.time()
             lease = WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None)
             row["lease_wait_s"] = round(time.time() - t0, 2)
-            require_gpu_allowed()  # Quiet mode may have started while this waited for the lease.
             holder.parent.mkdir(parents=True, exist_ok=True)
             holder.write_text(json.dumps({"purpose": f"local LLM {name}: {purpose}", "pid": os.getpid(),
                                           "command": ["local_llm.py", "serve", name],
                                           "since": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False), encoding="utf-8")
             admit(model, wait=wait_memory, log=log)                       # the wait for the lease may have been long
             row["vram_before_mib"] = _vram_mib()
+            require_gpu_allowed()  # Quiet mode may have started during the lease wait or the VRAM probe.
         else:
             admit(model, wait=wait_memory, log=log, cpu=True)
         port = free_port()
