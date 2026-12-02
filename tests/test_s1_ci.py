@@ -253,7 +253,7 @@ def test_gate_copy_manifest_detects_drift(tmp_path):
                 "files": [{"path": "example.py", "source_blob": "a" * 40,
                            "sha256": hashlib.sha256(b"pass\n").hexdigest()}]}
     (gates / "gates-manifest.json").write_text(json.dumps(manifest))
-    env = {"LSS_PRIVATE_ROOT": str(tmp_path)}
+    env = {"LSS_DEPLOY_GATE_HOME": str(tmp_path / "bin")}
     assert env_check.check(tmp_path, env)["checks"]["gate_manifest"] == "PASS"
     (gates / "example.py").write_text("changed\n")
     assert env_check.check(tmp_path, env)["checks"]["gate_manifest"] == "FAIL"
@@ -280,7 +280,7 @@ def test_installed_manifest_checks_all_files_and_substituted_cmd(tmp_path, monke
         name = args[-1].removeprefix("origin/main:gates/")
         return SimpleNamespace(stdout=sources.get(name, b""))
     monkeypatch.setattr(env_check.subprocess, "run", runner)
-    env = {"LSS_PRIVATE_ROOT": str(tmp_path)}
+    env = {"LSS_DEPLOY_GATE_HOME": str(tmp_path / "bin")}
     result = env_check.check(tmp_path, env)["checks"]
     assert result["gate_manifest"] == result["gate_main_hashes"] == "PASS"
     (folder / "lss-gh.cmd").write_bytes(b"changed")
