@@ -397,6 +397,7 @@
     "scripts/acquire_audio_probe.py",
     "scripts/acquire_memory_reranker.py",
     "scripts/agent_usage.py",
+    "scripts/assemble_candidate.py",
     "scripts/audit_bgm_routing_stereo.py",
     "scripts/batch.py",
     "scripts/bgm_labeling.py",
@@ -585,6 +586,7 @@
     "tests/test_application_bgm_short.py",
     "tests/test_application_bgm_stereo_continuity.py",
     "tests/test_application_bgm_visual_backfill.py",
+    "tests/test_assemble_candidate.py",
     "tests/test_asset_backup_integrity.py",
     "tests/test_asset_catalog.py",
     "tests/test_asset_catalog_identity_safety.py",
@@ -1604,7 +1606,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "b7b1fe40c8bb3c6ca784523f85b2339d8253945f",
+      "blob_oid": "fb88450597e3f6ae52054b1010fe59f0b9b4c376",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

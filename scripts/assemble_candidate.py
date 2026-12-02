@@ -1,0 +1,104 @@
+"""Assemble a candidate directory that freeze_candidate.py can freeze.
+
+The executable, the worker build and the models named by the source commit's
+model catalog are copied as independent regular files into an output directory
+that does not exist or is empty. The release layout comes from the source
+commit, the same way the freeze and deploy gates read it.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+
+# Import only the gate from this checkout, including when Python uses -I.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gates"))
+import deploy_gated as gate
+
+
+def prepare_output(output):
+    """Create the output directory or accept an empty one; return whether it was created."""
+    output = Path(os.path.abspath(output))
+    if os.path.lexists(output):
+        gate.root_path(output)
+        gate.require(not any(output.iterdir()), f"Output directory is not empty: {output}")
+        return output, False
+    output.mkdir(parents=True)
+    return gate.root_path(output), True
+
+
+def worker_name(worker, runtime):
+    manifest = gate.load(gate.file_at(worker, "manifest.json", shared=True))
+    digest = manifest.get("runtime_sha256")
+    gate.require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
+                 "Invalid worker runtime identity")
+    name = runtime["prefix"] + digest[:12]
+    gate.require(manifest.get("name") == name, "Worker manifest name differs from its runtime identity")
+    return name
+
+
+def copy_new(original, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    gate.copy_file(original, target)
+
+
+def assemble(repo, commit, exe, worker, models, output):
+    layout = gate.layout_at(repo, gate.source_layout_blob(repo, commit))
+    runtime = layout["runtime"]
+    required = gate.required_models(repo, commit, layout)
+    exe = Path(os.path.abspath(exe))
+    exe = gate.file_at(gate.root_path(exe.parent), exe.name, shared=True)
+    worker = gate.root_path(worker)
+    models = gate.root_path(models)
+    name = worker_name(worker, runtime)
+    sources = {relative: gate.file_at(models, relative, shared=True) for relative in required}
+    output, created = prepare_output(output)
+    try:
+        for path in (exe, worker, models):
+            gate.require(not path.is_relative_to(output), f"Input lies inside the output directory: {path}")
+        copy_new(exe, output / layout["executable"])
+        worker_target = output / runtime["directory"] / name
+        for relative, path in gate.tree_files(worker, shared=True):
+            copy_new(path, worker_target / relative)
+        models_target = output / layout["models"]["directory"]
+        models_target.mkdir()
+        for relative, path in sources.items():
+            copy_new(path, models_target / relative)
+        gate.verify_models(gate.root_path(models_target), required)
+        gate.verify_worker(gate.root_path(worker_target), runtime)
+    except BaseException:
+        if created:
+            shutil.rmtree(output, ignore_errors=True)
+        else:
+            for child in output.iterdir():
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+        raise
+    return {"candidate": str(output), "commit": commit, "worker": name, "models": len(required)}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--commit", required=True, help="Full source commit whose layout and model catalog apply")
+    parser.add_argument("--exe", type=Path, required=True, help="Built application executable")
+    parser.add_argument("--worker", type=Path, required=True, help="Worker build directory with manifest.json")
+    parser.add_argument("--models", type=Path, required=True, help="Directory holding the model files")
+    parser.add_argument("--output", type=Path, required=True, help="Candidate directory; must not exist or be empty")
+    args = parser.parse_args(argv)
+    try:
+        repo = gate.root_path(args.repo)
+        output = Path(os.path.abspath(args.output))
+        gate.require(not output.is_relative_to(repo), "Keep candidates outside the checkout")
+        print(json.dumps(assemble(repo, args.commit, args.exe, args.worker, args.models, output)))
+    except gate.ERRORS as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()
