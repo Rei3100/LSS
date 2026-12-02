@@ -1100,6 +1100,7 @@
     "tests/acceptance/hidden_desktop.py",
     "tests/acceptance/requirements.txt",
     "tests/acceptance/run_acceptance.py",
+    "tests/acceptance/run_limited.ps1",
     "tests/acceptance/test_acceptance.py",
     "workers/separation/.gitignore",
     "workers/separation/README.md",
@@ -1591,7 +1592,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "f5412a4cc3c4d1c6a08de2105a86b3af7406b4fc",
+      "blob_oid": "f7b889c8b66f1a35a800c88de0169caafa885233",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

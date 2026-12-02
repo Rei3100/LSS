@@ -54,7 +54,7 @@ def elevated() -> bool:
 
 ELEVATED_REFUSAL = ("The app cannot be checked from an elevated session: WebView2 refuses to create its window "
                     "on a separate desktop from an elevated process (HRESULT 0x80070578). Run the check from a "
-                    "standard user session, for example through a scheduled task with the Limited run level.")
+                    "standard user session or use tests/acceptance/run_limited.ps1.")
 
 
 def checked(value):

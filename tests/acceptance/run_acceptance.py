@@ -946,6 +946,11 @@ def parse_args(argv=None):
 
 
 def main():
+    from hidden_desktop import ELEVATED_REFUSAL, elevated
+
+    if elevated():
+        print(ELEVATED_REFUSAL, file=sys.stderr)
+        return 2
     parser, args = parse_args()
     try:
         evidence = evidence_directory(args.evidence_dir)
