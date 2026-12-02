@@ -83,15 +83,36 @@ def classify_event(event):
     return result
 
 
-def embedded_records(body, tag):
-    records = []
-    for raw in re.findall(r"```" + re.escape(tag) + r"\s*\n(.*?)\n```", body, re.S):
-        row = json.loads(raw)
-        if not isinstance(row, dict):
-            raise ValueError("Invalid receipt")
-        records.append(row)
-    return records
+RECORD_TAGS = ("lss-review-record", "dev-review-record")
+RECEIPT_TAGS = ("lss-review-receipt", "dev-review-receipt")
 
+
+
+
+def embedded_records(body, tags):
+    """Return the record of a comment whose whole body is one fenced block tagged with one of the tags.
+
+    The gate entry posts a record as a comment that holds nothing else: an
+    opening line of three backticks and the tag, the JSON, and a closing line
+    of three backticks. Any other comment, including one that shows a record
+    as an example among other text, holds no record. The old and new tags are
+    read identically during the transition.
+    """
+    if isinstance(tags, str):
+        tags = (tags,)
+    # Only blank lines around the block are dropped; an indented opening line is an example, not a record.
+    lines = body.replace("\r\n", "\n").strip("\n").split("\n")
+    if len(lines) < 3 or lines[-1] != "```" or not lines[0].startswith("```"):
+        return []
+    if lines[0][3:] not in tags:
+        return []
+    content = lines[1:-1]
+    if any(line.lstrip(" ").startswith(("```", "~~~")) for line in content):
+        return []
+    row = json.loads("\n".join(content))
+    if not isinstance(row, dict):
+        raise ValueError("Invalid receipt")
+    return [row]
 
 class GitHub:
     def __init__(self, repo, token):
@@ -161,8 +182,8 @@ def collect_review(api, number, expected):
     # Only the owner and collaborators can post records: anyone may comment on a public pull request.
     comments = [c for c in api.pages(f"issues/{number}/comments")
                 if c.get("author_association") in ("OWNER", "COLLABORATOR", "MEMBER")]
-    records = [r for c in comments for r in embedded_records(c.get("body", ""), "lss-review-record")]
-    receipts = [r for c in comments for r in embedded_records(c.get("body", ""), "lss-review-receipt")]
+    records = [r for c in comments for r in embedded_records(c.get("body", ""), RECORD_TAGS)]
+    receipts = [r for c in comments for r in embedded_records(c.get("body", ""), RECEIPT_TAGS)]
     reviews = []
     for raw in api.pages(f"pulls/{number}/reviews"):
         matches = [r for r in receipts if r.get("review_id") == raw["id"]]

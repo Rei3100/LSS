@@ -430,6 +430,57 @@ def test_collector_transforms_raw_api_json(review, monkeypatch):
         ci.collect_review(FakeAPI(), 1, expected)
 
 
+def _collect_with_comments(review, monkeypatch, bodies):
+    pr, policy, _ = review
+    record = {**pr["reviews"][0]["receipt"], "engine": "claude", "complete": True,
+              "summary": "Independent synthetic review", "findings_p0p1": 0, "unresolved_p0p1": 0}
+    policy["mode"] = "local-records"
+    pr["implementation_engines"] = ["codex"]
+
+    class API:
+        repo = "synthetic/repo"
+        def request(self, route):
+            return {"head": {"sha": pr["head_sha"]}, "base": {"sha": pr["base_sha"]},
+                    "draft": False, "body": "## Implementation engines\ncodex\n"}
+        def pages(self, route):
+            if "comments" in route:
+                return [{"author_association": "OWNER", "body": b.format(json.dumps(record))} for b in bodies]
+            return []
+        def threads(self, number):
+            return []
+    monkeypatch.setattr(ci, "git", lambda *args: (ROOT / change_class.POLICY).read_bytes())
+    monkeypatch.setattr(ci, "diff_state", lambda *args: {"class": "A"})
+    expected = {k: pr[k] for k in ("head_sha", "base_sha", "diff_digest")}
+    return ci.collect_review(API(), 1, expected), record, policy
+
+
+def _fence(tag, text="{}"):
+    return "```" + tag + "\n" + text + "\n```"
+
+
+@pytest.mark.parametrize("tag", ["lss-review-record", "dev-review-record"])
+def test_either_record_tag_is_read_identically(review, monkeypatch, tag):
+    collected, record, policy = _collect_with_comments(review, monkeypatch, [_fence(tag)])
+    assert collected["independent_records"] == [record]
+    assert verify(collected, policy) == []
+
+
+def test_mixed_record_tags_behave_like_two_records_of_one_tag(review, monkeypatch):
+    mixed, _, _ = _collect_with_comments(review, monkeypatch, [
+        _fence("lss-review-record"), _fence("dev-review-record")])
+    same, _, _ = _collect_with_comments(review, monkeypatch, [
+        _fence("lss-review-record"), _fence("lss-review-record")])
+    assert mixed["independent_records"] == same["independent_records"]
+    assert len(mixed["independent_records"]) == 2
+
+
+def test_unrelated_fence_tag_is_ignored(review, monkeypatch):
+    collected, _, _ = _collect_with_comments(review, monkeypatch, [_fence("other-review-record")])
+    assert collected["independent_records"] == []
+    assert ci.embedded_records(_fence("dev-review-receipt", '{"a": 1}'), ci.RECEIPT_TAGS) == [{"a": 1}]
+    assert ci.embedded_records(_fence("xdev-review-record", '{"a": 1}'), ci.RECORD_TAGS) == []
+
+
 @pytest.mark.parametrize("mode,implementation,reviewer", [
     ("bot", "codex", "claude"),
     ("local-records", "codex", "claude"),
@@ -482,3 +533,46 @@ def test_whatsnext_runs_as_an_isolated_script(tmp_path):
                           cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert proc.returncode in (0, 1), proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+@pytest.mark.parametrize("tag", ["lss-review-record", "dev-review-record", "lss-review-receipt", "dev-review-receipt"])
+@pytest.mark.parametrize("wrap", [
+    lambda block: "Example:\n````markdown\n" + block + "\n````",
+    lambda block: "\n".join("> " + line for line in block.split("\n")),
+    lambda block: "\n".join("    " + line for line in block.split("\n")),
+    lambda block: "~~~\n" + block + "\n~~~",
+])
+def test_examples_inside_other_blocks_are_not_records(tag, wrap):
+    block = _fence(tag, '{"a": 1}')
+    tags = ci.RECORD_TAGS if tag.endswith("record") else ci.RECEIPT_TAGS
+    assert ci.embedded_records(wrap(block), tags) == []
+    assert ci.embedded_records(wrap(block) + "\n\n" + block, tags) == []
+    assert ci.embedded_records(block, tags) == [{"a": 1}]
+
+
+@pytest.mark.parametrize("body", [
+    "Note:\n- item\n  ```dev-review-record\n  {\"a\": 1}\n  ```",
+    "<!--\n```dev-review-record\n{\"a\": 1}\n```\n-->",
+    "```dev-review-record\n{\"a\": 1}\n```\ntrailing text",
+    "```dev-review-record\n{\"a\": 1}\n```\n\n```dev-review-record\n{\"a\": 1}\n```",
+    "```dev-review-record\n{\"a\": 1}\n```\u00a0",
+    "```dev-review-record \n{\"a\": 1}\n```",
+    "    ```dev-review-record\n    {\"a\": 1}\n```",
+    "\t```dev-review-record\n{\"a\": 1}\n```",
+    "  ```dev-review-record\n{\"a\": 1}\n```",
+    " \n```dev-review-record\n{\"a\": 1}\n```",
+])
+def test_only_a_comment_that_is_exactly_one_record_counts(body):
+    assert ci.embedded_records(body, ci.RECORD_TAGS) == []
+
+
+def test_a_record_comment_with_surrounding_blank_lines_is_read():
+    assert ci.embedded_records("\n```dev-review-record\n{\"a\": 1}\n```\n", ci.RECORD_TAGS) == [{"a": 1}]
+
+
+def test_an_unclosed_fence_is_not_a_record():
+    assert ci.embedded_records("```dev-review-record\n{\"a\": 1}", ci.RECORD_TAGS) == []
+
+
+def test_a_record_with_windows_line_ends_is_read():
+    assert ci.embedded_records("```dev-review-record\r\n{\"a\": 1}\r\n```", ci.RECORD_TAGS) == [{"a": 1}]

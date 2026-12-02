@@ -82,7 +82,7 @@ implementations require both records. Each fenced `lss-review-record` JSON
 comment binds `base_sha`, `review_head_sha` and `diff_digest`, and contains
 `engine` (`"claude"` or `"codex"`), `complete: true`, a nonempty `summary`,
 `findings_p0p1` (integer >= 0) and `unresolved_p0p1` (integer equal to zero).
-Booleans are not integer counts. Zero findings is a valid completed review.
+Booleans are not integer counts. During the transition, readers accept both `lss-review-record` and `dev-review-record` (and likewise `lss-review-receipt` and `dev-review-receipt`). Zero findings is a valid completed review.
 The same account can write these records: this is an omission check, not
 forgery resistance or proof of author independence.
 
