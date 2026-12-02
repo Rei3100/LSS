@@ -187,6 +187,11 @@ def integrated_commit(repo, commit, trusted_main):
         raise ValueError("Source commit must be an ancestor of the recorded main commit") from error
 
 
+def require_local_main_ancestor(repo, commit):
+    trusted_main = git(repo, "rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
+    integrated_commit(repo, commit, trusted_main)
+
+
 def source_layout_blob(repo, commit):
     require(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit),
             "Expected a full source commit")

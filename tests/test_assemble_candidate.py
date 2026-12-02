@@ -9,8 +9,6 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMIT = "a" * 40
-TIP = "b" * 40
 WORKER_DIGEST = "c" * 64
 WORKER = "worker-" + WORKER_DIGEST[:12]
 
@@ -26,12 +24,17 @@ assemble = load("assemble_candidate")
 freeze = load("freeze_candidate")
 gate = assemble.gate
 LAYOUT_BYTES = (ROOT / gate.LAYOUT_PATH).read_bytes()
-LAYOUT_BLOB = gate.git_blob_id(LAYOUT_BYTES)
 CATALOG = gate.parse_layout(LAYOUT_BYTES)["models"]["catalog"]
 
 
+def commit_tree(repo, tree, message, *parents):
+    return gate.git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit-tree", tree, *parents,
+                    "-m", message).decode().strip()
+
+
 @pytest.fixture
-def inputs(tmp_path, monkeypatch):
+def inputs(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     build = tmp_path / "build"
@@ -59,34 +62,29 @@ config = {{ path = "fake/config.yaml", sha256 = "{gate.sha(models / 'fake/config
 assets = {{ tokenizer = {{ path = "tokenizer.json", sha256 = "{gate.sha(models / 'tokenizer.json')}" }} }}
 '''
 
-    def git(path, *args):
-        assert path == repo
-        if args == ("ls-tree", COMMIT, "--", gate.LAYOUT_PATH):
-            return f"100644 blob {LAYOUT_BLOB}\t{gate.LAYOUT_PATH}\n".encode()
-        if args == ("cat-file", "blob", LAYOUT_BLOB):
-            return LAYOUT_BYTES
-        if args == ("show", f"{COMMIT}:{CATALOG}"):
-            return catalog.encode()
-        if args == ("rev-parse", "--verify", "refs/heads/main^{commit}"):
-            return TIP.encode()
-        if args[:2] == ("rev-parse", "--verify"):
-            return args[2].split("^", 1)[0].encode()
-        if args == ("merge-base", "--is-ancestor", COMMIT, TIP):
-            return b""
-        pytest.fail(f"Unexpected git command: {args}")
-
-    monkeypatch.setattr(gate, "git", git)
-    return repo, exe, worker, models, tmp_path / "out" / "candidate"
+    gate.git(repo, "init", "--template=", "--object-format=sha1", "-b", "main")
+    for path, contents in ((gate.LAYOUT_PATH, LAYOUT_BYTES), (CATALOG, catalog.encode())):
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
+    gate.git(repo, "add", "--", gate.LAYOUT_PATH, CATALOG)
+    tree = gate.git(repo, "write-tree").decode().strip()
+    commit = commit_tree(repo, tree, "Source")
+    tip = commit_tree(repo, tree, "Main tip", "-p", commit)
+    gate.git(repo, "update-ref", "refs/heads/main", tip)
+    return repo, exe, worker, models, tmp_path / "out" / "candidate", commit
 
 
-def run(inputs, output=None):
-    repo, exe, worker, models, default = inputs
-    return assemble.assemble(repo, COMMIT, exe, worker, models, output or default)
+def run(inputs, output=None, *, source=None):
+    repo, exe, worker, models, default, commit = inputs
+    return assemble.assemble(repo, source or commit, exe, worker, models, output or default)
 
 
-def test_assembles_a_candidate_that_freezes(inputs):
-    repo, exe, worker, _, output = inputs
-    result = run(inputs)
+def test_assembles_a_candidate_that_freezes(inputs, capsys):
+    repo, exe, worker, models, output, commit = inputs
+    assemble.main(["--repo", str(repo), "--commit", commit, "--exe", str(exe),
+                   "--worker", str(worker), "--models", str(models), "--output", str(output)])
+    result = json.loads(capsys.readouterr().out)
     assert result["worker"] == WORKER
     assert (output / "audio-next.exe").read_bytes() == exe.read_bytes()
     runtime = output / "runtime" / WORKER
@@ -94,8 +92,17 @@ def test_assembles_a_candidate_that_freezes(inputs):
         "Lib/site.py", "manifest.json", "python.exe"]
     model = output / "models" / "fake" / "model.bin"
     assert model.stat().st_nlink == 1
-    freeze.freeze(repo, output, COMMIT, WORKER, None)
+    freeze.freeze(repo, output, commit, WORKER, None)
     assert gate.load(output / gate.MANIFEST)["worker"]["name"] == WORKER
+
+
+def test_unintegrated_commit_is_refused_before_creating_output(inputs):
+    repo, _, _, _, output, commit = inputs
+    tree = gate.git(repo, "rev-parse", f"{commit}^{{tree}}").decode().strip()
+    unintegrated = commit_tree(repo, tree, "Unintegrated", "-p", commit)
+    with pytest.raises(ValueError, match="ancestor of the recorded main"):
+        run(inputs, source=unintegrated)
+    assert not output.parent.exists()
 
 
 def test_unlisted_models_are_not_copied(inputs):
@@ -122,6 +129,62 @@ def test_non_empty_output_is_refused(inputs, tmp_path):
     assert [p.name for p in output.iterdir()] == ["keep.txt"]
 
 
+def test_competing_assembly_cannot_remove_the_candidate(inputs, monkeypatch):
+    output = inputs[4]
+    output.mkdir(parents=True)
+    copy_new = assemble.copy_new
+    refusals = []
+
+    def copy_with_competitor(original, target):
+        monkeypatch.setattr(assemble, "copy_new", copy_new)
+        try:
+            run(inputs)
+        except ValueError as error:
+            refusals.append(str(error))
+        copy_new(original, target)
+
+    monkeypatch.setattr(assemble, "copy_new", copy_with_competitor)
+    run(inputs)
+    assert len(refusals) == 1
+    assert (output / "audio-next.exe").read_bytes() == inputs[1].read_bytes()
+    assert (output / "models" / "tokenizer.json").is_file()
+    assert sorted(path.name for path in output.iterdir()) == ["audio-next.exe", "models", "runtime"]
+
+
+def test_output_inside_worker_build_is_refused_before_copying(inputs, monkeypatch):
+    output = inputs[2] / "nested" / "candidate"
+
+    def copy_new(*args):
+        pytest.fail("Assembly began copying into the worker build")
+
+    monkeypatch.setattr(assemble, "copy_new", copy_new)
+    with pytest.raises(ValueError, match="inside the worker build"):
+        run(inputs, output)
+    assert not output.parent.exists()
+
+
+def test_output_under_junction_is_refused_before_mkdir(inputs, tmp_path, monkeypatch):
+    target = tmp_path / "junction-target"
+    target.mkdir()
+    link = tmp_path / "junction"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    mkdir = Path.mkdir
+    created = []
+
+    def record_mkdir(path, *args, **kwargs):
+        created.append(path)
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", record_mkdir)
+    with pytest.raises(ValueError, match="Link or reparse point"):
+        run(inputs, link / "new-parent" / "candidate")
+    assert (created, list(target.iterdir())) == ([], [])
+
+
 def test_worker_name_mismatch_is_refused(inputs):
     worker, output = inputs[2], inputs[4]
     path = worker / "manifest.json"
@@ -133,9 +196,15 @@ def test_worker_name_mismatch_is_refused(inputs):
     assert not output.exists()
 
 
-def test_changed_model_is_refused_and_output_removed(inputs):
+@pytest.mark.parametrize("existing", [False, True])
+def test_changed_model_is_refused_and_output_cleaned(inputs, existing):
     models, output = inputs[3], inputs[4]
+    if existing:
+        output.mkdir(parents=True)
     (models / "tokenizer.json").write_bytes(b"changed")
     with pytest.raises(ValueError, match="SHA-256"):
         run(inputs)
-    assert not output.exists()
+    if existing:
+        assert list(output.iterdir()) == []
+    else:
+        assert not output.parent.exists()

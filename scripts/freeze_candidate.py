@@ -13,8 +13,7 @@ import deploy_gated as gate
 
 
 def freeze(repo, root, commit, worker, rollback):
-    trusted_main = gate.git(repo, "rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
-    gate.integrated_commit(repo, commit, trusted_main)
+    gate.require_local_main_ancestor(repo, commit)
     layout_blob = gate.source_layout_blob(repo, commit)
     layout = gate.layout_at(repo, layout_blob)
     runtime = layout["runtime"]

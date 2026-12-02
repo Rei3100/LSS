@@ -7,6 +7,7 @@ commit, the same way the freeze and deploy gates read it.
 """
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -19,15 +20,67 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gates"))
 import deploy_gated as gate
 
 
-def prepare_output(output):
-    """Create the output directory or accept an empty one; return whether it was created."""
+@contextmanager
+def reserve_output(output, repo, exe, worker, models):
     output = Path(os.path.abspath(output))
-    if os.path.lexists(output):
+    prefix = output
+    while prefix != prefix.parent and not os.path.lexists(prefix):
+        prefix = prefix.parent
+    missing = output.relative_to(prefix).parts
+    prefix = gate.root_path(prefix).resolve(strict=True)
+    output = prefix.joinpath(*missing)
+    gate.require(not output.is_relative_to(Path(repo).resolve(strict=True)), "Keep candidates outside the checkout")
+    gate.require(not output.is_relative_to(worker.resolve(strict=True)),
+                 "Output directory lies inside the worker build")
+    for path in (exe, worker, models):
+        gate.require(not path.resolve(strict=True).is_relative_to(output),
+                     f"Input lies inside the output directory: {path}")
+
+    created = []
+    try:
+        directory = prefix
+        for part in missing:
+            gate.root_path(directory)
+            directory /= part
+            try:
+                directory.mkdir()
+            except FileExistsError:
+                # Another invocation can create the same parent first.
+                pass
+            else:
+                created.append(directory)
         gate.root_path(output)
-        gate.require(not any(output.iterdir()), f"Output directory is not empty: {output}")
-        return output, False
-    output.mkdir(parents=True)
-    return gate.root_path(output), True
+
+        reservation = output / ".assemble.lock"
+        try:
+            reservation.mkdir()
+        except FileExistsError as error:
+            raise ValueError(f"Output directory is already reserved: {output}") from error
+        try:
+            gate.require(not any(child != reservation for child in output.iterdir()),
+                         f"Output directory is not empty: {output}")
+            try:
+                yield output
+            except BaseException:
+                # Keep the reservation while removing this invocation's partial candidate.
+                for child in output.iterdir():
+                    if child == reservation:
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+                raise
+        finally:
+            reservation.rmdir()
+    except BaseException:
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except OSError:
+                # A concurrent invocation may still be using the directory.
+                pass
+        raise
 
 
 def worker_name(worker, runtime):
@@ -46,6 +99,7 @@ def copy_new(original, target):
 
 
 def assemble(repo, commit, exe, worker, models, output):
+    gate.require_local_main_ancestor(repo, commit)
     layout = gate.layout_at(repo, gate.source_layout_blob(repo, commit))
     runtime = layout["runtime"]
     required = gate.required_models(repo, commit, layout)
@@ -55,10 +109,7 @@ def assemble(repo, commit, exe, worker, models, output):
     models = gate.root_path(models)
     name = worker_name(worker, runtime)
     sources = {relative: gate.file_at(models, relative, shared=True) for relative in required}
-    output, created = prepare_output(output)
-    try:
-        for path in (exe, worker, models):
-            gate.require(not path.is_relative_to(output), f"Input lies inside the output directory: {path}")
+    with reserve_output(output, repo, exe, worker, models) as output:
         copy_new(exe, output / layout["executable"])
         worker_target = output / runtime["directory"] / name
         for relative, path in gate.tree_files(worker, shared=True):
@@ -69,16 +120,6 @@ def assemble(repo, commit, exe, worker, models, output):
             copy_new(path, models_target / relative)
         gate.verify_models(gate.root_path(models_target), required)
         gate.verify_worker(gate.root_path(worker_target), runtime)
-    except BaseException:
-        if created:
-            shutil.rmtree(output, ignore_errors=True)
-        else:
-            for child in output.iterdir():
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    child.unlink(missing_ok=True)
-        raise
     return {"candidate": str(output), "commit": commit, "worker": name, "models": len(required)}
 
 
@@ -93,9 +134,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         repo = gate.root_path(args.repo)
-        output = Path(os.path.abspath(args.output))
-        gate.require(not output.is_relative_to(repo), "Keep candidates outside the checkout")
-        print(json.dumps(assemble(repo, args.commit, args.exe, args.worker, args.models, output)))
+        print(json.dumps(assemble(repo, args.commit, args.exe, args.worker, args.models, args.output)))
     except gate.ERRORS as error:
         parser.exit(1, f"{error}\n")
 
