@@ -22,8 +22,10 @@ import shutil
 from pathlib import Path
 
 try:
+    from scripts import devenv_vars
     from scripts.dev_state import dev_state_root, dev_evidence_root, require_evidence_writable
 except ModuleNotFoundError:  # Direct execution outside the checkout root.
+    import devenv_vars
     from dev_state import dev_state_root, dev_evidence_root, require_evidence_writable
 
 import socket
@@ -89,7 +91,7 @@ def development_policy():
     checkout wins over a worktree's copy, preserving the legacy fallback.
     """
     import strata_ledger
-    if 'LSS_DEV_STATE' in os.environ:
+    if devenv_vars.contains('DEV_STATE'):
         path = dev_state_root(ROOT) / 'strata-development.json'
     else:
         path = dev_state_root(strata_ledger._shared_root(ROOT)) / 'strata-development.json'
@@ -132,8 +134,8 @@ PACKS = {'coder': 'coder-iq1_m', 'qwen36': 'qwen36-ud-q4_k_xl', 'general': 'iq2_
 
 
 def active_profile():
-    """The model Strata serves for drafting: LSS_STRATA_PROFILE, else the policy's `profile`, else the Coder."""
-    name = os.environ.get('LSS_STRATA_PROFILE') or development_policy().get('profile') or 'coder'
+    """The model Strata serves for drafting: DEVENV_STRATA_PROFILE (or LSS_STRATA_PROFILE), else the policy's `profile`, else the Coder."""
+    name = devenv_vars.get('STRATA_PROFILE') or development_policy().get('profile') or 'coder'
     if name not in PROFILES:
         raise ValueError(f'Unknown Strata profile {name!r}; choose one of {sorted(PROFILES)}')
     return name
@@ -598,7 +600,7 @@ def main():
     home, model = paths(args.profile)
     if args.command == 'install':
         import storage_budget
-        if not os.environ.get(storage_budget.TOKEN_ENV):
+        if not devenv_vars.get('STORAGE_RESERVATION'):
             managed = storage_budget.command([sys.executable, str(Path(__file__).resolve()), 'install',
                                               '--profile', args.profile], required_gb=90 if args.profile == 'coder' else 27,
                                               paths=[str(home), str(model.parent)], purpose='Strata installation')

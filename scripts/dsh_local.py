@@ -6,7 +6,7 @@ r"""Run DeepSeek Harness (dsh) headless against the local Strata server, judged 
 dsh is the agent loop (reads and edits files, runs commands); Strata (``strata_dev.py run``, 32k context, port
 18766) is the model. This is a second kind of delegated work, ``harness``, next to ``strata_task.py``'s one-function
 drafts: the ledger (``strata_ledger.py gate harness``) decides whether it pays. The judge, not dsh's own report,
-decides PASS. dsh files live in ``<LSS_WORK_ROOT>/local-ai-runtimes/dsh`` (own ``DSH_HOME``, telemetry and the
+decides PASS. dsh files live in ``<DEVENV_WORK_ROOT>/local-ai-runtimes/dsh`` (own ``DSH_HOME``, telemetry and the
 DeepSeek account/search plugins disabled); nothing of the image-generation setup is touched.
 
 The workspace must sit under the user profile: dsh's Windows sandbox cannot grant itself write access to a folder
@@ -22,9 +22,13 @@ import subprocess
 import sys
 import time
 import urllib.request
+try:
+    from . import devenv_vars
+except ImportError:
+    import devenv_vars
 
 ROOT = Path(__file__).resolve().parents[1]
-HOME = Path(os.environ.get('LSS_WORK_ROOT') or Path.home() / '.lss-work') / 'local-ai-runtimes' / 'dsh'
+HOME = Path(devenv_vars.get('WORK_ROOT') or Path.home() / '.lss-work') / 'local-ai-runtimes' / 'dsh'
 BIN = HOME / 'node_modules' / '@deepseek-ai' / 'dsh' / 'lib' / 'bin.js'
 VERSION = '0.2.1-rc.5'
 PORT = 18766
@@ -76,7 +80,8 @@ def run(workspace, task, judge, timeout=1800, ledger=True):
     # The served context, not a fixed 32k: a harness that runs out of context stops with "Output token limit reached".
     (HOME / 'home' / 'cordis.patch.yml').write_text(patch(state['model'], workspace, context=state['max_context']),
                                                     encoding='utf-8')
-    env = dict(os.environ, DSH_HOME=str(HOME / 'home'), DSH_TELEMETRY_MODE='DISABLED', LSS_STRATA_API_KEY='local-only')
+    env = devenv_vars.child_env(dict(os.environ, DSH_HOME=str(HOME / 'home'), DSH_TELEMETRY_MODE='DISABLED'),
+                                STRATA_API_KEY='local-only')
     start = time.monotonic()
     done = subprocess.run(['node', str(BIN), 'headless', task], cwd=workspace, env=env, capture_output=True,
                           text=True, encoding='utf-8', timeout=timeout)

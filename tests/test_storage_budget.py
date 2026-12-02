@@ -28,6 +28,8 @@ def policy(tmp_path, monkeypatch):
     monkeypatch.delenv(budget.TOKEN_ENV, raising=False)
     monkeypatch.delenv("LSS_STORAGE_POLICY_JSON", raising=False)
     monkeypatch.delenv("LSS_STORAGE_POLICY", raising=False)
+    for name in ("DEVENV_STORAGE_POLICY_JSON", "DEVENV_STORAGE_POLICY", "DEVENV_STORAGE_RESERVATION"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(tiers, "free_gb", lambda _: 40)
     return dict(local_state_root=str(tmp_path / "state"), hot_volume=str(tmp_path.anchor),
                 storage_budget=dict(floor_gb=30, default_job_gb=5))

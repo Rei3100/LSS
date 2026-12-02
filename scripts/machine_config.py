@@ -1,4 +1,4 @@
-"""Public defaults with an optional machine overlay below LSS_PRIVATE_ROOT.
+"""Public defaults with an optional machine overlay below DEVENV_PRIVATE_ROOT (formerly LSS_PRIVATE_ROOT).
 
 Overlays live in config/<public stem>.local.json. Test mode reads public defaults
 only; malformed configuration is an error, never a reason to use other paths.
@@ -8,6 +8,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+
+try:
+    from . import devenv_vars
+except ImportError:
+    import devenv_vars
 
 
 class StorageMutationRefused(RuntimeError):
@@ -39,8 +44,8 @@ def load_config(public_path: str | os.PathLike) -> dict:
     public_path = Path(public_path)
     result = _read_object(public_path)
     applied = None
-    private_root = os.environ.get("LSS_PRIVATE_ROOT")
-    if os.environ.get("LSS_TEST_MODE") != "1" and private_root and Path(private_root).is_absolute():
+    private_root = devenv_vars.get("PRIVATE_ROOT")
+    if devenv_vars.get("TEST_MODE") != "1" and private_root and Path(private_root).is_absolute():
         overlay = Path(private_root) / "config" / f"{public_path.stem}.local.json"
         if overlay.exists():
             result = _merge(result, _read_object(overlay))
@@ -58,7 +63,7 @@ def require_machine_overlay(policy: dict) -> None:
     if not policy.get("_machine_overlay"):
         raise StorageMutationRefused(
             "Storage mutation refused: no machine overlay was loaded; configure "
-            "LSS_PRIVATE_ROOT/config/storage_policy.local.json. Public defaults are read-only.")
+            "DEVENV_PRIVATE_ROOT/config/storage_policy.local.json. Public defaults are read-only.")
     for key in ("never", "protected_packages", "model_stores", "frozen_roots"):
         values = policy.get(key)
         if (not isinstance(values, list) or not values

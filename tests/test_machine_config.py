@@ -178,7 +178,8 @@ def test_public_read_only_reports_dry_runs_and_budget_still_work(tmp_path, monke
     monkeypatch.setattr(tiers, "free_gb", lambda *args: 1000.0)
     monkeypatch.setattr(tiers, "process_texts", lambda: [])
     monkeypatch.setattr(tiers, "process_cwds", lambda: ([], 0))
-    for name in (budget.TOKEN_ENV, "LSS_STORAGE_POLICY", "LSS_STORAGE_POLICY_JSON"):
+    for name in (budget.TOKEN_ENV, "LSS_STORAGE_POLICY", "LSS_STORAGE_POLICY_JSON", "DEVENV_STORAGE_RESERVATION",
+                 "DEVENV_STORAGE_POLICY", "DEVENV_STORAGE_POLICY_JSON"):
         monkeypatch.delenv(name, raising=False)
     with budget.reserve(0, paths=[tmp_path], policy=policy, wait=False, _allow_nudge=False):
         assert tiers.status(policy, tmp_path)["candidates"] == []

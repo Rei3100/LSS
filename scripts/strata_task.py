@@ -26,6 +26,7 @@ import sys
 import time
 
 import local_ai_queue as queue
+import devenv_vars
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CTX = 8192
@@ -363,7 +364,7 @@ def main(argv=None):
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.profile:
-        os.environ['LSS_STRATA_PROFILE'] = args.profile   # inherited by the gpu_run worker
+        devenv_vars.set_both(os.environ, 'STRATA_PROFILE', args.profile)   # inherited by the gpu_run worker
     if not 1 <= args.attempts <= 10:
         parser.error('--attempts must be 1..10')
     try:

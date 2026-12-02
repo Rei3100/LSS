@@ -21,7 +21,15 @@ import sys
 import time
 import uuid
 
-TOKEN_ENV = "LSS_STORAGE_RESERVATION"
+try:
+    from . import devenv_vars
+except ImportError:
+    try:
+        from scripts import devenv_vars
+    except ModuleNotFoundError:  # Direct execution outside the checkout root.
+        import devenv_vars
+
+TOKEN_ENV = "LSS_STORAGE_RESERVATION"   # former name; devenv_vars "STORAGE_RESERVATION" sets both
 
 
 class BudgetError(RuntimeError):
@@ -195,9 +203,9 @@ class Reservation:
 
     def child_env(self):
         """Full environment for nested wrappers; token is validated against live state."""
-        environment = dict(os.environ, **{TOKEN_ENV: self.token})
+        environment = devenv_vars.child_env(STORAGE_RESERVATION=self.token)
         if self.policy is not None:
-            environment["LSS_STORAGE_POLICY_JSON"] = json.dumps(self.policy)
+            devenv_vars.set_both(environment, "STORAGE_POLICY_JSON", json.dumps(self.policy))
             temporary = self.policy.get('temp_root')
             if temporary:
                 from dev_hot_paths import require_hot
@@ -226,7 +234,7 @@ def _contained(paths, parents):
 
 def _live_policy(policy):
     """Custom policy routing never wakes the live machine's maintenance task."""
-    if os.name != "nt" or os.environ.get("LSS_STORAGE_POLICY") or os.environ.get("LSS_STORAGE_POLICY_JSON"):
+    if os.name != "nt" or devenv_vars.get("STORAGE_POLICY") or devenv_vars.get("STORAGE_POLICY_JSON"):
         return False
     try:
         shipped = _tiers().load_policy()
@@ -321,7 +329,7 @@ def reserve(required_gb=None, paths=(), purpose="", policy=None, wait=True, poll
         while admitted is None:
             with _mutex(root):
                 records = _active(root)
-                inherited = os.environ.get(TOKEN_ENV)
+                inherited = devenv_vars.get("STORAGE_RESERVATION")
                 if inherited:
                     parent = next((r for r in records if r["token"] == inherited), None)
                     if parent is not None and required_gb is None:
@@ -505,15 +513,17 @@ def run(command, reservation):
 
 
 def _policy():
-    if os.environ.get("LSS_STORAGE_POLICY_JSON"):
+    # Both are read first so that disagreeing names stop even when one is unused.
+    inherited = devenv_vars.get("STORAGE_POLICY_JSON")
+    path = devenv_vars.get("STORAGE_POLICY")
+    if inherited:
         try:
-            result = json.loads(os.environ["LSS_STORAGE_POLICY_JSON"])
+            result = json.loads(inherited)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
             return result
         except ValueError as exc:
             raise BudgetError(f"storage budget inherited policy malformed: {exc}") from exc
-    path = os.environ.get("LSS_STORAGE_POLICY")
     return _tiers().load_policy(Path(path)) if path else _tiers().load_policy()
 
 
@@ -545,14 +555,20 @@ def main(argv=None):
     if not command:
         parser.error("give the command after --")
     try:
-        policy = _tiers().load_policy(args.policy) if args.policy else _policy()
+        if args.policy:
+            # The explicit policy replaces the inherited one, which is not read; disagreeing names still stop.
+            devenv_vars.get("STORAGE_POLICY_JSON")
+            devenv_vars.get("STORAGE_POLICY")
+            policy = _tiers().load_policy(args.policy)
+        else:
+            policy = _policy()
         with reserve(args.required_gb, [str(Path.cwd()), *args.protect], args.purpose, policy,
                      wait=not args.no_wait, archive_paths=args.archive, _allow_nudge=args.policy is None) as reservation:
             code = run(command, reservation)
             if code:
                 raise SystemExit(code)
         return 0
-    except BudgetError as exc:
+    except (BudgetError, devenv_vars.ConflictError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

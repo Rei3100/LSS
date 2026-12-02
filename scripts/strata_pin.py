@@ -11,8 +11,10 @@ import os
 from pathlib import Path
 
 try:
+    from scripts import devenv_vars
     from scripts.dev_state import dev_state_root
 except ModuleNotFoundError:  # Direct execution outside the checkout root.
+    import devenv_vars
     from dev_state import dev_state_root
 
 
@@ -48,14 +50,14 @@ def validate(pin: dict) -> dict:
 
 
 def load(path: Path | None = None) -> dict:
-    path = Path(os.environ.get('LSS_STRATA_PIN', path or PIN_PATH))
+    path = Path(devenv_vars.get('STRATA_PIN') or path or PIN_PATH)
     if not path.exists():
         return copy.deepcopy(DEFAULT_PIN)
     return validate(json.loads(path.read_text(encoding='utf-8-sig')))
 
 
 def save(pin: dict, path: Path | None = None) -> None:
-    path = Path(os.environ.get('LSS_STRATA_PIN', path or PIN_PATH))
+    path = Path(devenv_vars.get('STRATA_PIN') or path or PIN_PATH)
     validate(pin)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + '.tmp')

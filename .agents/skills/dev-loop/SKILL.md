@@ -9,7 +9,7 @@ This procedure is shared by every product that uses this development environment
 
 ## One unit of work
 
-1. **Read**: `AGENTS.md`, the owner document it routes to, and the head of the progress record named in `AGENTS.md` (under `$LSS_PRIVATE_ROOT`). `git status --short` and `git worktree list` show unfinished work; existing edits have owners.
+1. **Read**: `AGENTS.md`, the owner document it routes to, and the head of the progress record named in `AGENTS.md` (under the private root; `python scripts/devenv_vars.py PRIVATE_ROOT` prints it from `DEVENV_PRIVATE_ROOT` or the former `LSS_PRIVATE_ROOT`). `git status --short` and `git worktree list` show unfinished work; existing edits have owners.
 2. **Choose**: follow the scope of an explicit owner request. Otherwise select the first tier with open work: the development environment (gates, CI, review records, Skills, continuation, deployment, the owner's report path), then the product's own start order from the capability document that `AGENTS.md` routes to; when that document names none, the product foundation before individual features. Finish open work within that tier before choosing a new item from the product's capability document by usable value, stress removed, frequency, difficulty, reach into other capabilities and safety. `scripts/whatsnext.py` shows deferred batches, unread tester reports and storage warnings. Add `--github` only when GitHub queries are authorized.
 3. **Build**: one purpose per unit, in its own worktree and branch. Decide the delegate once (below).
 4. **Measure**: deterministic checks first, using the product's verification commands. Evidence goes to private storage. What cannot be measured is `Not checked` or `UNRESOLVED`, with the decision it would change.
@@ -42,7 +42,9 @@ Usage is allocated within each five-hour window, not spent in a hurry. Codex may
 The brief states purpose, inputs, write scope, output and stop condition. Reading jobs run with `-s read-only`. Codex cannot run this checkout's git; Claude runs tests, reviews and commits. PowerShell 7:
 
 ```powershell
-$run = "$env:LSS_PRIVATE_ROOT/run/restart"; $job = 'job'
+$root = python scripts/devenv_vars.py PRIVATE_ROOT
+if ($LASTEXITCODE -ne 0 -or -not $root) { throw 'The private root is not available' }
+$run = "$root/run/restart"; $job = 'job'
 Get-Content -Raw -LiteralPath "$run/$job.txt" | codex exec -c 'model_reasoning_effort="high"' -C <worktree> --json -o "$run/$job.last.md" - > "$run/$job.events.jsonl"
 ```
 
@@ -65,8 +67,8 @@ After each break point (a unit integrated, a unit closed as not adopted, or a dr
 
 1. no work can proceed autonomously and the rest waits on the owner;
 2. the same failure repeats without new information (try an independent route instead);
-3. a usage limit is reached on a route: Codex may be used up; Claude must not hit its limit, so before it, hand the next independent unit to Codex and collect it from the completion notice;
+3. a usage limit is reached on a route: Codex may be used up; Claude must not hit its limit, so before it, hand the next independent unit to Codex and collect it from the completion notice. While Codex is used up, Claude implements the next independent unit itself and queues Codex's review for its reset; only the step that needs Codex's record waits;
 4. the owner says stop (a question gets an answer and a stop; an added remark is folded into the running work);
 5. the context nears compaction: compact right after a break point, or save notes first when in the middle of a step.
 
-The owner using the PC is not a stop. Launch heavy CPU work through `scripts/hidden_run.py` or `scripts/batch.py`. The shared policy in `scripts/dev_launch.py` starts it at BelowNormal and caps build and test parallelism at half the logical cores by default. Set `LSS_DEV_UNCAP_IDLE_CPU=1` to lift that cap on a known clear CPU reading. Launch GPU work through `scripts/gpu_run.py` and declare additional heavily used resources with `--needs`, or use a batch GPU step with `needs`. Sustained contention defers the matching start; batches keep the same step pending and retry when it clears. Brief spikes do not defer starts, running jobs continue, and work using other resources can proceed. When no safe work remains, record the concrete blocker and wait; never create work to spend usage.
+The owner using the PC is not a stop. Launch heavy CPU work through `scripts/hidden_run.py` or `scripts/batch.py`. The shared policy in `scripts/dev_launch.py` starts it at BelowNormal and caps build and test parallelism at half the logical cores by default. Set `DEVENV_DEV_UNCAP_IDLE_CPU=1` (the former `LSS_` name is still read) to lift that cap on a known clear CPU reading. Launch GPU work through `scripts/gpu_run.py` and declare additional heavily used resources with `--needs`, or use a batch GPU step with `needs`. Sustained contention defers the matching start; batches keep the same step pending and retry when it clears. Brief spikes do not defer starts, running jobs continue, and work using other resources can proceed. When no safe work remains, record the concrete blocker and wait; never create work to spend usage.

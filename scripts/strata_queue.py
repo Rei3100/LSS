@@ -134,8 +134,8 @@ def verify_owned_worker():
         raise RuntimeError('Strata worker ownership requires Windows Job Objects')
     import ctypes
     from ctypes import wintypes
-    from strata_process_job import JOB_ENV
-    name = os.environ.get(JOB_ENV)
+    import devenv_vars
+    name = devenv_vars.get("OWNED_PROCESS_JOB")
     if not name:
         raise RuntimeError('Owned Job identity is missing')
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -200,8 +200,8 @@ def verify_owned_listener(port):
     if len(pids) != 1:
         raise RuntimeError('Expected one local Strata listener')
     pid = pids.pop()
-    from strata_process_job import JOB_ENV
-    name = os.environ.get(JOB_ENV)
+    import devenv_vars
+    name = devenv_vars.get("OWNED_PROCESS_JOB")
     if not name:
         raise RuntimeError('Owned Job identity is missing')
     job = k.OpenJobObjectW(0x0004, False, name)  # JOB_OBJECT_QUERY only

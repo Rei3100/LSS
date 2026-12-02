@@ -7,7 +7,7 @@ description: 'Default first drafter for implementation and test code that a comm
 
 The allocation order between local AI, Codex and Claude is decided in the Delegation section of `../dev-loop/SKILL.md`; this skill covers the local-AI route.
 
-Strata is the local coder model (`strata_dev.py`, engine/model under `%LSS_WORK_ROOT%\local-ai-*`). It pays only when the cloud model would otherwise have written the code itself **and** a command can judge the result. A draft the cloud must repair costs more than writing it, so the ledger below closes a kind that stops paying.
+Strata is the local coder model (`strata_dev.py`, engine/model under `<work root>\local-ai-*`; `python scripts/devenv_vars.py WORK_ROOT` prints `<work root>`). It pays only when the cloud model would otherwise have written the code itself **and** a command can judge the result. A draft the cloud must repair costs more than writing it, so the ledger below closes a kind that stops paying.
 
 Paths are relative to the checkout root; use its `.venv/Scripts/python.exe`.
 
@@ -31,7 +31,7 @@ Start the job in the background and keep working on the next piece (design, the 
 
 Write `tasks.jsonl` (fields in the `scripts/strata_task.py` docstring: `id, file, function, spec, test, context_files`, or `test_file`/`test_function` for a test). Start it in the background and keep working on something else; the run waits for the GPU lease on its own, so it never fights a GPU test or product run, and `dev_quiet_mode` defers it (exit 3) when GPU work is not allowed:
 
-    python scripts/hidden_run.py --log .cache/local-ai/<job>.log --protect %LSS_WORK_ROOT%/local-ai-runtimes/strata --protect %LSS_WORK_ROOT%/local-ai-models/strata/coder --protect <abs out dir> -- <abs python> scripts/strata_task.py <tasks.jsonl> --repo . --out <abs out dir>
+    python scripts/hidden_run.py --log .cache/local-ai/<job>.log --protect <work root>/local-ai-runtimes/strata --protect <work root>/local-ai-models/strata/coder --protect <abs out dir> -- <abs python> scripts/strata_task.py <tasks.jsonl> --repo . --out <abs out dir>
 
 (`--protect` widens the launcher's storage reservation so the lease inside `gpu_run` nests; without it the run fails with `nested expansion refused`. Use absolute paths. Copy `.state/strata-pin.json` and `.state/strata-development.json` into a fresh worktree's `.state` first. Measured 2026-11-04: model load plus a ~800-token function 148 s, a ~2500-token test 255 s; both passed on attempt 1, and the test draft needed a tidy-up of redundant imports.)
 
@@ -43,11 +43,11 @@ Do the job yourself once. Do not re-spec and retry more than once. Three failure
 
 ## Setup state
 
-`python scripts/strata_dev.py status` shows whether the server and model are installed. The coder model files live in `%LSS_WORK_ROOT%\local-ai-models\strata\coder` (about 58 GB, public download, SHA-256 pinned in `strata_dev.PROFILES`); `python scripts/strata_dev.py install --profile coder` restores them and may be run without asking. Measured limits: `release-evidence/strata-capability-20261031/RESULTS.md` (11 of 11 bounded functions, 8k context, about 120 s each).
+`python scripts/strata_dev.py status` shows whether the server and model are installed. The coder model files live in `<work root>\local-ai-models\strata\coder` (about 58 GB, public download, SHA-256 pinned in `strata_dev.PROFILES`); `python scripts/strata_dev.py install --profile coder` restores them and may be run without asking. Measured limits: `release-evidence/strata-capability-20261031/RESULTS.md` (11 of 11 bounded functions, 8k context, about 120 s each).
 
 ## Harness: several steps in one small workspace (`harness` kind)
 
-For a job that needs a few read/edit/run steps, not one function, DeepSeek Harness (`dsh`, local, own `DSH_HOME` under `%LSS_WORK_ROOT%\local-ai-runtimes\dsh`) drives Strata as the model:
+For a job that needs a few read/edit/run steps, not one function, DeepSeek Harness (`dsh`, local, own `DSH_HOME` under `<work root>\local-ai-runtimes\dsh`) drives Strata as the model:
 
 1. Start Strata (`strata_dev.py --profile coder run` through `hidden_run.py`). The machine policy sets the context per model in `launch_profiles` of the main checkout's `.state/strata-development.json` (Coder 128k, int8 KV, MTP off; dsh needs at least 32k), which every worktree reads; `strata_dev.py --profile coder plan` shows `launch-iq1_m-128k`. `--profile general` runs the general Qwen3.8-Flash-Next IQ2_XS for development work that is not code (reading and summarising Evidence, papers and logs, Japanese reports, dsh research jobs; measured 2026-11-05: an Evidence summary job PASS in 330 s, read its prose for a stray Chinese token and for design decisions it must not make). `--profile qwen36` runs Qwen3.6-35B-A3B (MTP GGUF) the same way, but at 128k its experts need about 19 GiB of host RAM and on this 31 GB machine it falls below the memory floor while loading (2026-11-05). The model loads in about a minute; `strata_dev.py stop` releases the GPU when done. `strata_task.py` takes the same `--profile`; `--no-ledger` keeps comparisons and replays out of the ledger.
 2. `python scripts/dsh_local.py run --workspace <dir under C:/Users/<you>> --judge "<test command>" "<task>"`. The workspace has to be under the user profile (dsh's sandbox cannot get write access under `%LSS_C_WORK_ROOT%`). The judge decides PASS and the run is appended to the ledger as kind `harness` (`strata_ledger.py gate harness`).

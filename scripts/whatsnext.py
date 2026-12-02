@@ -11,13 +11,14 @@ import shutil
 import subprocess
 
 try:
-    from . import pc_state, process_state
+    from . import devenv_vars, pc_state, process_state
     from .env_check import check, ROOT
     from .storage_sweep import inventory, real_directory, space
 except ImportError:
     import sys
     # Run as a script (also under -I, which leaves the script folder off sys.path).
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import devenv_vars
     import pc_state
     import process_state
     from env_check import check, ROOT
@@ -87,7 +88,7 @@ def snapshot(root=ROOT, environ=None, github=False):
     result = {"checkout": {"head": (command(root, ["git", "rev-parse", "HEAD"]) or "").strip() or None,
                            "branch": (command(root, ["git", "branch", "--show-current"]) or "").strip() or None,
                            "dirty": status != "" if status is not None else "UNKNOWN"},
-              "worktrees": worktrees, "resume": resume(env.get("LSS_PRIVATE_ROOT")),
+              "worktrees": worktrees, "resume": resume(devenv_vars.get("PRIVATE_ROOT", env)),
               "gpu": gpu_state(root), "environment": check(root, env),
               "github": {"status": "DISABLED"}, "deployed_version": "UNKNOWN",
               "product_usage": "UNKNOWN", "evidence_resolution": "UNKNOWN",

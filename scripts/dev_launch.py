@@ -10,8 +10,9 @@ import shlex
 import subprocess
 
 try:
-    from . import pc_state
+    from . import devenv_vars, pc_state
 except ImportError:
+    import devenv_vars
     import pc_state
 
 
@@ -19,7 +20,7 @@ except ImportError:
 class CpuPolicy:
     priority: int = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000)
     parallel_divisor: int = 2
-    uncap_when_clear: bool = os.environ.get("LSS_DEV_UNCAP_IDLE_CPU") == "1"
+    uncap_when_clear: bool = devenv_vars.get("DEV_UNCAP_IDLE_CPU") == "1"
 
 
 CPU = CpuPolicy()

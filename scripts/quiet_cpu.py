@@ -16,17 +16,25 @@ import os
 import subprocess
 import time
 
+try:
+    from . import devenv_vars
+except ImportError:
+    try:
+        from scripts import devenv_vars
+    except ModuleNotFoundError:  # Direct execution outside the checkout root.
+        import devenv_vars
+
 
 def capped_child_env(env, *, units, cores):
     child_env = dict(env)
-    child_env['LSS_QUIET_CPU_ONE_CORE_DUTY'] = str(units * cores / 10000)
+    devenv_vars.set_both(child_env, 'QUIET_CPU_ONE_CORE_DUTY', str(units * cores / 10000))
     return child_env
 
 
 def quiet_wall_timeout(base_seconds):
     """Scale an operational wait to the confined payload's one-core ceiling."""
     try:
-        duty = float(os.environ.get('LSS_QUIET_CPU_ONE_CORE_DUTY', ''))
+        duty = float(devenv_vars.get('QUIET_CPU_ONE_CORE_DUTY', default=''))
     except (TypeError, ValueError):
         return base_seconds
     if not math.isfinite(duty) or not 0 < duty <= 1:

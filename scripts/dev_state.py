@@ -4,6 +4,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+if __package__:
+    from . import devenv_vars
+else:
+    import devenv_vars
+
 CHECKOUT_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -14,7 +19,7 @@ def dev_state_root(checkout_root: Path | None = None) -> Path:
     fallback. Tests use a temporary development directory when that checkout
     state is protected. No directory is created.
     """
-    value = os.environ.get("LSS_DEV_STATE")
+    value = devenv_vars.get("DEV_STATE")
     if value is not None and _protected_in_test(value):
         # A protected override can fall back to a test-supplied checkout.
         value = None
@@ -23,16 +28,16 @@ def dev_state_root(checkout_root: Path | None = None) -> Path:
         state = root.resolve() / ".state"
         if _protected_in_test(str(state)):
             # Use the test run's temporary state directory for the development fallback.
-            test_state = Path(os.environ.get("LSS_STATE_DIR", ""))
+            test_state = Path(devenv_vars.get("STATE_DIR", default=""))
             if not test_state.is_absolute() or _protected_in_test(str(test_state / "development")):
                 raise PermissionError("Tests cannot resolve a protected development state")
             return test_state.resolve() / "development"
         return state
     root = Path(value)
     if not root.is_absolute():
-        raise ValueError("LSS_DEV_STATE must be an absolute path to an existing directory")
+        raise ValueError(f"{devenv_vars.label('DEV_STATE')} must be an absolute path to an existing directory")
     if not root.is_dir():
-        raise ValueError("LSS_DEV_STATE must point to an existing directory")
+        raise ValueError(f"{devenv_vars.label('DEV_STATE')} must point to an existing directory")
     return root.resolve()
 
 
@@ -44,13 +49,13 @@ def dev_evidence_root(checkout_root: Path | None = None) -> Path:
     historical Evidence even when development state itself is protected. With
     no configuration, use the caller's checkout (or this checkout).
     """
-    value = os.environ.get("LSS_DEV_STATE")
+    value = devenv_vars.get("DEV_STATE")
     if value is None:
         root = (CHECKOUT_ROOT if checkout_root is None else Path(checkout_root)).resolve()
     else:
         state = Path(value)
         if not state.is_absolute():
-            raise ValueError("LSS_DEV_STATE must be an absolute path")
+            raise ValueError(f"{devenv_vars.label('DEV_STATE')} must be an absolute path")
         root = state.parent
     if not root.is_dir():
         raise ValueError("Development Evidence home must be an existing directory")
@@ -64,7 +69,7 @@ def require_evidence_writable(path: Path) -> None:
     moving or deleting an Evidence output; temporary outputs outside the real
     home remain writable. Outside test mode this helper does nothing.
     """
-    if os.environ.get("LSS_TEST_MODE") != "1":
+    if devenv_vars.get("TEST_MODE") != "1":
         return
     home = dev_evidence_root()
     target = Path(path)
@@ -99,9 +104,9 @@ def require_owned_for_deletion(checkout_root: Path | None = None) -> Path:
 
 
 def _protected_in_test(value: str) -> bool:
-    if os.environ.get("LSS_TEST_MODE") != "1":
+    if devenv_vars.get("TEST_MODE") != "1":
         return False
-    items = [item.strip() for item in os.environ.get("LSS_PROTECTED_STATE_ROOTS", "").split(os.pathsep)
+    items = [item.strip() for item in devenv_vars.get("PROTECTED_STATE_ROOTS", default="").split(os.pathsep)
              if item.strip()]
     if not items:
         return True

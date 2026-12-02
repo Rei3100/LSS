@@ -52,6 +52,14 @@ import re
 import shutil
 import subprocess
 import sys
+
+try:
+    from . import devenv_vars
+except ImportError:
+    try:
+        from scripts import devenv_vars
+    except ModuleNotFoundError:  # Direct execution outside the checkout root.
+        import devenv_vars
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -61,7 +69,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 PERIOD = 4.0
 DEFAULT_DUTY = 0.3
-POLL = float(os.environ.get("LSS_BATCH_POLL", "5"))  # seconds between checks for `after` markers
+POLL = float(devenv_vars.get("BATCH_POLL", default="5"))  # seconds between checks for `after` markers
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 

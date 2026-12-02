@@ -15,6 +15,11 @@ import tempfile
 import time
 from uuid import uuid4
 
+try:
+    from . import devenv_vars
+except ImportError:
+    import devenv_vars
+
 POLICY = json.loads(Path(__file__).with_name("storage_policy.json").read_text(encoding="utf-8"))["development_sweep"]
 
 
@@ -240,10 +245,10 @@ def delete_owned(parent, path, snapshot):
 def inventory(*, root=None, now=None, apply=False):
     configured = root is None
     if configured:
-        value = os.environ.get(POLICY["root_env"], "")
+        value = devenv_vars.get(POLICY["root_env"], default="")
         if not value:
-            yield {"path": POLICY["root_env"], "status": "error" if apply else "unavailable",
-                   "reason": f"{POLICY['root_env']} is not set"}
+            yield {"path": devenv_vars.label(POLICY["root_env"]), "status": "error" if apply else "unavailable",
+                   "reason": f"{devenv_vars.label(POLICY['root_env'])} is not set"}
             return
         root = Path(value)
     if configured and os.name != "nt":
@@ -311,7 +316,7 @@ def main(argv=None):
                       help="Run pytest with its own temporary output under the development root")
     args = parser.parse_args(argv)
     if args.run_pytest is not None:
-        root = Path(os.environ.get(POLICY["root_env"], ""))
+        root = Path(devenv_vars.get(POLICY["root_env"], default=""))
         if os.name != "nt" or root.drive.upper() != "D:" or not root.is_absolute() or ".." in root.parts:
             parser.error("An absolute development root on drive D: is required")
         try:
