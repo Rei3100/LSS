@@ -1582,7 +1582,7 @@
       "reason": "Claude Design drawing of the project tray icons and cursors (the owner's own design); tests/test_ui_system_assets.py checks the generated assets against it. Reviewed 2026-11-14: geometry notes only."
     },
     "docs/dev/AGENT_PLAYBOOK.md": {
-      "blob_oid": "2899de3aa1625766421396a68bbbd0171e6dd317",
+      "blob_oid": "d7614a3922cd2c3124a519ee9b3890f96e6f07cb",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
@@ -1590,7 +1590,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "15d1c139776499cc2e588cd6d09903462dc2a733",
+      "blob_oid": "67bfa54f5f1ba3a7036e0d0f3e1aa78c3f83e80a",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
