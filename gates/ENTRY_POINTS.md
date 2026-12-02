@@ -17,9 +17,16 @@ Use PowerShell 7. Preview without elevation or mutation:
 
 An administrator supplies the independently verified main commit with `-TrustedMain`,
 the repository with `-Repository`, and the release inputs `-DeployRoot` and
-`-ApprovalFile`. The default target is `LSS_DEPLOY_GATE_HOME`, with
-`$env:LSS_PRIVATE_ROOT/bin` as the fallback. Use a fresh
-target under an administrator-controlled parent. Pass the ordinary user's SID
+`-ApprovalFile`. The default target is `C:\ProgramData\DevEnv\gates`; `LSS_DEPLOY_GATE_HOME` overrides it
+for a test installation. The agent permission settings do not pre-approve the entry points: a
+pre-approved fixed path could be created by the ordinary user before the first installation.
+Create `C:\ProgramData\DevEnv` once with Administrators as owner and Administrators and SYSTEM as
+the only principals with write access (users read and execute). `scripts/env_check.py` reports
+`gate_home_owner` at every start (FAIL when the directory or its parent is not administrator-owned
+or grants a non-administrator write access). To update, rename the current `gates` directory to `gates-<old commit>`
+and install into the freed path; to roll back, rename them back. The private root is owned by
+the ordinary user, so the installer refuses it. The `-Python` interpreter must be
+administrator-owned as well; the gates use only the standard library. Pass the ordinary user's SID
 via `-NormalUserSid` when using a separate administrator account. The installer
 never elevates itself.
 
