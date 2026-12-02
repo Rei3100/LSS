@@ -54,11 +54,12 @@ def codex_refuses_gh(rules: Path, run=subprocess.run) -> bool | None:
 
 
 GATE_HOME = Path(r"C:\ProgramData\DevEnv\gates")
-# Administrators, SYSTEM and TrustedInstaller, as in gates/install_gates.ps1.
+# Administrators, SYSTEM and TrustedInstaller, and the same replace/create rights as gates/install_gates.ps1
+# (CreateFiles is the WriteData bit; WriteAttributes alone is accepted by the installer too).
 GATE_OWNER_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-$write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, CreateDirectories, CreateFiles'
+$write = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, CreateDirectories, CreateFiles'
 $gateHome = $env:ENV_CHECK_GATE_HOME
 foreach ($path in @($gateHome, [IO.Path]::GetDirectoryName($gateHome))) {
   $acl = Get-Acl -LiteralPath $path

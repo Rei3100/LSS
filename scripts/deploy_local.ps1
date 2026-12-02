@@ -19,7 +19,7 @@ if (-not (Test-Path -LiteralPath $gate -PathType Leaf)) { throw 'Install the pro
 # TrustedInstaller. An explicit LSS_DEPLOY_GATE_HOME is the caller's own test installation.
 $checkOwner = -not $env:LSS_DEPLOY_GATE_HOME
 $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-$writeRights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, CreateDirectories, CreateFiles'
+$writeRights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, CreateDirectories, CreateFiles'
 foreach ($path in @(if ($checkOwner) { $gate, $gateHome, [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($gateHome)) })) {
     if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "The deployment gate path has a reparse point: $path"
