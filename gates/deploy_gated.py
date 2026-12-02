@@ -9,6 +9,7 @@ import argparse
 from contextlib import contextmanager
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,17 @@ LAUNCH_WORKER_HASH_MAX_BYTES = 1024 * 1024
 LAYOUT_PATH = "gates/deploy-layout.json"
 UNVERIFIABLE_STAGES = frozenset({"drop"})
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
+
+
+def load_guard():
+    spec = importlib.util.spec_from_file_location("_deploy_public_guard", Path(__file__).with_name("public_guard.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = load_guard()
 
 
 def git_blob_id(contents):
@@ -143,7 +155,7 @@ def executable_on_path(name):
 
 
 def git(repo, *args):
-    program = executable_on_path("git.exe" if os.name == "nt" else "git")
+    program = guard.GIT_EXECUTABLE.get() or executable_on_path("git.exe" if os.name == "nt" else "git")
     require(program, "Git was not found on PATH")
     redirects = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_SHALLOW_FILE"}
@@ -761,6 +773,7 @@ def main(argv=None):
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     result = {"result": "BLOCK"}
+    git_token = None
     try:
         home = root_path(Path(__file__).absolute().parent)
         layout = load_layout(file_at(home, "deploy-layout.json"))
@@ -776,6 +789,7 @@ def main(argv=None):
         require(args.candidate is not None or not args.recover, "Use --recover with --candidate")
         installation = load(file_at(home, "gates-manifest.json"))
         require(installation["schema_version"] == 2, "Install the current deployment gate")
+        git_token = guard.GIT_EXECUTABLE.set(guard.verified_tools(installation)["git"])
         root = root_path(installation["deploy_root"])
         if args.launch:
             with deployment_lock(root, wait=2):
@@ -817,6 +831,9 @@ def main(argv=None):
         result["reason"] = (f"Missing required field: {error}" if isinstance(error, KeyError) else str(error))
         if isinstance(error, subprocess.CalledProcessError):
             result["reason"] = f"Command failed with exit code {error.returncode}"
+    finally:
+        if git_token is not None:
+            guard.GIT_EXECUTABLE.reset(git_token)
     print(json.dumps(result))
     return int(result["result"] != "PASS")
 

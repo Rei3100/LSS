@@ -80,6 +80,81 @@ def publication(tmp_path, monkeypatch):
     return runner, calls, replies
 
 
+@pytest.fixture
+def installed_publication(publication, tmp_path, monkeypatch):
+    home = tmp_path / "installed gates"
+    fake_bin = tmp_path / "caller path"
+    home.mkdir()
+    fake_bin.mkdir()
+    monkeypatch.setattr(gh, "__file__", str(home / "gated_gh.py"))
+    monkeypatch.setenv("PATH", str(fake_bin), prepend=os.pathsep)
+    tools = {}
+    for name in ("git", "gh"):
+        filename = name + (".exe" if os.name == "nt" else "")
+        fake = fake_bin / filename
+        fake.write_bytes(b"caller executable")
+        fake.chmod(0o755)
+        path = home / filename
+        path.write_bytes(f"recorded {name}".encode())
+        tools[name] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    manifest = home / "gates-manifest.json"
+    manifest.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+    return manifest, tools
+
+
+def test_installed_publication_uses_recorded_tools(installed_publication, publication, tmp_path, monkeypatch):
+    _, tools = installed_publication
+    runner, _, _ = publication
+    names = {entry["path"]: name for name, entry in tools.items()}
+    started = []
+    inspected = []
+
+    def run_bounded(argv, *, cwd, input, timeout):
+        started.append(argv[0])
+        return runner([names[argv[0]], *argv[1:]], cwd=cwd, input=input)
+
+    def run_guard_git(argv, **kwargs):
+        inspected.append(argv[0])
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    def scan(repo, oid):
+        gh.guard.git(repo, "cat-file", "-t", oid)
+        return {"result": "PASS"}
+
+    monkeypatch.setattr(gh, "run_bounded", run_bounded)
+    monkeypatch.setattr(gh.guard.subprocess, "run", run_guard_git)
+    monkeypatch.setattr(gh.guard, "scan", scan)
+    body = tmp_path / "body.txt"
+    body.write_text("Reviewed\n", encoding="utf-8")
+    assert gh.main(["--installed", "pr-create", "--title", "Reviewed", "--body-file", str(body)]) == 0
+    assert set(started) == set(names)
+    assert inspected == [tools["git"]["path"]]
+    assert gh.guard.GIT_EXECUTABLE.get() is None
+
+
+@pytest.mark.parametrize("damage, reason", [
+    ("manifest", "Cannot read gates-manifest.json"),
+    ("entry", "Missing or invalid gh entry"),
+    ("hash", "Recorded gh executable SHA-256 mismatch"),
+])
+def test_installed_publication_refuses_unverified_tools(installed_publication, capsys, damage, reason):
+    manifest, tools = installed_publication
+    if damage == "manifest":
+        manifest.unlink()
+    elif damage == "entry":
+        del tools["gh"]
+        manifest.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+    else:
+        Path(tools["gh"]["path"]).write_bytes(b"changed executable")
+
+    def unexpected_command(*args, **kwargs):
+        pytest.fail("Git and gh must not run before executable verification")
+
+    for flags in ([], ["--installed"]):
+        assert gh.main([*flags, "comment-delete", "--comment-id", "7"], runner=unexpected_command) == 1
+        assert reason in json.loads(capsys.readouterr().out)["reason"]
+
+
 @pytest.mark.parametrize("argv", [["push", "--force"], ["push", "-f"], ["push", "--no-verify"],
                                   ["push", "origin", "main"], ["api"], ["issue-delete"]])
 def test_unknown_and_unsafe_arguments_never_run(publication, argv):
@@ -675,13 +750,14 @@ def test_dry_run_output_is_ascii_json(publication, tmp_path, capsysbinary):
     assert out.isascii() and json.loads(out)["stdin"] == "Reviewed \U0001f916\n"
 
 
-def test_only_git_push_gets_the_longer_timeout(monkeypatch):
+def test_only_git_push_gets_the_longer_timeout(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setattr(gh, "run_bounded", lambda argv, **k: seen.append(k["timeout"]))
     gh.run(["git", "-C", "repo", "push", "origin", "x:refs/heads/y"], cwd=".")
+    gh.run([str(tmp_path / "git.exe"), "-C", "repo", "push", "origin", "x:refs/heads/y"], cwd=".")
     gh.run(["git", "-C", "repo", "rev-parse", "HEAD"], cwd=".")
     gh.run(["gh", "pr", "create"], cwd=".")
-    assert seen == [900, 120, 120]
+    assert seen == [900, 900, 120, 120]
 
 
 def test_a_timeout_ends_children_that_hold_the_output_open(tmp_path):

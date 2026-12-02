@@ -57,6 +57,11 @@ bot identity/completion and independent Claude record requirements in `CI.md`.
 
 ## Deployment gate
 
+The installer records the absolute paths and SHA-256 digests of `git.exe` and
+`gh.exe` in `gates-manifest.json`. The installed publication and deployment
+gates verify those records before running commands. If either tool changes,
+reinstall the gates from the verified main commit.
+
 The installed `deploy-gated.cmd --repo <checkout> --candidate <directory> --check-only`
 checks the integrated source against the protected main commit and returns a JSON
 verdict. Omitting `--check-only` copies and verifies the approved executable,
