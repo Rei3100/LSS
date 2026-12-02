@@ -105,6 +105,7 @@
   "reviewed_code_paths": [
     "scripts/pc_state.py",
     "tests/test_pc_state.py",
+    "tests/test_whatsnext_checks.py",
     "scripts/dev_launch.py",
     "tests/test_dev_loop_selection.py",
     "docs/dev/CI.md",
@@ -1590,7 +1591,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "3325576b71dd13a46160f592809665a5ea959b3c",
+      "blob_oid": "0f97e5a0edf2b9d6e40c09e05d4517323ef6c7cd",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
