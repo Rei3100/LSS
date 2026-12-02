@@ -3,7 +3,8 @@ use std::io::Write;
 use std::path::Path;
 
 use an_core::{
-    Candidate, Catalogue, CatalogueError, Classification, LibraryView, Registration, Source,
+    AudioInfo, Candidate, Catalogue, CatalogueError, Classification, LibraryView, Registration,
+    Source,
 };
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
@@ -94,7 +95,7 @@ fn creates_and_reopens_the_versioned_wal_catalogue() {
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(mode, "wal");
     for table in [
         "work",
@@ -125,11 +126,119 @@ fn creates_and_reopens_the_versioned_wal_catalogue() {
         assert!(exists, "missing {table}");
     }
     Catalogue::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 7).unwrap();
+    conn.pragma_update(None, "user_version", 8).unwrap();
     assert!(matches!(
         Catalogue::open(path),
-        Err(CatalogueError::UnsupportedSchema(7))
+        Err(CatalogueError::UnsupportedSchema(8))
     ));
+}
+
+fn video_audio_info() -> AudioInfo {
+    AudioInfo {
+        codec: "eac3".into(),
+        sample_rate: Some(48_000),
+        channels: Some(2),
+        bit_depth: None,
+        duration_samples: Some(96_000),
+        tags: Vec::new(),
+    }
+}
+
+#[test]
+fn scan_registers_finished_video_via_fallback_probe() {
+    let temp = tempdir().unwrap();
+    let media = temp.path().join("media");
+    fs::create_dir(&media).unwrap();
+    let video = media.join("finished.MKV");
+    let invalid = media.join("unreadable.mkv");
+    let unrelated = media.join("unreadable.txt");
+    let original = b"synthetic video input for the fake stream probe";
+    fs::write(&video, original).unwrap();
+    fs::write(&invalid, b"broken input").unwrap();
+    fs::write(&unrelated, b"text").unwrap();
+    let mut catalogue = Catalogue::open(temp.path().join("catalogue.sqlite")).unwrap();
+    let candidates = catalogue
+        .scan_with_video_probe(
+            [&media],
+            |_| {},
+            |path| {
+                if path == video {
+                    Ok(video_audio_info())
+                } else {
+                    assert_eq!(path, invalid);
+                    Err("Probe rejected the unreadable video".into())
+                }
+            },
+        )
+        .unwrap();
+    let candidate = candidate_named(&candidates, "finished.MKV", false);
+    assert_eq!(candidate.classification(), &Classification::New);
+    assert_eq!(
+        candidate_named(&candidates, "unreadable.mkv", false).classification(),
+        &Classification::Unreadable {
+            reason: "Probe rejected the unreadable video".into()
+        },
+    );
+    let [Registration::Registered { track_id, .. }] = catalogue.register([candidate]).unwrap()[..]
+    else {
+        panic!("expected a registered video");
+    };
+    let track = catalogue.track_details(track_id).unwrap().unwrap();
+    assert_eq!(track.hit.source, Source::File(video.clone()));
+    assert!(track.extraction_only);
+    assert_eq!(track.codec, "eac3");
+    assert_eq!(track.sample_rate, Some(48_000));
+    assert_eq!(track.channels, Some(2));
+    assert_eq!(track.bit_depth, None);
+    assert_eq!(track.duration_samples, Some(96_000));
+    assert_eq!(fs::read(&video).unwrap(), original);
+    assert_eq!(media.read_dir().unwrap().count(), 3);
+}
+
+#[test]
+fn registered_video_submits_original_path_for_extraction() {
+    let temp = tempdir().unwrap();
+    let audio = temp.path().join("01 original.wav");
+    let video = temp.path().join("02 original.mkv");
+    fs::write(&audio, wav(440.0)).unwrap();
+    fs::write(&video, b"synthetic video input for the fake stream probe").unwrap();
+    let mut catalogue = Catalogue::open(temp.path().join("catalogue.sqlite")).unwrap();
+    let candidates = catalogue
+        .scan_with_video_probe(
+            [&audio, &video],
+            |_| {},
+            |path| {
+                assert_eq!(path, video);
+                Ok(video_audio_info())
+            },
+        )
+        .unwrap();
+    catalogue.register(&candidates).unwrap();
+    let view = LibraryView::Artist { artist: None };
+    let page = catalogue.library_view_page(&view, "", 20, 0).unwrap();
+    let [audio_row, video_row] = &page.rows[..] else {
+        panic!("expected audio and video library rows");
+    };
+    assert!(video_row.extraction_only);
+    let video_id = video_row.hit.track_id;
+    let audio_id = audio_row.hit.track_id;
+    let id = catalogue
+        .submit_extraction(temp.path(), video_id, "background music")
+        .unwrap();
+    let jobs = catalogue.extraction_jobs().unwrap();
+    assert_eq!(jobs[0].id, id);
+    assert_eq!(jobs[0].track_id, video_id);
+    assert_eq!(Path::new(&jobs[0].input), video);
+    assert_eq!(jobs[0].archive_entry, None);
+    assert!(catalogue.playable_track(video_id).unwrap().is_none());
+    assert_eq!(
+        catalogue.playback_queue("original", audio_id).unwrap(),
+        std::slice::from_ref(audio_row)
+    );
+    assert_eq!(
+        catalogue.library_view_queue(&view, "", audio_id).unwrap(),
+        std::slice::from_ref(audio_row)
+    );
 }
 
 #[test]

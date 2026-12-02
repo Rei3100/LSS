@@ -9,7 +9,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::TimeBase;
 use symphonia::default::{get_codecs, get_probe};
 
-/// Metadata for the default supported audio track. Missing values are unknown.
+/// Metadata for the probed audio track. Missing values and an empty codec are unknown.
 #[derive(Debug, Clone)]
 pub struct AudioInfo {
     pub codec: String,

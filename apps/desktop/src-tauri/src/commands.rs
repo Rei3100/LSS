@@ -190,6 +190,7 @@ impl Desktop {
 #[serde(rename_all = "camelCase")]
 pub struct TrackRow {
     id: i64,
+    extraction_only: bool,
     title: String,
     artist: Option<String>,
     album: Option<String>,
@@ -203,6 +204,7 @@ impl From<&TrackDetails> for TrackRow {
     fn from(track: &TrackDetails) -> Self {
         Self {
             id: track.hit.track_id,
+            extraction_only: track.extraction_only,
             title: track.hit.title.clone(),
             artist: track.hit.artist.clone(),
             album: track.hit.album.clone(),

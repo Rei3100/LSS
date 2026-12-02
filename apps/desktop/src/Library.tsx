@@ -42,6 +42,16 @@ interface LibraryProps {
 
 export function Library(props: LibraryProps) {
   const { section, view, changeSection, chooseView, revision, historyRevision, query, selection } = props
+  const [extractTrack, setExtractTrack] = useState<TrackRow | null>(null)
+  useEffect(() => {
+    if (!props.visible) setExtractTrack(null)
+  }, [props.visible])
+
+  function openTrack(track: TrackRow) {
+    if (track.extractionOnly) setExtractTrack(track)
+    else props.play(track)
+  }
+
   const grouped = view === null && (section === 'album' || section === 'artist')
   const key = JSON.stringify([revision, section, view, query, section === 'frequent' ? historyRevision : 0])
   return <>
@@ -59,13 +69,16 @@ export function Library(props: LibraryProps) {
     </aside>
     {view === null && section === 'source' ? <SourceGroups key={revision} choose={chooseView} />
       : grouped ? <LibraryGroups key={key} albums={section === 'album'} query={query} revision={revision} choose={chooseView} />
-      : <TrackList key={key} {...props} />}
+      : <TrackList key={key} {...props} activateTrack={openTrack} />}
     <Inspector track={selection} enqueue={props.enqueue} visible={props.visible} openJobs={props.openJobs}
-      playDerived={props.playDerived} historyRevision={historyRevision} />
+      playDerived={props.playDerived} historyRevision={historyRevision}
+      extractTrack={extractTrack} setExtractTrack={setExtractTrack} />
   </>
 }
 
-function TrackList({ query, view, section, changeSection, selectedIds, selectIds, selecting, select, playingId, play, openImport }: LibraryProps) {
+function TrackList({ query, view, section, changeSection, selectedIds, selectIds, selecting, select, playingId, activateTrack, openImport }: LibraryProps & {
+  activateTrack: (track: TrackRow) => void
+}) {
   const selected = new Set(selectedIds)
   const anchor = useRef<number | null>(null)
   const pending = useRef(false)
@@ -169,7 +182,7 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
       const track = cursorTrack ?? (cursor < 0 ? rowAt(Math.floor((scroll.current?.scrollTop ?? 0) / 30)) : undefined)
       if (track) {
         event.preventDefault()
-        play(track)
+        activateTrack(track)
       }
     }
   }
@@ -246,7 +259,7 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
                 select(track)
                 scroll.current?.focus({ preventScroll: true })
               }}
-              onDoubleClick={() => play(track)}
+              onDoubleClick={() => activateTrack(track)}
             >
               <span role="gridcell">{track.id === playingId ? '▶' : item.index + 1}</span>
               <span role="gridcell" className="track-title truncate" title={location?.archiveEntry ?? location?.path ?? track.title}>
@@ -256,7 +269,7 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
               <span role="gridcell" className="truncate secondary" title={track.album ?? undefined}>{track.album ?? '—'}</span>
               <span role="gridcell" className="secondary">{duration(track.durationMs)}</span>
               <span role="gridcell" className="truncate secondary format">{audioFormat(track)}</span>
-              <span role="gridcell" className="muted">—</span>
+              <span role="gridcell" className="muted">{track.extractionOnly ? '動画' : '—'}</span>
             </div>
           })}
         </div>
@@ -264,16 +277,15 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
     </main>
 }
 
-function Inspector({ track, enqueue, visible, openJobs, playDerived, historyRevision }: Pick<LibraryProps, 'enqueue' | 'visible' | 'openJobs' | 'playDerived' | 'historyRevision'> & { track: TrackRow | null }) {
-  const [extractTrack, setExtractTrack] = useState<TrackRow | null>(null)
+function Inspector({ track, enqueue, visible, openJobs, playDerived, historyRevision, extractTrack, setExtractTrack }: Pick<LibraryProps, 'enqueue' | 'visible' | 'openJobs' | 'playDerived' | 'historyRevision'> & {
+  track: TrackRow | null
+  extractTrack: TrackRow | null
+  setExtractTrack: (track: TrackRow | null) => void
+}) {
   const [tab, setTab] = useState<Tab>('版')
   const [details, setDetails] = useState<TrackDetails | null>(null)
   const [error, setError] = useState<string | null>(null)
   const id = track?.id
-
-  useEffect(() => {
-    if (!visible) setExtractTrack(null)
-  }, [visible])
 
   useEffect(() => {
     let current = true
@@ -303,9 +315,10 @@ function Inspector({ track, enqueue, visible, openJobs, playDerived, historyRevi
           <div className="secondary">{track.artist ?? unknown} — {track.album ?? unknown}</div>
         </div>
         <div className="badges">
+          {track.extractionOnly && <span>抽出用の動画</span>}
           <span>{audioFormat(track)}</span><span>原本は変更なし</span>
         </div>
-        <button className="queue-add" onClick={() => enqueue(track)}>再生キューに追加</button>
+        {!track.extractionOnly && <button className="queue-add" onClick={() => enqueue(track)}>再生キューに追加</button>}
         <button data-testid="extract-open" onClick={() => setExtractTrack(track)}>欲しい音を取り出す</button>
       </> : <div className="secondary">曲を選ぶと詳細を表示します。</div>}
     </div>

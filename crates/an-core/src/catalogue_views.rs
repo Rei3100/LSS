@@ -68,7 +68,7 @@ pub struct ListeningSummary {
 }
 
 const BASE_COLUMNS: &str = "id, location_id, path, archive_entry, archive_index, title, artist,
-    album, codec, sample_rate, channels, bit_depth, duration_samples, size, recording_id, release_id";
+    album, codec, sample_rate, channels, bit_depth, duration_samples, size, recording_id, release_id, extraction_only";
 
 fn tag(field: &str) -> String {
     format!("CASE WHEN EXISTS (SELECT 1 FROM track_tag_override WHERE track_id=t.id AND field='{field}')
@@ -338,7 +338,7 @@ impl Catalogue {
         )? {
             let mut track = track?;
             let location_id = group_id.map(|_| track.hit.file_id);
-            if self.select_location_from(&mut track, location_id)? {
+            if self.select_playback_location(&mut track, location_id)? {
                 tracks.push(track);
             }
         }

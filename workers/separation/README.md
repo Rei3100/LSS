@@ -33,11 +33,13 @@ Send UTF-8 JSON objects, one per line. Every request has `v: 1`, an `op` and a n
 ```jsonl
 {"v":1,"op":"ping","id":"probe"}
 {"v":1,"op":"version","id":"version"}
+{"v":1,"op":"probe","id":"video","input":"C:/video/episode.mkv"}
 {"v":1,"op":"extract","id":"42","input":"C:/audio/mix.wav","sounds":["bass + guitar","without rain"],"output_dir":"C:/audio/results/42"}
 {"v":1,"op":"cancel","id":"42"}
 ```
 
 - `ping` and `version` return a result with `status: "ok"`, `version` and `protocol_version`, including while an extraction runs.
+- Start the worker with `--probe-only` to use `probe` without loading inference libraries or models. It inspects a local video with FFprobe and returns the selected stereo stream's codec, sample rate, channels, bit depth and duration in samples under `audio`. Missing values are null. An unresolved selection returns `audio: null` with a reason. An unreadable input returns an error with a code and message.
 - `extract` accepts one local input and 1–12 nonblank Japanese or English queries. Queries can combine sounds, specify a time range or request removal. Equivalent requests are deduplicated. A concurrent extraction returns an error with `code: "busy"`.
 - `cancel` requests cooperative cancellation for the active job with that ID. The extraction result reports the outcome. A cancel for an inactive ID is ignored. The worker completes an accepted job if the parent closes stdin and leaves stdout available.
 - Progress includes the job ID and `phase`. Depending on the phase, it can also include a provider name, byte counts, GPU wait state or completed inference blocks.

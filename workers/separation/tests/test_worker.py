@@ -47,7 +47,8 @@ config = "Fake"
 @contextmanager
 def worker(models, *, mode="normal", fake=True):
     target = ["tests/fake_worker.py"] if fake else ["-m", "an_separation"]
-    args = [sys.executable, "-B", *target, "--models-dir", str(models)]
+    startup = ["--probe-only"] if models is None else ["--models-dir", str(models)]
+    args = [sys.executable, "-B", *target, *startup]
     env = {**os.environ, "AN_SEPARATION_TEST_MODE": mode}
     with subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
@@ -132,11 +133,7 @@ def test_select_finished_stereo_mix(monkeypatch, tmp_path, audio, expected):
             audio_input._select_audio_stream(probed)
 
 
-@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="Needs FFmpeg and FFprobe")
-@pytest.mark.parametrize("ambiguous", [False, True])
-def test_video_mix_through_worker(arguments, ambiguous):
-    source, output, models = arguments
-    video = source.with_suffix(".mkv")
+def make_video_fixture(video, ambiguous):
     command = [
         "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=16x16:rate=10:duration=0.2",
         "-f", "lavfi", "-i", "anullsrc=cl=stereo:r=8000:d=0.1",
@@ -148,6 +145,43 @@ def test_video_mix_through_worker(arguments, ambiguous):
         command.extend(["-metadata:s:a:0", "title=M&E"])
     subprocess.run([*command, str(video)], check=True, timeout=15,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="Needs FFmpeg and FFprobe")
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_video_probe_without_models(tmp_path, ambiguous):
+    video = tmp_path / "finished.mkv"
+    make_video_fixture(video, ambiguous)
+    original = video.read_bytes()
+    invalid = tmp_path / "broken.mkv"
+    invalid.write_bytes(b"not a video")
+    with worker(None, fake=False) as (_, send, receive):
+        send("probe", input=str(video))
+        result = receive(terminal)
+        assert result["status"] == "ok", result
+        if ambiguous:
+            assert result["audio"] is None
+            assert result["reason"] == "ambiguous_stereo_mix"
+        else:
+            assert result["audio"] == {
+                "codec": "pcm_s16le", "sample_rate": 16000, "channels": 2,
+                "bit_depth": 16, "duration_samples": None,
+            }
+        send("probe", input=str(invalid))
+        failure = receive(terminal)
+        assert failure["status"] == "error"
+        assert failure["code"] == "invalid_input"
+        assert failure["message"]
+    assert set(tmp_path.iterdir()) == {video, invalid}
+    assert video.read_bytes() == original
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="Needs FFmpeg and FFprobe")
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_video_mix_through_worker(arguments, ambiguous):
+    source, output, models = arguments
+    video = source.with_suffix(".mkv")
+    make_video_fixture(video, ambiguous)
     if not ambiguous:
         decoded, _, stream = audio_input.prepare_input(video, source.parent, lambda: None)
         assert stream == 1

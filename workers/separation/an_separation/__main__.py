@@ -12,7 +12,9 @@ from an_separation import __version__
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Offline audio-next separation worker")
-    parser.add_argument("--models-dir", required=True, type=Path, help="Local directory of pinned model artifacts")
+    startup = parser.add_mutually_exclusive_group(required=True)
+    startup.add_argument("--models-dir", type=Path, help="Local directory of pinned model artifacts")
+    startup.add_argument("--probe-only", action="store_true", help="Inspect streams without loading inference libraries")
     parser.add_argument("--version", action="version", version=__version__)
     options = parser.parse_args(argv)
 
@@ -33,9 +35,14 @@ def main(argv=None):
         sys.stdout = sys.stderr
         logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 
+        from an_separation.protocol import serve
+
+        if options.probe_only:
+            serve(sys.stdin.buffer, protocol)
+            return 0
+
         from an_separation.job import ExtractionJob
         from an_separation.models import ModelRegistry
-        from an_separation.protocol import serve
 
         preload_native_libraries()
         serve(sys.stdin.buffer, protocol, ExtractionJob(ModelRegistry(options.models_dir)))
