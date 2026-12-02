@@ -1,8 +1,40 @@
 import { useEffect, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { desktop, type LibraryGroup, type LibraryView } from './api'
+import { desktop, type LibraryGroup, type LibraryView, type SourceGroup } from './api'
 import { Cover } from './Listening'
 import { PAGE_SIZE, pageOffset, windowOffsets } from './trackWindow'
+
+export function SourceGroups({ choose }: { choose: (view: LibraryView) => void }) {
+  const [groups, setGroups] = useState<SourceGroup[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (error) return
+    let current = true
+    void desktop.sourceGroups().then(rows => {
+      if (current) setGroups(rows)
+    }).catch(reason => {
+      if (current) setError(String(reason))
+    })
+    return () => { current = false }
+  }, [error])
+
+  return <main className="library" data-testid="source-groups">
+    <div className="heading"><h1>取り込み元</h1></div>
+    {error && <div className="notice error" role="alert">取り込み元を取得できませんでした。{error} <button onClick={() => setError(null)}>再試行</button></div>}
+    <div className="table-scroll group-scroll">
+      {groups === null && !error && <div className="empty" role="status">読み込み中…</div>}
+      {groups?.length === 0 && <div className="empty">登録したフォルダや ZIP はありません。</div>}
+      {groups?.map(group => <div className="group-row" key={group.id}>
+        <button className="library-group" title={group.path}
+          onClick={() => choose({ kind: 'source', groupId: group.id, path: group.path })}>
+          <span className="truncate">{group.path}</span>
+          <span className="muted">{group.kind === 'archive' ? 'ZIP' : 'フォルダ'}</span>
+        </button>
+      </div>)}
+    </div>
+  </main>
+}
 
 export function LibraryGroups({ albums, query, revision, choose }: {
   albums: boolean

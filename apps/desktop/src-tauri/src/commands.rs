@@ -128,13 +128,15 @@ impl Desktop {
                 .into_iter()
                 .map(|candidate| {
                     let row = ImportCandidate::new(id, &candidate);
-                    if matches!(
-                        candidate.classification(),
-                        Classification::New
-                            | Classification::AdditionalLocation { .. }
-                            | Classification::LocationNeedsRefresh { .. }
-                            | Classification::SameNameDifferentContent
-                    ) {
+                    if candidate.adds_source_membership()
+                        || matches!(
+                            candidate.classification(),
+                            Classification::New
+                                | Classification::AdditionalLocation { .. }
+                                | Classification::LocationNeedsRefresh { .. }
+                                | Classification::SameNameDifferentContent
+                        )
+                    {
                         imports.candidates.insert(id, candidate);
                     }
                     id += 1;
@@ -285,6 +287,9 @@ impl ImportCandidate {
     fn new(id: u32, candidate: &Candidate) -> Self {
         let (classification, reason) = match candidate.classification() {
             Classification::New => ("new", None),
+            Classification::Identical { .. } if candidate.adds_source_membership() => {
+                ("new", Some("取り込み元に追加できます".into()))
+            }
             Classification::Identical { .. } => ("identical", None),
             Classification::AdditionalLocation { .. } => {
                 ("new", Some("既にある曲の別の場所".into()))
@@ -480,18 +485,18 @@ pub async fn play_view(
     track_id: i64,
     query: String,
     view: Option<an_core::LibraryView>,
+    location_id: Option<i64>,
 ) -> CommandResult<()> {
     blocking(state, move |desktop| {
         let catalogue = desktop.catalogue()?;
         let tracks = match view {
-            Some(view) => catalogue.library_view_queue(&view, &query, track_id),
+            Some(view) => catalogue.library_view_queue_from(&view, &query, track_id, location_id),
             None => catalogue.playback_queue(&query, track_id),
         }
         .map_err(message)?;
-        if tracks
-            .first()
-            .is_none_or(|track| track.hit.track_id != track_id)
-        {
+        if tracks.first().is_none_or(|track| {
+            track.hit.track_id != track_id || location_id.is_some_and(|id| track.hit.file_id != id)
+        }) {
             return Err(format!("Track {track_id} is no longer in this view"));
         }
         desktop.player.play_queue(&tracks)
@@ -584,6 +589,8 @@ pub fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R
         queue_preview,
         views::library_view_page,
         views::library_groups,
+        views::list_source_groups,
+        views::source_group_tracks,
         views::listening_history,
         views::cover_thumbnail,
         views::upcoming_page,
