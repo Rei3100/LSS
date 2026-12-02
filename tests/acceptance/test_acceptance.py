@@ -1,5 +1,8 @@
 import json
+import locale
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 from zipfile import ZIP_STORED, ZipFile
@@ -265,3 +268,143 @@ def test_each_failed_fixture_run_gets_a_new_temporary_directory(tmp_path, monkey
         assert run(tmp_path / "missing.exe", evidence) == 1
         assert not roots[-1].exists()
     assert roots[0] != roots[1]
+
+
+def test_hidden_desktop_refuses_an_elevated_session_before_creating_anything(monkeypatch):
+    import hidden_desktop
+    monkeypatch.setattr(hidden_desktop, "elevated", lambda: True)
+    desktop = hidden_desktop.HiddenDesktop()
+    desktop.create_desktop = Mock(side_effect=AssertionError("no desktop may be created"))
+    with pytest.raises(RuntimeError, match="elevated"):
+        desktop.launch(Path("audio-next.exe"), {})
+
+
+def test_elevation_is_read_from_the_process_token():
+    import hidden_desktop
+    assert hidden_desktop.elevated() in (True, False)
+
+
+@pytest.mark.parametrize("deployed", [False, True])
+def test_entry_refuses_elevation_before_preparing_evidence_or_running_tools(monkeypatch, capsys, deployed):
+    import hidden_desktop
+
+    argv = ["run_acceptance.py", "--evidence-dir", "unused"]
+    if deployed:
+        argv.append("--deployed-worker")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(hidden_desktop, "elevated", lambda: True)
+    for name in ("evidence_directory", "deployed_bundle_identity", "build_fixtures"):
+        monkeypatch.setattr(acceptance, name, Mock(side_effect=AssertionError(f"called {name} while elevated")))
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=AssertionError("started a process while elevated")))
+
+    assert acceptance.main() == 2
+    assert "elevated session" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("deployed", [False, True])
+def test_run_refuses_elevation_before_starting_subprocesses(monkeypatch, tmp_path, deployed):
+    import hidden_desktop
+
+    monkeypatch.setattr(hidden_desktop, "elevated", lambda: True)
+    launch = Mock(side_effect=AssertionError("started a process while elevated"))
+    monkeypatch.setattr(subprocess, "Popen", launch)
+
+    with pytest.raises(RuntimeError, match="elevated session"):
+        run(tmp_path / "audio-next.exe", tmp_path, deployed_worker=deployed)
+
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(("exit_code", "failure"), [(0, "none"), (7, "none"), (7, "unregister"), (7, "read")])
+def test_limited_task_bootstraps_from_another_directory_and_prints_the_log(tmp_path, exit_code, failure):
+    repo = tmp_path / "mock repo"
+    acceptance_dir = repo / "tests" / "acceptance"
+    acceptance_dir.mkdir(parents=True)
+    shutil.copyfile(Path(acceptance.__file__).with_name("run_limited.ps1"), acceptance_dir / "run_limited.ps1")
+    (acceptance_dir / "run_acceptance.py").write_text(
+        "import json, os, sys\n"
+        "print(json.dumps([os.getcwd(), *sys.argv[1:]]))\n"
+        "print('fixture stderr', file=sys.stderr)\n"
+        f"sys.exit({exit_code})\n", encoding="utf-8",
+    )
+    exe = tmp_path / "candidate's app.exe"
+    exe.touch()
+    recording = tmp_path / "real input.flac"
+    recording.touch()
+    driver = tmp_path / "test_limited.ps1"
+    driver.write_text(r"""
+param($Python, $Failure)
+$ErrorActionPreference = 'Stop'
+$script:polls = 0
+function New-ScheduledTaskAction($Execute, $Argument, $WorkingDirectory) {
+    if (-not [IO.Path]::IsPathRooted($Execute) -or (Split-Path -Leaf $Execute) -ne 'pythonw.exe') {
+        throw "Expected an absolute GUI Python executable: $Execute"
+    }
+    if ($WorkingDirectory -ne (Join-Path $PSScriptRoot 'mock repo')) { throw 'Wrong task working directory' }
+    $script:action = @{ FilePath = $Execute; ArgumentList = $Argument; WorkingDirectory = $WorkingDirectory }
+    $script:action
+}
+function New-ScheduledTaskPrincipal($UserId, $LogonType, $RunLevel) {
+    if (-not $UserId -or $LogonType -ne 'Interactive' -or $RunLevel -ne 'Limited') { throw 'Wrong task principal' }
+    $RunLevel
+}
+function Register-ScheduledTask($TaskName, $Action, $Principal) {
+    if (-not $TaskName -or $Action -ne $script:action -or $Principal -ne 'Limited') { throw 'Wrong registration' }
+    $script:registered = $TaskName
+}
+function Start-ScheduledTask($TaskName) {
+    if ($TaskName -ne $script:registered -or $script:mockStarted) { throw 'Wrong task start' }
+    $script:mockStarted = $true
+}
+function Get-ScheduledTask($TaskName) {
+    if ($TaskName -ne $script:registered -or -not $script:mockStarted) { throw 'Wrong task wait' }
+    if (++$script:polls -eq 1) { return @{ State = 'Queued' } }
+    if (-not $script:process) {
+        $parameters = $script:action
+        $script:process = Start-Process @parameters -Wait -PassThru -WindowStyle Hidden
+    }
+    @{ State = 'Ready' }
+}
+function Get-ScheduledTaskInfo($TaskName) {
+    if ($TaskName -ne $script:registered) { throw 'Wrong task result' }
+    if ($script:process) { return @{ LastRunTime = Get-Date; LastTaskResult = $script:process.ExitCode } }
+    @{ LastRunTime = [datetime]::MinValue; LastTaskResult = 267011 }
+}
+function Unregister-ScheduledTask($TaskName, [switch]$Confirm) {
+    if ($TaskName -ne $script:registered -or $Confirm) { throw 'Wrong task cleanup' }
+    if ($Failure -eq 'unregister') { throw 'fixture unregister failure' }
+    Write-Output 'task unregistered'
+}
+if ($Failure -eq 'read') {
+    function Get-Content { throw 'fixture log read failure' }
+}
+& '.\mock repo\tests\acceptance\run_limited.ps1' -Python $Python -Exe "candidate's app.exe" `
+    -EvidenceDir 'acceptance evidence\' -RealInput 'real input.flac'
+exit $LASTEXITCODE
+""", encoding="ascii")
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+         "-File", str(driver), sys.executable, failure],
+        cwd=tmp_path, capture_output=True, encoding=locale.getencoding(), errors="replace", timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode == exit_code, (result.stdout, result.stderr)
+    lines = result.stdout.splitlines()
+    output = " ".join(result.stdout.split())
+    if failure == "unregister":
+        assert "fixture unregister failure" in output
+        lines = lines[-2:]
+    else:
+        assert lines.pop(0) == "task unregistered"
+    if failure == "read":
+        assert "fixture log read failure" in output
+        return
+    arguments, stderr = lines
+    cwd, exe_flag, candidate, worker_flag, evidence_flag, evidence, input_flag, real_input = json.loads(arguments)
+    assert (exe_flag, worker_flag, evidence_flag, input_flag) == (
+        "--exe", "--deployed-worker", "--evidence-dir", "--real-input",
+    )
+    assert tuple(map(Path, (cwd, candidate, evidence, real_input))) == (
+        repo, exe, tmp_path / "acceptance evidence", recording,
+    )
+    assert stderr == "fixture stderr"

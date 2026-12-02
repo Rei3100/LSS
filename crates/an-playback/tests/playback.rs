@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use an_core::{Catalogue, Registration, Source};
 use an_playback::{
     AudioFormat, EqBand, Error, Event, FormatChange, NullSink, Player, Settings, Track,
     output::{AudioOutput, OutputStream, RenderTick},
@@ -459,6 +460,85 @@ fn seek_starts_on_the_requested_sample() {
     assert!(events.iter().any(|event| matches!(
         event, Event::TrackStarted { index: 0, sample: start } if *start == sample as u64
     )));
+}
+
+#[test]
+fn reopened_saved_region_plays_only_its_exact_native_frames() {
+    let dir = tempfile::tempdir_in("..").unwrap();
+    let database = dir.path().join("catalogue.sqlite3");
+    let rate = 48_000;
+    let original = signal(rate, 19_973, 0.0);
+    let path = flac(dir.path(), "region.flac", rate, &original);
+    let original_bytes = fs::read(&path).unwrap();
+    let range = 8_357..14_381;
+    let (track_id, saved) = {
+        let mut catalogue = Catalogue::open(&database).unwrap();
+        let candidates = catalogue.scan([&path]).unwrap();
+        let Registration::Registered { track_id, .. } = catalogue.register(&candidates).unwrap()[0]
+        else {
+            panic!("source was not registered");
+        };
+        let region = catalogue
+            .save_region(track_id, range.start as u64, range.end as u64)
+            .unwrap();
+        assert_eq!(region.sample_rate, rate);
+        assert_eq!(
+            Some(region.content_hash),
+            candidates[0].content_hash().map(|hash| *hash.as_bytes())
+        );
+        (track_id, region)
+    };
+
+    let catalogue = Catalogue::open(database).unwrap();
+    assert_eq!(catalogue.list_regions(track_id).unwrap(), [saved]);
+    let region = catalogue.saved_region(track_id, saved.id).unwrap().unwrap();
+    assert_eq!(region, saved);
+    let track = catalogue.playable_track(track_id).unwrap().unwrap();
+    let Source::File(source) = track.hit.source else {
+        panic!("expected a file source");
+    };
+    let (player, events, samples) = capture(None, Settings::default());
+    player.start_region(Track::new(source), region, 1).unwrap();
+    let (actual, events) = played(&player, &events, &samples, range.len());
+    assert_eq!(actual, normalized(&original[range]));
+    assert!(events.iter().any(|event| matches!(
+        event, Event::TrackStarted { index: 0, sample } if *sample == region.start_sample
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event, Event::Position { index: 0, sample } if *sample == region.end_sample
+    )));
+    assert_eq!(fs::read(&path).unwrap(), original_bytes);
+
+    let substitute = flac(
+        dir.path(),
+        "substitute.flac",
+        rate,
+        &vec![1; original.len()],
+    );
+    let (player, events, samples) = capture(None, Settings::default());
+    player
+        .start_region(Track::new(substitute), region, 2)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut rejected = false;
+    loop {
+        match events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            Event::Error {
+                error: Error::Io(error),
+                ..
+            } => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                rejected = true;
+            }
+            Event::QueueEnded => break,
+            event => assert!(!matches!(event, Event::OutputOpened { .. }), "{event:?}"),
+        }
+    }
+    assert!(rejected);
+    assert!(samples.try_iter().next().is_none());
 }
 
 #[test]

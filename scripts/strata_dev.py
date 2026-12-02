@@ -22,10 +22,11 @@ import shutil
 from pathlib import Path
 
 try:
-    from scripts import devenv_vars
+    from scripts import devenv_vars, strata_pin
     from scripts.dev_state import dev_state_root, dev_evidence_root, require_evidence_writable
 except ModuleNotFoundError:  # Direct execution outside the checkout root.
     import devenv_vars
+    import strata_pin
     from dev_state import dev_state_root, dev_evidence_root, require_evidence_writable
 
 import socket
@@ -34,11 +35,11 @@ import sys
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from storage_tiers import load_policy
-import strata_pin
 
 PIN = strata_pin.load()  # .state/strata-pin.json; strata_update.py moves it one signed step at a time
 RELEASE = f"https://github.com/Niko1221/Strata/releases/download/{PIN['release_tag']}"
@@ -70,14 +71,12 @@ PROFILES = {
                            '316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113', 28800138432)]},
 }
 FLASH_NEXT = ('coder', 'general')   # the measured hardware-max residency (8 GiB resident, rest streamed) applies to both
-ENGINE_NAME = PIN['engine_archive']
+ENGINE_NAME = Path(urllib.parse.urlsplit(PIN['engine_archive']).path).name if PIN['engine_archive'] else None
 ENGINE_HASH = PIN['engine_sha256']
 INSTALL_HASH = PIN['install_sha256']
 PORT = 18766
 URL = f'http://127.0.0.1:{PORT}'
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-# The Strata updater sets this for an installed candidate's validation (strata_update.VALIDATION_ENV).
-VALIDATION_ENV = 'DEV_STRATA_VALIDATION'
 ACTIVE_VARIANT = 'standard'
 QUIET_ARGS = {'--prefill': '512', '--resident-budget-gib': '6', '--vram-reserve-mib': '2048'}
 BOUNDED_ARGS = dict(QUIET_ARGS, **{'--resident-budget-gib': '4', '--conversation-cache-mib': '0',
@@ -318,14 +317,21 @@ def install(home, model, profile):
     require_hot(model.parent, 'Strata model')
     downloads = home / 'downloads'
     installer = downloads / 'install.ps1'
-    download(f'{RELEASE}/install.ps1', installer, INSTALL_HASH)
+    release_base = RELEASE.rsplit('/', 1)[0]
+    installer_release = f"{release_base}/{PIN.get('install_release_tag', PIN['release_tag'])}"
     if not (home / 'terminal' / 'current' / 'strata.py').exists():
-        subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(installer)],
+        download(f'{installer_release}/install.ps1', installer, INSTALL_HASH)
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+                        '-ExecutionPolicy', 'Bypass', '-File', str(installer)],
                        env=environment(home), creationflags=FLAGS, check=True,
                        stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
-    engine = downloads / ENGINE_NAME
-    download(f'{RELEASE}/{ENGINE_NAME}', engine, ENGINE_HASH)
-    cli(home, 'components', 'install-file', str(engine), '--feed', RELEASE, '--output', 'json')
+    if ENGINE_NAME is None:
+        cli(home, 'components', 'use', PIN['active']['engine']['folder'], '--output', 'json')
+    else:
+        engine = downloads / ENGINE_NAME
+        engine_release = f"{release_base}/{PIN.get('engine_release_tag', PIN['release_tag'])}"
+        download(urllib.parse.urljoin(f'{engine_release}/', PIN['engine_archive']), engine, ENGINE_HASH)
+        cli(home, 'components', 'install-file', str(engine), '--feed', engine_release, '--output', 'json')
     selected = PROFILES[profile]
     for filename, digest, _size in selected['files']:
         subdir = 'IQ1_M/' if profile == 'coder' else selected.get('subdir', '')
@@ -649,7 +655,6 @@ def main():
         require_hot(model, 'Strata model')
         command = [sys.executable, str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata development',
                                 '--needs', 'cpu,disk', '--owned-job',
-                                *(['--ignore-owner-load'] if os.environ.get(VALIDATION_ENV) == '1' else []),
                                 '--duty', str(args.duty), '--protect', str(home), '--protect', str(model.parent), '--',
                                 sys.executable, str(Path(__file__).resolve()), args.command, '--worker',
                                 '--profile', args.profile, '--out', str(args.out), '--duty', str(args.duty),
