@@ -232,6 +232,8 @@ def local_drafting(private, ledger, verdict):
     record = Path(private) / "run" / "delegations.jsonl"
     if not record.exists():
         return {"status": "UNKNOWN", "reason": "no delegation record yet"}
+    if not Path(ledger).exists():
+        return {"status": "UNKNOWN", "reason": "the Strata ledger is not available"}
     kinds = {kind for kind in DRAFT_KINDS if verdict(kind)["state"] != "closed"}
     return {"status": "PASS", **delegation_check(read_rows(record), read_rows(ledger), kinds)}
 
@@ -252,11 +254,13 @@ def task_health(rows, now, max_age_hours):
 
 TASK_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
+$all = @{}
+foreach ($task in @(ScheduledTasks\Get-ScheduledTask)) { $all[$task.TaskPath + $task.TaskName] = $task }
+if ($all.Count -eq 0) { throw 'Task Scheduler returned no tasks' }
 $out = foreach ($full in (ConvertFrom-Json $env:WHATSNEXT_TASKS)) {
-  $cut = $full.LastIndexOf('\') + 1
-  try { $t = Get-ScheduledTask -TaskPath $full.Substring(0, $cut) -TaskName $full.Substring($cut) }
-  catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { @{name = $full; state = 'missing'}; continue }; throw }
-  $i = $t | Get-ScheduledTaskInfo
+  $t = $all[$full]
+  if (-not $t) { @{name = $full; state = 'missing'}; continue }
+  $i = $t | ScheduledTasks\Get-ScheduledTaskInfo
   @{name = $full; state = [string]$t.State; last_result = $i.LastTaskResult
     last_run = if ($i.LastRunTime -and $i.LastRunTime.Year -gt 2000) { $i.LastRunTime.ToUniversalTime().ToString('o') } else { $null }}
 }

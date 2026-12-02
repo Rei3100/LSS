@@ -50,7 +50,7 @@ def test_local_drafting_reads_record_and_ledger(tmp_path):
     result = whatsnext.local_drafting(tmp_path, ledger, OPEN)
     assert result["status"] == "PASS" and result["unexplained_cloud_drafts"] == ["d"]
     assert result["last_local_draft"] == "2026-11-16T00:00:36Z"
-    assert whatsnext.local_drafting(tmp_path, tmp_path / "absent.jsonl", OPEN)["last_local_draft"] is None
+    assert whatsnext.local_drafting(tmp_path, tmp_path / "absent.jsonl", OPEN)["status"] == "UNKNOWN"
 
 
 @pytest.mark.parametrize("text", [b"not-json\n", b'{"job": "d", "kind": "test"}\n\xff\n', b"[1]\n"])
@@ -62,6 +62,7 @@ def test_unreadable_record_is_unknown_not_empty(tmp_path, text):
 
 def test_broken_ledger_row_is_unknown(tmp_path):
     _record(tmp_path, b'{"job": "d", "kind": "code", "local": ""}\n')
+    (tmp_path / "ledger.jsonl").write_text('{"kind": "code"}\n', encoding="utf-8")
     def verdict(kind):
         raise KeyError("paying")
     result = whatsnext.guarded(lambda: whatsnext.local_drafting(tmp_path, tmp_path / "ledger.jsonl", verdict))
