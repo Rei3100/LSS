@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "about": "The product's own CI checks. The development environment's workflow runs each job with scripts/product_checks.py; classification, publication, review and result stay common.",
+  "jobs": {
+    "worker": [
+      {"name": "FFmpeg for the separation worker", "argv": ["choco", "install", "ffmpeg", "--version=9.1.0", "-y", "--no-progress"]},
+      {"name": "Install the separation worker", "argv": ["python", "-m", "pip", "install", ".[test]"], "cwd": "workers/separation"},
+      {"name": "Separation worker tests", "argv": ["python", "-m", "pytest", "-q"], "cwd": "workers/separation"}
+    ],
+    "windows": [
+      {"name": "Install pytest", "argv": ["python", "-m", "pip", "install", "pytest"]},
+      {"name": "Tester storage tests", "argv": ["python", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_tester_storage.py"]},
+      {"name": "Desktop dependencies", "argv": ["npm", "ci"], "cwd": "apps/desktop"},
+      {"name": "Desktop build", "argv": ["npm", "run", "build"], "cwd": "apps/desktop"},
+      {"name": "Desktop tests", "argv": ["npm", "test"], "cwd": "apps/desktop"},
+      {"name": "FFmpeg for the Rust tests", "argv": ["choco", "install", "ffmpeg", "--version=9.1.0", "-y", "--no-progress"]},
+      {"name": "Rust tests", "argv": ["cargo", "test", "--workspace", "--locked", "--no-fail-fast"]},
+      {"name": "Rust lints", "argv": ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]}
+    ]
+  }
+}

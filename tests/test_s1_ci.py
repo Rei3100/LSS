@@ -369,10 +369,14 @@ def test_workflow_contract():
     assert set(jobs["result"]["needs"]) == set(jobs) - {"result"}
     runs = {job: [step.get("run") for step in jobs[job]["steps"]]
             for job in ("test-linux", "test-windows", "test-worker")}
+    assert "python scripts/product_checks.py run --job windows" in runs["test-windows"]
+    assert "python scripts/product_checks.py run --job worker" in runs["test-worker"]
+    from scripts import product_checks
+    product = {job: {" ".join(step["argv"]) for step in steps} for job, steps in product_checks.load(ROOT).items()}
     assert {"npm ci", "npm test", "npm run build", "cargo test --workspace --locked --no-fail-fast",
-            "cargo clippy --workspace --all-targets --locked -- -D warnings"} <= set(runs["test-windows"])
-    assert 'python -m pip install ".[test]"' in runs["test-worker"]
-    assert "python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py" in runs["test-linux"]
+            "cargo clippy --workspace --all-targets --locked -- -D warnings"} <= product["windows"]
+    assert "python -m pip install .[test]" in product["worker"]
+    assert "python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py tests/test_product_checks.py" in runs["test-linux"]
     raw = (ROOT / ".github/workflows/ci.yml").read_text()
     assert "secrets." not in raw and "pull_request_target" not in raw
     assert "persist-credentials: true" not in raw

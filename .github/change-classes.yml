@@ -37,6 +37,7 @@
       "scripts/hooks/*",
       "scripts/githooks/*",
       "scripts/ci.py",
+      "scripts/product_checks.py",
       "scripts/change_class.py",
       "product.json"
     ]

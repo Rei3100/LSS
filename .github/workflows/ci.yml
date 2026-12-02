@@ -111,7 +111,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install pytest PyYAML
-      - run: python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py
+      - run: python -B -m pytest -q -p no:cacheprovider tests/gates tests/test_dev_state_root.py tests/test_s1_ci.py tests/test_product_checks.py
   test-worker:
     needs: classify
     if: needs.classify.outputs.class == 'B' || needs.classify.outputs.class == 'C'
@@ -125,11 +125,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - run: choco install ffmpeg --version=9.1.0 -y --no-progress
-      - run: python -m pip install ".[test]"
-        working-directory: workers/separation
-      - run: python -m pytest -q
-        working-directory: workers/separation
+      - name: Product checks (.github/product-checks.json, job worker)
+        run: python scripts/product_checks.py run --job worker
   test-windows:
     needs: [classify, test-worker]
     if: needs.classify.outputs.class == 'B' || needs.classify.outputs.class == 'C'
@@ -143,17 +140,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - run: python -m pip install pytest
-      - run: python -B -m pytest -q -p no:cacheprovider tests/test_tester_storage.py
-      - run: npm ci
-        working-directory: apps/desktop
-      - run: npm run build
-        working-directory: apps/desktop
-      - run: npm test
-        working-directory: apps/desktop
-      - run: choco install ffmpeg --version=9.1.0 -y --no-progress
-      - run: cargo test --workspace --locked --no-fail-fast
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Product checks (.github/product-checks.json, job windows)
+        run: python scripts/product_checks.py run --job windows
   review-gate:
     needs: classify
     if: github.event_name != 'push' && (needs.classify.outputs.class == 'B' || needs.classify.outputs.class == 'C')
