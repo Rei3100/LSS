@@ -44,10 +44,11 @@
     ".claude/settings.json",
     ".codex/hooks.json",
     ".codex/config.toml",
-    ".codex/rules/lss.rules",
+    ".codex/rules/dev-gates.rules",
     "gates/*.cmd",
     "gates/*.ps1",
     "gates/*.md",
+    "gates/deploy-layout.json",
     "tests/gates/*.py",
     "scripts/storage_policy.json",
     "scripts/local_llm_models.json",
@@ -977,8 +978,9 @@
     ".claude/settings.json",
     ".codex/hooks.json",
     ".codex/config.toml",
-    ".codex/rules/lss.rules",
-    "gates/lss_gh.py",
+    ".codex/rules/dev-gates.rules",
+    "gates/gated_gh.py",
+    "gates/gated-gh.cmd",
     "gates/surface_scan.py",
     "tests/test_surface_scan.py",
     "gates/lss-gh.cmd",
@@ -1008,6 +1010,7 @@
     "tests/test_product_checks.py",
     ".github/product-checks.json",
     "scripts/gpu_lease.py",
+    "gates/deploy-layout.json",
     "Cargo.lock",
     "Cargo.toml",
     "apps/desktop/index.html",
@@ -1580,7 +1583,7 @@
       "reason": "Claude Design drawing of the project tray icons and cursors (the owner's own design); tests/test_ui_system_assets.py checks the generated assets against it. Reviewed 2026-11-14: geometry notes only."
     },
     "docs/dev/AGENT_PLAYBOOK.md": {
-      "blob_oid": "2899de3aa1625766421396a68bbbd0171e6dd317",
+      "blob_oid": "d7614a3922cd2c3124a519ee9b3890f96e6f07cb",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
@@ -1588,7 +1591,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "ba3b35aff6fcdf0e61b33f109cfff90c8d31b752",
+      "blob_oid": "225535f9b14b0bda8c862db68331d5512feca0ec",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

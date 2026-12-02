@@ -13,26 +13,37 @@ import deploy_gated as gate
 
 
 def freeze(repo, root, commit, worker, rollback):
-    gate.require(re.fullmatch("[0-9a-f]{40}", commit), "Expected a full source commit")
-    gate.require(re.fullmatch(r"worker-[0-9a-f]{12}", worker), "Invalid worker name")
+    trusted_main = gate.git(repo, "rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
+    gate.integrated_commit(repo, commit, trusted_main)
+    layout_blob = gate.source_layout_blob(repo, commit)
+    layout = gate.layout_at(repo, layout_blob)
+    runtime = layout["runtime"]
+    gate.require(re.fullmatch(re.escape(runtime["prefix"]) + "[0-9a-f]{12}", worker), "Invalid worker name")
     gate.require(rollback is None or re.fullmatch("[0-9a-f]{64}", rollback),
                  "Expected a full rollback bundle identity")
-    models = gate.required_models(repo, commit)
-    gate.verify_models(gate.root_path(root / "models"), models)
-    worker_record = gate.verify_worker(gate.root_path(root / "runtime" / worker))
+    models = gate.required_models(repo, commit, layout)
+    gate.verify_models(gate.root_path(root / layout["models"]["directory"]), models)
+    worker_record = gate.verify_worker(gate.root_path(root / runtime["directory"] / worker), runtime)
     manifest = {
         "schema": 2,
         "source_commit": commit,
-        "exe_sha256": gate.sha(gate.file_at(root, "audio-next.exe")),
+        "deploy_layout_blob": layout_blob,
+        "exe_sha256": gate.sha(gate.file_at(root, layout["executable"])),
         "worker": worker_record,
         "models": models,
         "acceptance": {"path": gate.RECEIPT, "result": "PENDING"},
         "rollback_version": rollback,
     }
     gate.require(rollback != gate.bundle_id(manifest), "Rollback must be a distinct bundle")
-    with (root / gate.MANIFEST).open("x", encoding="utf-8") as stream:
+    with (root / gate.MANIFEST).open("x", encoding="utf-8", newline="\n") as stream:
         json.dump(manifest, stream, indent=2)
         stream.write("\n")
+
+
+def frozen_layout(repo, manifest):
+    layout_blob = gate.source_layout_blob(repo, manifest["source_commit"])
+    gate.check_layout_blob(manifest, layout_blob)
+    return gate.layout_at(repo, layout_blob)
 
 
 def record_acceptance(repo, root):
@@ -40,11 +51,12 @@ def record_acceptance(repo, root):
     manifest = gate.load(path)
     gate.require(manifest["acceptance"] == {"path": gate.RECEIPT, "result": "PENDING"},
                  "Candidate acceptance has already been recorded")
-    gate.require(manifest["models"] == gate.required_models(repo, manifest["source_commit"]),
+    layout = frozen_layout(repo, manifest)
+    gate.require(manifest["models"] == gate.required_models(repo, manifest["source_commit"], layout),
                  "Candidate model list differs from the source catalog")
-    gate.verify_artifacts(root, manifest)
-    manifest["acceptance"] = gate.acceptance_record(root, manifest)
-    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False)
+    gate.verify_artifacts(root, manifest, layout)
+    manifest["acceptance"] = gate.acceptance_record(root, manifest, layout)
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=root, delete=False)
     pending = Path(stream.name)
     try:
         with stream:
@@ -57,20 +69,21 @@ def record_acceptance(repo, root):
         pending.unlink(missing_ok=True)
 
 
-def prepare_acceptance(root, destination):
+def prepare_acceptance(repo, root, destination):
     manifest = gate.load(gate.file_at(root, gate.MANIFEST))
     gate.require(manifest["acceptance"] == {"path": gate.RECEIPT, "result": "PENDING"},
                  "Expected a frozen candidate pending acceptance")
     gate.require(not destination.is_relative_to(root) and not root.is_relative_to(destination),
                  "Keep acceptance copies separate from the frozen candidate")
-    gate.verify_artifacts(root, manifest)
+    layout = frozen_layout(repo, manifest)
+    gate.verify_artifacts(root, manifest, layout)
     identity = gate.bundle_id(manifest)
     releases = destination / "releases"
     releases.mkdir()
     release = releases / identity
     release.mkdir()
-    gate.copy_artifacts(root, release, manifest)
-    print(gate.verify_release(destination, identity))
+    gate.copy_artifacts(root, release, manifest, layout)
+    print(gate.verify_release(destination, identity, layout=layout))
 
 
 def main():
@@ -95,7 +108,7 @@ def main():
         if args.record_acceptance:
             record_acceptance(repo, root)
         elif args.prepare_acceptance is not None:
-            prepare_acceptance(root, gate.root_path(args.prepare_acceptance))
+            prepare_acceptance(repo, root, gate.root_path(args.prepare_acceptance))
         else:
             freeze(repo, root, *identities)
     except gate.ERRORS as error:

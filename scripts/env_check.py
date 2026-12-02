@@ -125,7 +125,7 @@ def check(root: Path = ROOT, environ=None) -> dict:
             manifest = json.loads((folder / "gates-manifest.json").read_text(encoding="utf-8-sig"))
             files = manifest["files"]
             if manifest.get("schema_version") not in (1, 2) or not isinstance(files, list) or not files:
-                raise ValueError("Empty gate manifest")
+                raise ValueError("Invalid gate manifest")
             ok = True
             seen = set()
             for item in files:
@@ -140,9 +140,11 @@ def check(root: Path = ROOT, environ=None) -> dict:
                 try:
                     upstream = subprocess.run(["git", "-C", str(root), "show", "origin/main:gates/" + name],
                         check=True, capture_output=True, timeout=10).stdout
-                    if name in ("lss-gh.cmd", "deploy-gated.cmd"):
-                        upstream = upstream.decode("utf-8-sig").replace(
-                            "__LSS_GATE_PYTHON__", manifest["python"]).encode("utf-8")
+                    if name.endswith(".cmd"):
+                        text = upstream.decode("utf-8-sig")
+                        for marker in ("__DEVENV_GATE_PYTHON__", "__LSS_GATE_PYTHON__"):
+                            text = text.replace(marker, manifest["python"])
+                        upstream = text.encode("utf-8")
                     checks["gate_main_hashes"] = ("PASS" if checks.get("gate_main_hashes", "PASS") == "PASS"
                         and hashlib.sha256(upstream).hexdigest() == digest else "FAIL")
                 except (OSError, subprocess.SubprocessError):
@@ -164,7 +166,9 @@ def check(root: Path = ROOT, environ=None) -> dict:
                  "external_creation_restrictions", "automatic_reviews", "secret_read_denies",
                  "runtime_hook_execution", "state_guard_runtime"):
         checks[name] = "UNKNOWN"
-    rules = root / ".codex/rules/lss.rules"
+    rules = root / ".codex/rules/dev-gates.rules"
+    if not rules.is_file():
+        rules = root / ".codex/rules/lss.rules"
     checks["codex_send_rules"] = "UNKNOWN"
     if rules.is_file():
         checks["codex_send_rules"] = "PASS" if 'decision = "forbidden"' in rules.read_text(encoding="utf-8") else "FAIL"

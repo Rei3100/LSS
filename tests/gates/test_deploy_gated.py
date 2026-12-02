@@ -1,6 +1,7 @@
 """Exercise the freeze and deployment gate with synthetic local artifacts."""
 
 from contextlib import ExitStack
+import hashlib
 import importlib.util
 import json
 import os
@@ -23,6 +24,17 @@ spec = importlib.util.spec_from_file_location("freeze_candidate", ROOT / "script
 freeze = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(freeze)
 gate = freeze.gate
+LAYOUT_BYTES = (ROOT / gate.LAYOUT_PATH).read_bytes()
+LAYOUT = gate.parse_layout(LAYOUT_BYTES)
+CATALOG = LAYOUT["models"]["catalog"]
+
+
+def layout_entry(contents):
+    blob = hashlib.sha1(f"blob {len(contents)}\0".encode() + contents).hexdigest()
+    return blob, f"100644 blob {blob}\t{gate.LAYOUT_PATH}\n".encode()
+
+
+LAYOUT_BLOB, LAYOUT_ENTRY = layout_entry(LAYOUT_BYTES)
 
 
 def write_json(path, data):
@@ -64,9 +76,15 @@ assets = {{ tokenizer = {{ path = "tokenizer.json", sha256 = "{gate.sha(models /
             return b""
         if args == ("rev-parse", "--path-format=absolute", "--git-common-dir"):
             return str(repo).encode()
+        if args == ("rev-parse", "--verify", "refs/heads/main^{commit}"):
+            return TIP.encode()
         if args[0] == "rev-parse" and args[1] == "--verify":
             return args[2].split("^", 1)[0].encode()
-        if args == ("show", f"{COMMIT}:{gate.CATALOG}"):
+        if args == ("ls-tree", COMMIT, "--", gate.LAYOUT_PATH):
+            return LAYOUT_ENTRY
+        if args == ("cat-file", "blob", LAYOUT_BLOB):
+            return LAYOUT_BYTES
+        if args == ("show", f"{COMMIT}:{CATALOG}"):
             return catalog.encode()
         pytest.fail(f"Unexpected git command: {args}")
 
@@ -75,6 +93,7 @@ assets = {{ tokenizer = {{ path = "tokenizer.json", sha256 = "{gate.sha(models /
     deploy_root.mkdir()
     home = tmp_path / "gate"
     home.mkdir()
+    (home / "deploy-layout.json").write_bytes(LAYOUT_BYTES)
     monkeypatch.setattr(gate, "__file__", str(home / "deploy_gated.py"))
     installation = {
         "schema_version": 2, "source_commit": TIP, "repository_git_dir": str(repo),
@@ -90,9 +109,9 @@ assets = {{ tokenizer = {{ path = "tokenizer.json", sha256 = "{gate.sha(models /
 def approve(repo, root, installation):
     manifest = gate.load(root / gate.MANIFEST)
     identity = gate.bundle_id(manifest)
-    stages = {name: {"status": "PASS"} for name in sorted(gate.STAGES)}
+    stages = {name: {"status": "PASS"} for name in LAYOUT["acceptance"]["stages"]}
     stages["build_version"]["details"] = {"revision": COMMIT[:7]}
-    stages["drop"] = {"status": "UNVERIFIED", "reason": gate.NATIVE_DROP_LIMIT}
+    stages["drop"] = {"status": "UNVERIFIED", "reason": LAYOUT["acceptance"]["allowed_unverified"]["drop"]}
     write_json(root / gate.RECEIPT, {
         "bundle_id": identity, "exe_sha256": manifest["exe_sha256"],
         "complete": True, "exitCode": 0, "stages": stages,
@@ -548,6 +567,110 @@ def test_commit_outside_recorded_main_blocks(candidate, monkeypatch, capsys):
     monkeypatch.setattr(gate, "git", git)
     assert run(candidate, "--check-only") == 1
     assert "ancestor of the recorded main" in json.loads(capsys.readouterr().out)["reason"]
+    repo, root, _, _ = candidate
+    with pytest.raises(ValueError, match="ancestor of the recorded main"):
+        freeze.freeze(repo, root, COMMIT, WORKER, None)
+
+
+def test_freeze_uses_source_commit_layout(candidate, tmp_path, monkeypatch):
+    repo, root, _, commands = candidate
+    checkout_layout = Path(gate.__file__).with_name("deploy-layout.json")
+    checkout_layout.write_text("invalid worktree layout", encoding="utf-8")
+    other = tmp_path / "different layout"
+    shutil.copytree(root, other, ignore=shutil.ignore_patterns(gate.MANIFEST, gate.RECEIPT))
+    layout = json.loads(LAYOUT_BYTES)
+    layout["executable"] = "other.exe"
+    contents = json.dumps(layout).encode()
+    blob, entry = layout_entry(contents)
+    (other / "audio-next.exe").rename(other / "other.exe")
+    original = gate.git
+
+    def git(path, *args):
+        if args == ("ls-tree", COMMIT, "--", gate.LAYOUT_PATH):
+            commands.append(args)
+            return entry
+        if args == ("cat-file", "blob", blob):
+            return contents
+        return original(path, *args)
+
+    monkeypatch.setattr(gate, "git", git)
+    freeze.freeze(repo, other, COMMIT, WORKER, None)
+    assert b"\r\n" not in (other / gate.MANIFEST).read_bytes()
+    manifest = gate.load(other / gate.MANIFEST)
+    assert manifest["deploy_layout_blob"] == blob
+    assert manifest["exe_sha256"] == gate.sha(other / "other.exe")
+    assert ("ls-tree", COMMIT, "--", gate.LAYOUT_PATH) in commands
+    assert gate.bundle_id(manifest) != gate.bundle_id(manifest | {"deploy_layout_blob": "0" * 40})
+    destination = tmp_path / "acceptance copy"
+    destination.mkdir()
+    freeze.prepare_acceptance(repo, other, destination)
+    assert (destination / "releases" / gate.bundle_id(manifest) / "other.exe").is_file()
+
+
+@pytest.mark.parametrize("blob", [None, "0" * 40])
+def test_deploy_rejects_missing_or_different_layout_blob(candidate, capsys, blob):
+    path = candidate[1] / gate.MANIFEST
+    manifest = gate.load(path)
+    if blob is None:
+        manifest.pop("deploy_layout_blob")
+    else:
+        manifest["deploy_layout_blob"] = blob
+    write_json(path, manifest)
+    assert run(candidate, "--check-only") == 1
+    assert "Deployment layout blob differs" in json.loads(capsys.readouterr().out)["reason"]
+    assert not list(candidate[2].iterdir())
+
+
+def test_rollback_checks_layout_blob_against_approved_commit(candidate, tmp_path, monkeypatch, capsys):
+    assert run(candidate) == 0
+    _, _, root, _ = candidate
+    first = gate.current(root)
+    second, second_id = next_candidate(candidate, tmp_path, "second")
+    assert run(second) == 0
+    assert gate.load(root / "releases" / first / gate.BUNDLE)["deploy_layout_blob"] == LAYOUT_BLOB
+    capsys.readouterr()
+    original = gate.git
+
+    def git(path, *args):
+        if args == ("ls-tree", COMMIT, "--", gate.LAYOUT_PATH):
+            return original(path, *args).replace(LAYOUT_BLOB.encode(), b"0" * 40)
+        return original(path, *args)
+
+    monkeypatch.setattr(gate, "git", git)
+    for options in (["--check-only"], []):
+        assert gate.main(["--installed", "--rollback", first, *options]) == 1
+        assert "Deployment layout blob differs" in json.loads(capsys.readouterr().out)["reason"]
+        assert gate.current(root) == second_id
+    monkeypatch.setattr(gate, "git", original)
+    assert gate.main(["--installed", "--rollback", first]) == 0
+    assert gate.current(root) == first
+
+
+def test_a_release_without_the_installed_layout_cannot_launch_or_be_selected(candidate, capsys):
+    assert run(candidate) == 0
+    _, _, root, _ = candidate
+    identity = gate.current(root)
+    release = root / "releases" / identity
+    marker = gate.load(release / gate.BUNDLE)
+    marker["deploy_layout_blob"] = "0" * 40
+    write_json(release / gate.BUNDLE, marker)
+    (release / gate.BUNDLE_HASH).write_text(gate.sha(release / gate.BUNDLE), encoding="ascii")
+    for arguments in (["--launch", "--check-only"], ["--rollback", identity, "--check-only"]):
+        assert gate.main(["--installed", *arguments]) == 1
+        capsys.readouterr()
+    del marker["deploy_layout_blob"]
+    write_json(release / gate.BUNDLE, marker)
+    (release / gate.BUNDLE_HASH).write_text(gate.sha(release / gate.BUNDLE), encoding="ascii")
+    assert gate.main(["--installed", "--launch", "--check-only"]) == 1
+
+
+def test_a_candidate_frozen_with_another_layout_is_refused(candidate, capsys):
+    home = Path(gate.__file__).parent
+    layout = json.loads(LAYOUT_BYTES)
+    layout["executable"] = "renamed.exe"
+    (home / "deploy-layout.json").write_text(json.dumps(layout), encoding="utf-8")
+    assert run(candidate) == 1
+    assert "other than the installed gate" in json.loads(capsys.readouterr().out)["reason"]
 
 
 def test_candidate_cannot_replace_catalog_or_reference_external_acceptance(candidate, capsys):
@@ -607,13 +730,13 @@ def test_unrecorded_acceptance_cannot_deploy(candidate, capsys):
 
 
 def test_prepare_acceptance_uses_the_same_bundle_layout(candidate, tmp_path, capsys):
-    _, root, _, _ = candidate
+    repo, root, _, _ = candidate
     manifest = gate.load(root / gate.MANIFEST)
     manifest["acceptance"] = {"path": gate.RECEIPT, "result": "PENDING"}
     write_json(root / gate.MANIFEST, manifest)
     destination = tmp_path / "acceptance"
     destination.mkdir()
-    freeze.prepare_acceptance(root, destination)
+    freeze.prepare_acceptance(repo, root, destination)
     exe = gate.verify_release(destination, gate.bundle_id(manifest))
     assert capsys.readouterr().out.strip() == str(exe)
     assert not (exe.parent / gate.RECEIPT).exists()
@@ -626,10 +749,12 @@ def test_powershell_deploy_blocks_changed_bundle_and_rolls_back(candidate, tmp_p
     home = private / "bin"
     home.mkdir(parents=True)
     shutil.copyfile(ROOT / "gates/deploy_gated.py", home / "gate.py")
+    # The request variable's name is read from the installed layout, which must be the candidate's.
+    (home / "deploy-layout.json").write_bytes(LAYOUT_BYTES)
     installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
     protected = home / "gates-manifest.json"
     write_json(protected, installation)
-    catalog = gate.git(repo, "show", f"{COMMIT}:{gate.CATALOG}")
+    catalog = gate.git(repo, "show", f"{COMMIT}:{CATALOG}")
     # Replace only Git responses and inject faults at the copy and pointer boundaries.
     # The real CMD, PowerShell, gate and filesystem operations run in the child.
     (home / "deploy_gated.py").write_text(f"""
@@ -640,8 +765,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gate
 
 def git(repo, *args):
-    if args[0] == "show":
+    if args == ("show", {f"{COMMIT}:{CATALOG}"!r}):
         return {catalog!r}
+    if args == ("ls-tree", {COMMIT!r}, "--", {gate.LAYOUT_PATH!r}):
+        return {LAYOUT_ENTRY!r}
+    if args == ("cat-file", "blob", {LAYOUT_BLOB!r}):
+        return {LAYOUT_BYTES!r}
     if args[0] == "merge-base":
         assert args[2:] == ({COMMIT!r}, {TIP!r})
         return b""
@@ -653,9 +782,9 @@ gate.git = git
 fault = os.environ.get("TEST_FAULT")
 if fault == "swap":
     copy = gate.copy_artifacts
-    def changed(source, staging, manifest, **kwargs):
+    def changed(source, staging, manifest, layout, **kwargs):
         (source / "runtime" / manifest["worker"]["name"] / "python.exe").write_bytes(b"changed")
-        copy(source, staging, manifest, **kwargs)
+        copy(source, staging, manifest, layout, **kwargs)
     gate.copy_artifacts = changed
 elif fault == "switch":
     switch = gate.switch
@@ -668,13 +797,14 @@ raise SystemExit(gate.main())
 """, encoding="utf-8")
     launcher = home / "deploy-gated.cmd"
     launcher.write_text((ROOT / "gates/deploy-gated.cmd").read_text().replace(
-        "__LSS_GATE_PYTHON__", sys.executable), encoding="utf-8")
+        "__DEVENV_GATE_PYTHON__", sys.executable), encoding="utf-8")
     shell = shutil.which("powershell")
     script = ROOT / "scripts/deploy_local.ps1"
 
     def invoke(*arguments, fault="", expected="PASS"):
         env = dict(os.environ, LSS_DEPLOY_GATE_HOME=str(home), TEST_FAULT=fault)
-        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script), *arguments],
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                 "-File", str(script), *arguments],
                                 env=env, capture_output=True, timeout=30,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         assert result.returncode == int(expected == "BLOCK"), (result.stdout, result.stderr)
@@ -735,3 +865,80 @@ raise SystemExit(gate.main())
     assert gate.verify_release(deployed, second_id).is_file()
     (first_release / "models/model.bin").write_bytes(b"changed after selection")
     assert "Model files" in invoke("-Launch", "-CheckOnly", expected="BLOCK")["reason"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows gate installer")
+def test_installer_uses_layout_from_verified_trusted_main(tmp_path):
+    installer = tmp_path / "install_gates.ps1"
+    shutil.copyfile(ROOT / "gates/install_gates.ps1", installer)
+    write_json(tmp_path / "deploy-layout.json", {"environment": {"deploy_root": "TEST_WORKTREE_ROOT"}})
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("""
+param($TrustedMain, $DeployRoot)
+$ErrorActionPreference = 'Stop'
+function git {
+    $global:LASTEXITCODE = 0
+    switch ($args[3]) {
+        'rev-parse' {
+            if ($args[4] -cne '--verify' -or $args[5] -cne "$TrustedMain`^{commit}") {
+                throw 'Unexpected commit verification'
+            }
+            if ($TrustedMain -eq $env:TEST_COMMIT) { $env:TEST_COMMIT } else { $global:LASTEXITCODE = 1 }
+        }
+        'cat-file' {
+            if ($args[4] -cne 'blob' -or $args[5] -cne "${TrustedMain}:gates/deploy-layout.json") {
+                throw 'Unexpected layout source'
+            }
+            '{"environment":{"deploy_root":"TEST_TRUSTED_ROOT"}}'
+        }
+        default { throw 'Unexpected Git command' }
+    }
+}
+& (Join-Path $PSScriptRoot 'install_gates.ps1') -TrustedMain $TrustedMain -DeployRoot $DeployRoot `
+    -Repository $PSScriptRoot -Target (Join-Path $PSScriptRoot 'target') -WhatIf
+""", encoding="utf-8")
+    trusted = str(tmp_path / "trusted")
+    worktree = str(tmp_path / "worktree")
+    env = dict(os.environ, TEST_COMMIT=TIP, TEST_TRUSTED_ROOT=trusted, TEST_WORKTREE_ROOT=worktree)
+    command = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver)]
+
+    def invoke(commit, *args):
+        return subprocess.run([*command, commit, *args], env=env, capture_output=True, timeout=30,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+
+    result = invoke(TIP)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["deploy_root"] == trusted
+    result = invoke(TIP, worktree)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["deploy_root"] == worktree
+    result = invoke(COMMIT)
+    assert result.returncode != 0
+    assert b"Trusted main commit is unavailable" in result.stderr
+    assert not (tmp_path / "target").exists()
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda d: d.update(executable="../x.exe"), "plain file or directory names"),
+    (lambda d: d["runtime"].update(directory="a/b"), "plain file or directory names"),
+    (lambda d: d["runtime"].update(prefix="worker"), "end with a hyphen"),
+    (lambda d: d["acceptance"].update(revision_stage="missing"), "inconsistent"),
+    (lambda d: d["acceptance"]["allowed_unverified"].update(other="x"), "inconsistent"),
+    (lambda d: d["acceptance"]["allowed_unverified"].update(real_extraction="Missing audio"),
+     "cannot be allowed UNVERIFIED"),
+    (lambda d: d.update(schema_version=2), "plain file or directory names"),
+])
+def test_release_layout_refuses_unsafe_or_inconsistent_values(tmp_path, change, message):
+    data = json.loads((ROOT / "gates/deploy-layout.json").read_text(encoding="utf-8"))
+    change(data)
+    path = tmp_path / "deploy-layout.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        gate.load_layout(path)
+
+
+def test_release_layout_matches_the_acceptance_harness():
+    source = (ROOT / "tests/acceptance/run_acceptance.py").read_text(encoding="utf-8")
+    # Stage names are partly built at run time (dpi_<scale>), so only the fixed reason is compared.
+    assert LAYOUT["acceptance"]["allowed_unverified"]["drop"] in source
+    assert f'"{LAYOUT["acceptance"]["revision_stage"]}"' in source

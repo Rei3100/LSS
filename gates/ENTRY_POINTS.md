@@ -7,6 +7,8 @@ GitHub rulesets. A verdict means only that the stated evidence passed these chec
 
 ## Installing the integrated copy
 
+Run the installer from a checkout of the verified main commit that is being installed, not from an older checkout: the installer substitutes the entry-point markers of its own version, and an older one leaves a newer entry point unable to start.
+
 Use PowerShell 7. Preview without elevation or mutation:
 
 ```powershell
@@ -39,7 +41,7 @@ variable. Set
 guard's default. Missing configuration, guard errors and command failures block.
 No denylist content or rejected body is printed.
 
-The installed `lss-gh.cmd` accepts exactly these operations:
+The installed `gated-gh.cmd` (and, until the old permissions are removed, `lss-gh.cmd`, which runs the same script) accepts exactly these operations:
 
 | Operation | Inputs and scope |
 | --- | --- |

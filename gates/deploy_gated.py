@@ -1,4 +1,9 @@
-"""Validate a frozen audio-next candidate before local deployment."""
+"""Validate a frozen product candidate before local deployment.
+
+The product's executable, runtime, models and acceptance stages come from
+`deploy-layout.json` beside this file; the installer copies it with the
+integrated gates.
+"""
 
 import argparse
 from contextlib import contextmanager
@@ -17,21 +22,56 @@ import time
 import tomllib
 
 
-CATALOG = "workers/separation/an_separation/models.toml"
 MANIFEST = "candidate.json"
 RECEIPT = "acceptance.json"
 BUNDLE = "bundle.json"
 BUNDLE_HASH = "bundle.sha256"
 RETAINED_RELEASES = 2
 LAUNCH_WORKER_HASH_MAX_BYTES = 1024 * 1024
-NATIVE_DROP_LIMIT = "CDP cannot generate a native Explorer drop"
-# Required stages emitted by tests/acceptance/run_acceptance.py.
-STAGES = frozenset("""
-    fixtures startup build_version app_logs tester_report volume import drop ime
-    playback zip_playback dpi_1.0 dpi_1.5 views listening now_playing tags
-    extraction real_extraction originals cleanup bundle_identity
-""".split())
+LAYOUT_PATH = "gates/deploy-layout.json"
+UNVERIFIABLE_STAGES = frozenset({"drop"})
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
+
+
+def git_blob_id(contents):
+    return hashlib.sha1(b"blob %d\0" % len(contents) + contents).hexdigest()
+
+
+def load_layout(path=None):
+    """Read the installed gate's release layout; its Git blob ID is kept as layout["blob"].
+
+    Every release the gate selects or launches must have been frozen with this
+    same layout, so the product's names and its required acceptance stages
+    change only by installing the gate from a reviewed main commit.
+    """
+    if path is None:
+        path = Path(__file__).with_name("deploy-layout.json")
+    contents = path.read_bytes()
+    layout = parse_layout(contents)
+    layout["blob"] = git_blob_id(contents)
+    return layout
+
+
+def parse_layout(contents):
+    data = json.loads(contents)
+    names = (data["executable"], data["runtime"]["directory"], data["runtime"]["entry"], data["models"]["directory"])
+    if data.get("schema_version") != 1 or not all(
+            isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) for name in names):
+        raise ValueError("Release layout names must be plain file or directory names")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*-", data["runtime"]["prefix"]):
+        raise ValueError("Release layout runtime prefix must end with a hyphen")
+    stages = data["acceptance"]["stages"]
+    exceptions = data["acceptance"]["allowed_unverified"]
+    if (not stages or not all(isinstance(stage, str) for stage in stages)
+            or data["acceptance"]["revision_stage"] not in stages
+            or not isinstance(exceptions, dict)
+            or not exceptions.keys() <= set(stages)):
+        raise ValueError("Release layout acceptance stages are inconsistent")
+    if not exceptions.keys() <= UNVERIFIABLE_STAGES:
+        raise ValueError("Release layout contains a stage that cannot be allowed UNVERIFIED")
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", data["environment"]["request"]):
+        raise ValueError("Invalid deployment request environment variable")
+    return data
 
 
 def require(condition, message):
@@ -135,8 +175,29 @@ def integrated_commit(repo, commit, trusted_main):
         raise ValueError("Source commit must be an ancestor of the recorded main commit") from error
 
 
-def required_models(repo, commit):
-    catalog = tomllib.loads(git(repo, "show", f"{commit}:{CATALOG}").decode("utf-8"))
+def source_layout_blob(repo, commit):
+    require(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit),
+            "Expected a full source commit")
+    entry = git(repo, "ls-tree", commit, "--", LAYOUT_PATH).decode().rstrip("\n")
+    match = re.fullmatch(r"100(?:644|755) blob ([0-9a-f]{40})\t" + re.escape(LAYOUT_PATH), entry)
+    require(match, "Source commit has no regular deployment layout file")
+    return match[1]
+
+
+def layout_at(repo, blob):
+    layout = parse_layout(git(repo, "cat-file", "blob", blob))
+    layout["blob"] = blob
+    return layout
+
+
+def check_layout_blob(manifest, expected):
+    require(manifest.get("deploy_layout_blob") == expected,
+            "Deployment layout blob differs from the source commit")
+
+
+def required_models(repo, commit, layout):
+    path = layout["models"]["catalog"]
+    catalog = tomllib.loads(git(repo, "show", f"{commit}:{path}").decode("utf-8"))
     result = {}
     for model in catalog["models"].values():
         config = model.get("config")
@@ -157,17 +218,18 @@ def verify_models(root, expected):
     require(tree_hashes(root) == expected, "Model files or SHA-256 differ from the source catalog")
 
 
-def verify_worker(root, sizes=None):
+def verify_worker(root, runtime, sizes=None):
     manifest_file = file_at(root, "manifest.json")
     manifest = load(manifest_file)
     digest = manifest["runtime_sha256"]
     require(re.fullmatch("[0-9a-f]{64}", digest), "Invalid worker runtime identity")
-    name = "worker-" + digest[:12]
+    name = runtime["prefix"] + digest[:12]
     require(root.name == name and manifest["name"] == name, "Worker directory name differs from manifest")
     files = dict(tree_files(root))
     files.pop("manifest.json")
     expected = manifest["sha256"]
-    require("python.exe" in files and files.keys() == expected.keys(),
+    entry = runtime["entry"]
+    require(entry in files and files.keys() == expected.keys(),
             "Worker files or SHA-256 differ from worker manifest")
     if sizes is not None:
         require(files.keys() == sizes.keys(), "Deployment worker inventory differs")
@@ -175,7 +237,7 @@ def verify_worker(root, sizes=None):
         if sizes is not None:
             size = sizes[relative]
             require(path.stat().st_size == size, f"Worker files differ in size: {relative}")
-            if relative != "python.exe" and size > LAUNCH_WORKER_HASH_MAX_BYTES:
+            if relative != entry and size > LAUNCH_WORKER_HASH_MAX_BYTES:
                 continue
         require(sha(path) == expected[relative], "Worker files or SHA-256 differ from worker manifest")
     manifest_hash = sha(manifest_file)
@@ -183,7 +245,7 @@ def verify_worker(root, sizes=None):
 
 
 def bundle(manifest):
-    return {key: manifest[key] for key in ("source_commit", "exe_sha256", "worker", "models")}
+    return {key: manifest[key] for key in ("source_commit", "deploy_layout_blob", "exe_sha256", "worker", "models")}
 
 
 def bundle_id(manifest):
@@ -191,7 +253,7 @@ def bundle_id(manifest):
                                      separators=(",", ":")).encode()).hexdigest()
 
 
-def acceptance_record(root, manifest):
+def acceptance_record(root, manifest, layout):
     data = file_at(root, RECEIPT).read_bytes()
     receipt = json.loads(data)
     require(receipt["bundle_id"] == bundle_id(manifest), "Acceptance bundle differs from the candidate")
@@ -199,33 +261,39 @@ def acceptance_record(root, manifest):
     require(receipt["complete"] is True and type(receipt["exitCode"]) is int and receipt["exitCode"] == 0,
             "Acceptance run failed or did not complete")
     stages = receipt["stages"]
-    require(isinstance(stages, dict) and STAGES <= stages.keys(), "Acceptance stages are missing")
+    acceptance = layout["acceptance"]
+    exceptions = acceptance["allowed_unverified"]
+    require(isinstance(stages, dict) and set(acceptance["stages"]) <= stages.keys(),
+            "Acceptance stages are missing")
     for stage, record in stages.items():
-        # CDP cannot generate Explorer's native drop. Import and playback are required.
-        if stage == "drop" and record["status"] == "UNVERIFIED" and record.get("reason") == NATIVE_DROP_LIMIT:
+        # A stage the product's harness cannot drive (named with its reason in the layout) may stay UNVERIFIED.
+        if (stage in exceptions and record["status"] == "UNVERIFIED"
+                and record.get("reason") == exceptions[stage]):
             continue
         require(record["status"] == "PASS", f"Acceptance stage {stage} is {record['status']}")
-    revision = stages["build_version"]["details"]["revision"]
+    revision = stages[acceptance["revision_stage"]]["details"]["revision"]
     require(re.fullmatch("[0-9a-f]{7,40}", revision)
             and manifest["source_commit"].startswith(revision),
             "Accepted build revision differs from the source commit")
     return {"path": RECEIPT, "result": "PASS", "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def verify_executable_and_worker(root, manifest, worker_sizes=None):
-    exe = file_at(root, "audio-next.exe")
+def verify_executable_and_worker(root, manifest, layout, worker_sizes=None):
+    exe = file_at(root, layout["executable"])
     require(sha(exe) == manifest["exe_sha256"], "Executable SHA-256 differs from candidate record")
     worker = manifest["worker"]
-    require(re.fullmatch(r"worker-[0-9a-f]{12}", worker["name"]), "Invalid worker name")
-    runtime = root_path(root / "runtime" / worker["name"])
-    require(verify_worker(runtime, worker_sizes) == worker,
+    runtime_layout = layout["runtime"]
+    require(re.fullmatch(re.escape(runtime_layout["prefix"]) + "[0-9a-f]{12}", worker["name"]),
+            "Invalid worker name")
+    runtime = root_path(root / runtime_layout["directory"] / worker["name"])
+    require(verify_worker(runtime, runtime_layout, worker_sizes) == worker,
             "Worker manifest SHA-256 differs from candidate record")
     return exe, runtime
 
 
-def verify_artifacts(root, manifest):
-    exe, runtime = verify_executable_and_worker(root, manifest)
-    models = root_path(root / "models")
+def verify_artifacts(root, manifest, layout):
+    exe, runtime = verify_executable_and_worker(root, manifest, layout)
+    models = root_path(root / layout["models"]["directory"])
     verify_models(models, manifest["models"])
     return exe, runtime, models
 
@@ -247,21 +315,25 @@ def read_bundle(release, identity):
     return marker
 
 
-def verify_release(root, identity, source_commit=None, *, full=True):
+def verify_release(root, identity, source_commit=None, *, layout=None, full=True):
+    if layout is None:
+        layout = load_layout()
     return verify_bundle_directory(release_directory(root, identity), identity, source_commit,
-                                   root, full=full)
+                                   root, layout, full=full)
 
 
-def verify_bundle_directory(release, identity, source_commit, root, *, full=True):
+def verify_bundle_directory(release, identity, source_commit, root, layout, *, full=True):
     marker = read_bundle(release, identity)
     require(source_commit is None or marker["source_commit"] == source_commit,
             "Retained release source differs from the protected approval")
+    # A release frozen with another layout is refused, including releases from before the layout was recorded.
+    check_layout_blob(marker, layout["blob"])
     deployment = marker.get("deployment")
     require(full or deployment is not None, "Release needs a verified deployment record before launch")
-    exe, runtime = verify_executable_and_worker(release, marker,
+    exe, runtime = verify_executable_and_worker(release, marker, layout,
                                                 None if full else deployment["worker_sizes"])
-    models = root_path(release / "models")
-    expected = {BUNDLE, exe.name, "runtime", models.name}
+    models = root_path(release / layout["models"]["directory"])
+    expected = {BUNDLE, exe.name, layout["runtime"]["directory"], models.name}
     if deployment is None:
         verify_models(models, marker["models"])
     else:
@@ -298,17 +370,20 @@ def approved(installation, identity):
     return record
 
 
-def preflight(repo, root, deploy_root, installation):
+def preflight(repo, root, deploy_root, installation, layout):
     root = root_path(root)
     require(not root.is_relative_to(repo), "Keep frozen candidates outside the checkout")
     manifest = load(file_at(root, MANIFEST))
     require(type(manifest["schema"]) is int and manifest["schema"] == 2, "Unsupported candidate schema")
     commit = manifest["source_commit"]
     integrated_commit(repo, commit, installed_source(repo, installation))
-    require(manifest["models"] == required_models(repo, commit),
+    check_layout_blob(manifest, source_layout_blob(repo, commit))
+    require(manifest["deploy_layout_blob"] == layout["blob"],
+            "Candidate was frozen with a release layout other than the installed gate's")
+    require(manifest["models"] == required_models(repo, commit, layout),
             "Candidate model list differs from the source catalog")
-    verify_artifacts(root, manifest)
-    receipt = acceptance_record(root, manifest)
+    verify_artifacts(root, manifest, layout)
+    receipt = acceptance_record(root, manifest, layout)
     require(receipt == manifest["acceptance"], "Acceptance receipt differs from candidate record")
     approval = approved(installation, bundle_id(manifest))
     require(approval["source_commit"] == commit
@@ -326,26 +401,26 @@ def current(root):
     return None
 
 
-def verified_current(root, installation):
+def verified_current(root, installation, layout):
     identity = current(root)
     if identity is not None:
         require(re.fullmatch("[0-9a-f]{64}", identity), "Invalid current release identity")
         approval = approved(installation, identity)
-        verify_release(root, identity, approval["source_commit"])
+        verify_release(root, identity, approval["source_commit"], layout=layout)
     return identity
 
 
-def check_previous(root, rollback, installation):
+def check_previous(root, rollback, installation, layout):
     if os.path.lexists(root / "current.txt"):
         file_at(root, "current.txt")
     try:
-        identity = verified_current(root, installation)
+        identity = verified_current(root, installation, layout)
     except ERRORS as error:
         raise ValueError(f"Current release failed verification; use --recover: {error}") from error
     require(rollback == identity, "Rollback must match the currently selected release")
 
 
-def check_recovery(root, installation):
+def check_recovery(root, installation, layout):
     """Return the reason for recovery, or raise if recovery is blocked."""
     # Recovery can replace corrupt contents only at a safe pointer file.
     require(os.path.lexists(root / "current.txt"),
@@ -363,17 +438,17 @@ def check_recovery(root, installation):
         return "current.txt contains an invalid release ID"
     try:
         approval = approved(installation, identity)
-        verify_release(root, identity, approval["source_commit"])
+        verify_release(root, identity, approval["source_commit"], layout=layout)
     except ERRORS:
         return "the current release failed verification"
     raise ValueError("Current release passed verification; use normal deployment")
 
 
-def preserve_verified_release(root, identity):
+def preserve_verified_release(root, identity, layout):
     release = release_directory(root, identity)
     marker = read_bundle(release, identity)
     if "deployment" not in marker:
-        write_deployment_record(release, marker, shared=False, recover=False)
+        write_deployment_record(release, marker, layout, shared=False, recover=False)
 
 
 @contextmanager
@@ -421,14 +496,15 @@ def copy_file(original, target):
         shutil.copyfileobj(incoming, outgoing)
 
 
-def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
+def copy_artifacts(source, staging, manifest, layout, *, store=None, recover=False):
     source = root_path(source)
-    runtime = f"runtime/{manifest['worker']['name']}"
+    runtime = f"{layout['runtime']['directory']}/{manifest['worker']['name']}"
+    models = layout["models"]["directory"]
     worker = load(file_at(source, f"{runtime}/manifest.json"))
-    files = ["audio-next.exe", f"{runtime}/manifest.json",
+    files = [layout["executable"], f"{runtime}/manifest.json",
              *(f"{runtime}/{name}" for name in worker["sha256"])]
     if store is None:
-        files.extend(f"models/{name}" for name in manifest["models"])
+        files.extend(f"{models}/{name}" for name in manifest["models"])
     for name in files:
         original = file_at(source, name)
         target = staging / name
@@ -437,10 +513,10 @@ def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
     if store is None:
         (staging / BUNDLE).write_text(json.dumps(bundle(manifest)), encoding="utf-8")
         return
-    verify_executable_and_worker(staging, manifest)
+    verify_executable_and_worker(staging, manifest, layout)
     verified = set()
     for name, digest in manifest["models"].items():
-        original = file_at(source, f"models/{name}")
+        original = file_at(source, f"{models}/{name}")
         asset = store / digest
         if digest not in verified:
             if os.path.lexists(asset):
@@ -456,23 +532,24 @@ def copy_artifacts(source, staging, manifest, *, store=None, recover=False):
                 (pending / digest).replace(asset)
                 pending.rmdir()
             verified.add(digest)
-        target = staging / "models" / name
+        target = staging / models / name
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.link(asset, target)
         except OSError as error:
             raise ValueError(f"Deployment storage must support model hard links: {error}") from error
-    write_deployment_record(staging, manifest, shared=True, recover=recover)
+    write_deployment_record(staging, manifest, layout, shared=True, recover=recover)
 
 
-def write_deployment_record(release, manifest, *, shared, recover):
+def write_deployment_record(release, manifest, layout, *, shared, recover):
     marker = bundle(manifest)
-    runtime = root_path(release / "runtime" / manifest["worker"]["name"])
+    runtime = root_path(release / layout["runtime"]["directory"] / manifest["worker"]["name"])
+    models = layout["models"]["directory"]
     marker["deployment"] = {
         "shared_models": shared,
         "recovery": recover,
         "model_sizes": {
-            name: file_at(release, f"models/{name}", shared=shared).stat().st_size
+            name: file_at(release, f"{models}/{name}", shared=shared).stat().st_size
             for name in manifest["models"]
         },
         "worker_sizes": {
@@ -618,34 +695,34 @@ def replace_release(staging, final):
     return saved
 
 
-def deploy(source, root, manifest, installation, *, recover=False):
+def deploy(source, root, manifest, installation, layout, *, recover=False):
     identity = bundle_id(manifest)
     with deployment_lock(root):
         warnings = clean_pending(root)
         warning = None
         if recover:
-            warning = f"Retention skipped: {check_recovery(root, installation)}"
+            warning = f"Retention skipped: {check_recovery(root, installation, layout)}"
         else:
             previous = manifest["rollback_version"]
-            check_previous(root, previous, installation)
+            check_previous(root, previous, installation, layout)
             if previous is not None:
-                preserve_verified_release(root, previous)
+                preserve_verified_release(root, previous, layout)
         releases = root / "releases"
         releases.mkdir(exist_ok=True)
         root_path(releases)
         final = releases / identity
         saved = None
         if os.path.lexists(final) and not recover:
-            verify_release(root, identity, manifest["source_commit"])
-            preserve_verified_release(root, identity)
+            verify_release(root, identity, manifest["source_commit"], layout=layout)
+            preserve_verified_release(root, identity, layout)
         else:
             store = root / "models"
             store.mkdir(exist_ok=True)
             store = root_path(store)
             staging = Path(tempfile.mkdtemp(prefix=".pending-", dir=releases))
-            copy_artifacts(source, staging, manifest, store=store, recover=recover)
+            copy_artifacts(source, staging, manifest, layout, store=store, recover=recover)
             # The store bytes were already hashed before the links were made.
-            verify_bundle_directory(staging, identity, manifest["source_commit"], root, full=False)
+            verify_bundle_directory(staging, identity, manifest["source_commit"], root, layout, full=False)
             saved = replace_release(staging, final)
         try:
             switch(root, identity)
@@ -660,17 +737,19 @@ def deploy(source, root, manifest, installation, *, recover=False):
         return "\n".join(dict.fromkeys(warnings)) or None
 
 
-def check_rollback(root, identity, installation):
+def check_rollback(root, identity, installation, layout):
+    repo = root_path(installation["repository_git_dir"])
     previous = current(root)
     for retained in dict.fromkeys((identity, previous)):
         if retained is not None:
             approval = approved(installation, retained)
-            verify_release(root, retained, approval["source_commit"])
+            commit = approval["source_commit"]
+            check_layout_blob(read_bundle(release_directory(root, retained), retained), source_layout_blob(repo, commit))
+            verify_release(root, retained, commit, layout=layout)
     return previous
 
 
 def main(argv=None):
-    request = os.environ.pop("AN_DEPLOY_REQUEST", None)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--repo", type=Path)
     actions = parser.add_mutually_exclusive_group(required=True)
@@ -683,6 +762,9 @@ def main(argv=None):
     parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     result = {"result": "BLOCK"}
     try:
+        home = root_path(Path(__file__).absolute().parent)
+        layout = load_layout(file_at(home, "deploy-layout.json"))
+        request = os.environ.pop(layout["environment"]["request"], None)
         if request is not None and argv is None and sys.argv[1:] == ["--installed"]:
             arguments = json.loads(request)
             require(isinstance(arguments, list) and all(isinstance(arg, str) for arg in arguments),
@@ -692,7 +774,6 @@ def main(argv=None):
         require(args.installed, "Run the installed deployment gate")
         require(args.launch or not args.diagnostic, "Use --diagnostic with --launch")
         require(args.candidate is not None or not args.recover, "Use --recover with --candidate")
-        home = root_path(Path(__file__).absolute().parent)
         installation = load(file_at(home, "gates-manifest.json"))
         require(installation["schema_version"] == 2, "Install the current deployment gate")
         root = root_path(installation["deploy_root"])
@@ -700,33 +781,33 @@ def main(argv=None):
             with deployment_lock(root, wait=2):
                 identity = current(root)
                 approval = approved(installation, identity)
-                exe = verify_release(root, identity, approval["source_commit"], full=False)
+                exe = verify_release(root, identity, approval["source_commit"], layout=layout, full=False)
                 result["bundle_id"] = identity
                 if not args.check_only:
                     launch_verified(exe, args.diagnostic)
         elif args.rollback is not None:
             if args.check_only:
-                check_rollback(root, args.rollback, installation)
+                check_rollback(root, args.rollback, installation, layout)
             else:
                 with deployment_lock(root):
-                    previous = check_rollback(root, args.rollback, installation)
+                    previous = check_rollback(root, args.rollback, installation, layout)
                     for identity in dict.fromkeys((args.rollback, previous)):
                         if identity is not None:
-                            preserve_verified_release(root, identity)
+                            preserve_verified_release(root, identity, layout)
                     switch(root, args.rollback)
                     warning = finish_retention(root, args.rollback, previous)
                     if warning:
                         result["retention_warning"] = warning
         else:
             require(args.repo is not None, "Supply the candidate's repository")
-            manifest = preflight(root_path(args.repo), args.candidate, root, installation)
+            manifest = preflight(root_path(args.repo), args.candidate, root, installation, layout)
             if args.check_only:
                 if args.recover:
-                    check_recovery(root, installation)
+                    check_recovery(root, installation, layout)
                 else:
-                    check_previous(root, manifest["rollback_version"], installation)
+                    check_previous(root, manifest["rollback_version"], installation, layout)
             else:
-                warning = deploy(args.candidate, root, manifest, installation, recover=args.recover)
+                warning = deploy(args.candidate, root, manifest, installation, layout, recover=args.recover)
                 result["deployment"] = "RECOVERED" if args.recover else "INSTALLED"
                 if warning:
                     result["retention_warning"] = warning

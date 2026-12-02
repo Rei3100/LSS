@@ -15,6 +15,11 @@ if (-not $gateHome -and $env:LSS_PRIVATE_ROOT) { $gateHome = Join-Path $env:LSS_
 if (-not $gateHome) { throw 'Set LSS_DEPLOY_GATE_HOME to locate the installed deployment gate.' }
 $gate = Join-Path $gateHome 'deploy-gated.cmd'
 if (-not (Test-Path -LiteralPath $gate -PathType Leaf)) { throw 'Install the protected deployment gate first.' }
+$layoutPath = Join-Path $gateHome 'deploy-layout.json'
+$requestVariable = (Get-Content -Raw -LiteralPath $layoutPath -Encoding UTF8 | ConvertFrom-Json).environment.request
+if ($requestVariable -isnot [string] -or $requestVariable -cnotmatch '^[A-Z][A-Z0-9_]*$') {
+    throw 'Invalid deployment request environment variable in the installed layout.'
+}
 $arguments = @(switch ($PSCmdlet.ParameterSetName) {
     'Rollback' { @('--rollback', $Rollback) }
     'Launch' { '--launch'; if ($Diagnostic) { '--diagnostic' } }
@@ -26,11 +31,12 @@ $arguments = @(switch ($PSCmdlet.ParameterSetName) {
 })
 if ($CheckOnly) { $arguments += '--check-only' }
 # Pass data through the environment, without cmd.exe interpreting paths as command text.
-$env:AN_DEPLOY_REQUEST = ConvertTo-Json -Compress -InputObject @($arguments)
+$previousRequest = [Environment]::GetEnvironmentVariable($requestVariable)
+[Environment]::SetEnvironmentVariable($requestVariable, (ConvertTo-Json -Compress -InputObject @($arguments)))
 try {
     & $gate
     $status = $LASTEXITCODE
 } finally {
-    Remove-Item Env:AN_DEPLOY_REQUEST
+    [Environment]::SetEnvironmentVariable($requestVariable, $previousRequest)
 }
 exit $status
