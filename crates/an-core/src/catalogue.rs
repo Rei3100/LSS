@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/004_extraction.sql"),
     include_str!("../migrations/005_listening.sql"),
     include_str!("../migrations/006_source_groups.sql"),
+    include_str!("../migrations/007_extraction_sources.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +87,7 @@ pub struct SearchHit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackDetails {
     pub hit: SearchHit,
+    pub extraction_only: bool,
     pub codec: String,
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
@@ -119,7 +121,7 @@ const TRACK_COLUMNS: &str = "t.id, f.id, f.path, f.archive_entry, f.archive_inde
          THEN (SELECT value FROM track_tag_override WHERE track_id=t.id AND field='album' ORDER BY value_index LIMIT 1)
          ELSE coalesce((SELECT value FROM observed_tag WHERE content_id=t.content_id AND field='album' ORDER BY value_index LIMIT 1), t.album) END";
 const DETAIL_COLUMNS: &str = "c.codec, c.sample_rate, c.channels, c.bit_depth,
-    c.duration_samples, f.size, t.recording_id, t.release_id";
+    c.duration_samples, f.size, t.recording_id, t.release_id, c.extraction_only";
 const TRACK_FROM: &str = "FROM track t JOIN content c ON c.id = t.content_id
     JOIN location f ON f.id = (SELECT id FROM location WHERE content_id = c.id ORDER BY missing, id LIMIT 1)";
 
@@ -167,7 +169,21 @@ impl Catalogue {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
-        let mut candidates = scan_paths(paths, progress);
+        self.scan_with_video_probe(paths, progress, crate::extraction::video_probe(self))
+    }
+
+    /// Scans with a caller-supplied, read-only probe for video files rejected by Symphonia.
+    pub fn scan_with_video_probe<I, P>(
+        &self,
+        paths: I,
+        progress: impl FnMut(usize),
+        video_probe: impl FnMut(&Path) -> Result<crate::AudioInfo, String>,
+    ) -> Result<Vec<Candidate>, CatalogueError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut candidates = scan_paths(paths, progress, video_probe);
         let mut classify = self.conn.prepare_cached(
             "SELECT c.id,
                     l.id, coalesce(l.missing = 0 AND l.mtime = ?6 AND l.size = ?7, 0),
@@ -265,10 +281,10 @@ impl Catalogue {
         for file in prepared {
             let hash = file.hash.as_bytes().as_slice();
             let new_content: Option<i64> = tx.prepare_cached(
-                "INSERT INTO content (content_hash, codec, sample_rate, channels, bit_depth, duration_samples)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(content_hash) DO NOTHING RETURNING id",
+                "INSERT INTO content (content_hash, codec, sample_rate, channels, bit_depth, duration_samples, extraction_only)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(content_hash) DO NOTHING RETURNING id",
             )?.query_row(params![hash, file.audio.codec, file.audio.sample_rate, file.audio.channels,
-                file.audio.bit_depth, file.duration_samples], |row| row.get(0)).optional()?;
+                file.audio.bit_depth, file.duration_samples, file.candidate.extraction_only], |row| row.get(0)).optional()?;
             let content_id = match new_content {
                 Some(id) => id,
                 None => tx
@@ -461,7 +477,7 @@ impl Catalogue {
         let tracks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut playable = Vec::new();
         for mut track in tracks {
-            if self.select_location(&mut track)? {
+            if self.select_playback_location(&mut track, None)? {
                 playable.push(track);
             }
         }
@@ -472,11 +488,32 @@ impl Catalogue {
         let Some(mut track) = self.track_details(track_id)? else {
             return Ok(None);
         };
-        Ok(self.select_location(&mut track)?.then_some(track))
+        Ok(self
+            .select_playback_location(&mut track, None)?
+            .then_some(track))
     }
 
-    fn select_location(&self, track: &mut TrackDetails) -> Result<bool, CatalogueError> {
-        self.select_location_from(track, None)
+    pub(crate) fn extraction_track(
+        &self,
+        track_id: i64,
+    ) -> Result<Option<TrackDetails>, CatalogueError> {
+        let Some(mut track) = self.track_details(track_id)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .select_location_from(&mut track, None)?
+            .then_some(track))
+    }
+
+    fn select_playback_location(
+        &self,
+        track: &mut TrackDetails,
+        location_id: Option<i64>,
+    ) -> Result<bool, CatalogueError> {
+        if track.extraction_only {
+            return Ok(false);
+        }
+        self.select_location_from(track, location_id)
     }
 
     fn select_location_from(
@@ -744,6 +781,7 @@ fn track_details(row: &Row<'_>) -> rusqlite::Result<TrackDetails> {
         size: row.get::<_, i64>(13)? as u64,
         recording_id: row.get(14)?,
         release_id: row.get(15)?,
+        extraction_only: row.get(16)?,
     })
 }
 

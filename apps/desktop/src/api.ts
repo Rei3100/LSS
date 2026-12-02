@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 
 export interface TrackRow {
   id: number
+  extractionOnly: boolean
   title: string
   artist: string | null
   album: string | null
