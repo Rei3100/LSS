@@ -2,7 +2,9 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-use an_core::{Candidate, Catalogue, CatalogueError, Classification, Registration, Source};
+use an_core::{
+    Candidate, Catalogue, CatalogueError, Classification, LibraryView, Registration, Source,
+};
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
 use rusqlite::Connection;
@@ -92,7 +94,7 @@ fn creates_and_reopens_the_versioned_wal_catalogue() {
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert_eq!(mode, "wal");
     for table in [
         "work",
@@ -109,6 +111,8 @@ fn creates_and_reopens_the_versioned_wal_catalogue() {
         "history",
         "listening",
         "preference",
+        "source_group",
+        "source_group_location",
         "track_fts",
     ] {
         let exists: bool = conn
@@ -121,10 +125,10 @@ fn creates_and_reopens_the_versioned_wal_catalogue() {
         assert!(exists, "missing {table}");
     }
     Catalogue::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 6).unwrap();
+    conn.pragma_update(None, "user_version", 7).unwrap();
     assert!(matches!(
         Catalogue::open(path),
-        Err(CatalogueError::UnsupportedSchema(6))
+        Err(CatalogueError::UnsupportedSchema(7))
     ));
 }
 
@@ -139,8 +143,8 @@ fn migration_indexes_existing_tracks() {
             .unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
-             INSERT INTO file (id, path, name, size, mtime, content_hash, codec)
-             VALUES (7, X'', 'test.wav', 0, 0, zeroblob(32), 'pcm_s16le');
+             INSERT INTO file (id, path, name, size, mtime, content_hash, codec, archive_entry, archive_index)
+             VALUES (7, X'', 'test.wav', 0, 0, zeroblob(32), 'pcm_s16le', 'Album/Disc 1/test.wav', 3);
              INSERT INTO track (id, file_id, title, title_normalized, artist_normalized, album_normalized)
              VALUES (9, 7, '日本語', '日本語', '', '');
              INSERT INTO region VALUES (10, 7, 0, 1, 'cue', NULL);
@@ -164,6 +168,15 @@ fn migration_indexes_existing_tracks() {
             assert_eq!(hits[0].file_id, 7);
             assert_eq!(hits[0].title, "日本語");
         }
+        let groups = catalogue.source_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].is_archive);
+        let page = catalogue
+            .source_group_tracks(groups[0].id, "", 1, 0)
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].track.hit.file_id, 7);
+        assert_eq!(page.rows[0].sub_folder.as_deref(), Some("Album/Disc 1"));
         let conn = Connection::open(&path).unwrap();
         assert!(
             !conn
@@ -191,6 +204,164 @@ fn migration_indexes_existing_tracks() {
             .unwrap();
         assert_eq!(history, 9);
     }
+}
+
+#[test]
+fn folder_group_survives_registration_and_reopen() {
+    let temp = tempdir().unwrap();
+    let database = temp.path().join("catalogue.sqlite");
+    let root = temp.path().join("Music");
+    let nested = root.join("Disc 1/first.wav");
+    let top = root.join("last.wav");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, wav(220.0)).unwrap();
+    fs::write(&top, wav(440.0)).unwrap();
+
+    let mut catalogue = Catalogue::open(&database).unwrap();
+    let file_scan = catalogue.scan([&nested]).unwrap();
+    catalogue.register(&file_scan).unwrap();
+    assert!(catalogue.source_groups().unwrap().is_empty());
+    let folder_scan = catalogue.scan([&nested, &root]).unwrap();
+    assert_eq!(folder_scan.len(), 2);
+    assert!(folder_scan[0].adds_source_membership());
+    let results = catalogue.register(&folder_scan).unwrap();
+    assert!(matches!(
+        results[0],
+        Registration::SourceMembershipAdded { .. }
+    ));
+    assert!(
+        catalogue
+            .register(&folder_scan)
+            .unwrap()
+            .iter()
+            .all(|result| matches!(result, Registration::AlreadyPresent { .. }))
+    );
+    drop(catalogue);
+
+    let catalogue = Catalogue::open(database).unwrap();
+    let groups = catalogue.source_groups().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].path, root);
+    assert!(!groups[0].is_archive);
+    let group = catalogue
+        .source_group_tracks(groups[0].id, "", 10, 0)
+        .unwrap();
+    assert_eq!(group.total, 2);
+    assert_eq!(group.rows[0].track.hit.source, Source::File(nested.clone()));
+    assert_eq!(group.rows[1].track.hit.source, Source::File(top.clone()));
+    assert_eq!(fs::read(nested).unwrap(), wav(220.0));
+    assert_eq!(fs::read(top).unwrap(), wav(440.0));
+}
+
+#[test]
+fn untagged_multidisc_zip_keeps_source_groups() {
+    let temp = tempdir().unwrap();
+    let first = temp.path().join("first.zip");
+    let second = temp.path().join("second.zip");
+    let mut zip = ZipWriter::new(File::create(&first).unwrap());
+    let untagged = wav(220.0);
+    for (entry, bytes) in [
+        ("Album/Disc 2/song.wav", untagged.clone()),
+        ("Album/Disc 1/song.wav", untagged),
+        (
+            "Album/Disc 1/a.flac",
+            tagged_flac(330.0, &["ALBUM=Album", "DISCNUMBER=2", "TRACKNUMBER=1"]),
+        ),
+        (
+            "Album/Disc 1/b.flac",
+            tagged_flac(440.0, &["ALBUM=Album", "DISCNUMBER=1", "TRACKNUMBER=10/12"]),
+        ),
+        (
+            "Album/Disc 1/z.flac",
+            tagged_flac(550.0, &["ALBUM=Album", "DISCNUMBER=1", "TRACKNUMBER=2/12"]),
+        ),
+    ] {
+        zip.start_file(entry, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    fs::copy(&first, &second).unwrap();
+    let database = temp.path().join("catalogue.sqlite");
+    let mut catalogue = Catalogue::open(&database).unwrap();
+    let candidates = catalogue.scan([&first, &second]).unwrap();
+    catalogue.register(&candidates).unwrap();
+    drop(catalogue);
+
+    let catalogue = Catalogue::open(database).unwrap();
+    let groups = catalogue.source_groups().unwrap();
+    assert_eq!(groups.len(), 2);
+    let mut members = Vec::new();
+    for (group, archive) in groups.iter().zip([first, second]) {
+        assert!(group.is_archive);
+        assert_eq!(group.path, archive);
+        let page = catalogue.source_group_tracks(group.id, "", 10, 0).unwrap();
+        assert_eq!(page.total, 5);
+        for (row, (sub_folder, name, index)) in page.rows.iter().zip([
+            ("Album/Disc 1", "z.flac", 4),
+            ("Album/Disc 1", "b.flac", 3),
+            ("Album/Disc 1", "song.wav", 1),
+            ("Album/Disc 1", "a.flac", 2),
+            ("Album/Disc 2", "song.wav", 0),
+        ]) {
+            assert_eq!(row.sub_folder.as_deref(), Some(sub_folder));
+            assert_eq!(
+                row.track.hit.source,
+                Source::ZipEntry {
+                    archive: archive.clone(),
+                    index,
+                    entry: format!("{sub_folder}/{name}"),
+                }
+            );
+        }
+        let disc_one = &page.rows[2].track.hit;
+        let disc_two = &page.rows[4].track.hit;
+        assert_eq!(disc_one.album, None);
+        assert_eq!(disc_two.album, None);
+        assert_eq!(disc_one.track_id, disc_two.track_id);
+        assert_ne!(disc_one.file_id, disc_two.file_id);
+        let queue = catalogue
+            .library_view_queue_from(
+                &LibraryView::Source { group_id: group.id },
+                "",
+                disc_two.track_id,
+                Some(disc_two.file_id),
+            )
+            .unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(&queue[0].hit, disc_two);
+        members.push(disc_one.file_id);
+    }
+    assert_ne!(members[0], members[1]);
+}
+
+#[test]
+fn saved_region_rejects_the_first_frame_past_decoded_eof() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("catalogue.sqlite");
+    let path = temp.path().join("source.wav");
+    fs::write(&path, wav(440.0)).unwrap();
+    let mut catalogue = Catalogue::open(&db).unwrap();
+    let candidates = catalogue.scan([path]).unwrap();
+    let Registration::Registered { track_id, .. } = catalogue.register(&candidates).unwrap()[0]
+    else {
+        panic!("source was not registered");
+    };
+
+    // Container metadata can count frames which the playback decoder trims.
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE content SET duration_samples = duration_samples + 1",
+            [],
+        )
+        .unwrap();
+    let end = u64::from(SAMPLES);
+    let valid = catalogue.save_region(track_id, end - 1, end).unwrap();
+    assert!(matches!(
+        catalogue.save_region(track_id, end - 1, end + 1),
+        Err(CatalogueError::InvalidRegion)
+    ));
+    assert_eq!(catalogue.list_regions(track_id).unwrap(), [valid]);
 }
 
 #[test]
@@ -577,6 +748,103 @@ fn checkerboard_bmp() -> Vec<u8> {
         }
     }
     bmp
+}
+
+#[test]
+fn zip_member_errors_keep_readable_siblings_registrable() {
+    let temp = tempdir().unwrap();
+    let zipped = temp.path().join("music.zip");
+    let cover = checkerboard_bmp();
+    let mut archive = ZipWriter::new(File::create(&zipped).unwrap());
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, data) in [
+        ("Album/broken.wav", b"not audio".as_slice()),
+        ("Album/cover.bmp", cover.as_slice()),
+        ("Album/good.wav", wav(440.0).as_slice()),
+    ] {
+        archive.start_file(name, options).unwrap();
+        archive.write_all(data).unwrap();
+    }
+    drop(archive.finish().unwrap());
+
+    // Change the stored cover payload without updating its ZIP checksum.
+    let mut bytes = fs::read(&zipped).unwrap();
+    let offset = bytes
+        .windows(cover.len())
+        .position(|bytes| bytes == cover)
+        .unwrap();
+    bytes[offset] ^= 1;
+    fs::write(&zipped, bytes).unwrap();
+
+    let mut catalogue = Catalogue::open(temp.path().join("catalogue.sqlite")).unwrap();
+    let candidates = catalogue.scan([&zipped]).unwrap();
+    assert_eq!(candidates.len(), 3);
+    for (index, name) in ["broken.wav", "cover.bmp"].into_iter().enumerate() {
+        let candidate = candidate_named(&candidates, name, true);
+        assert_eq!(
+            candidate.source(),
+            &Source::ZipEntry {
+                archive: zipped.clone(),
+                index,
+                entry: format!("Album/{name}"),
+            }
+        );
+        assert!(matches!(
+            candidate.classification(),
+            Classification::Unreadable { reason } if !reason.trim().is_empty()
+        ));
+    }
+    let good = candidate_named(&candidates, "good.wav", true);
+    assert!(matches!(
+        catalogue.register([good]).unwrap().as_slice(),
+        [Registration::Registered { .. }]
+    ));
+}
+
+#[test]
+fn zip_cover_inherits_from_album_folder() {
+    let temp = tempdir().unwrap();
+    let zipped = temp.path().join("music.zip");
+    let cover = checkerboard_bmp();
+    let mut archive = ZipWriter::new(File::create(&zipped).unwrap());
+    for (name, data) in [
+        ("Album/Disc 1/first.wav", wav(440.0).as_slice()),
+        ("Album/Disc 2/second.wav", wav(880.0).as_slice()),
+        ("Album/cover.bmp", cover.as_slice()),
+        ("Album/Disc 1/cover.bmp", cover.as_slice()),
+    ] {
+        archive
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(data).unwrap();
+    }
+    drop(archive.finish().unwrap());
+
+    let mut catalogue = Catalogue::open(temp.path().join("catalogue.sqlite")).unwrap();
+    let candidates = catalogue.scan([&zipped]).unwrap();
+    assert_eq!(candidates.len(), 2);
+    for (name, entry, index) in [
+        ("first.wav", "Album/Disc 1/cover.bmp", 3),
+        ("second.wav", "Album/cover.bmp", 2),
+    ] {
+        let candidate = candidate_named(&candidates, name, true);
+        let [Registration::Registered { file_id, .. }] =
+            catalogue.register([candidate]).unwrap()[..]
+        else {
+            panic!("expected {name} to register");
+        };
+        assert_eq!(
+            catalogue.registered_artwork(file_id).unwrap(),
+            vec![(
+                0,
+                Some(Source::ZipEntry {
+                    archive: zipped.clone(),
+                    index,
+                    entry: entry.into(),
+                }),
+            )]
+        );
+    }
 }
 
 fn wave_with_id3(title: &[u8], cover: &[u8]) -> Vec<u8> {

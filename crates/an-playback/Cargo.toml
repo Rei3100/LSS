@@ -7,7 +7,6 @@ license = "MIT"
 [dependencies]
 an-core = { path = "../an-core" }
 rtrb = "0.3"
-symphonia = { version = "0.5.5", features = ["all"] }
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]

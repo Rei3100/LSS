@@ -99,7 +99,7 @@ export function App() {
     let current = true
     if (selectedId !== undefined) {
       void desktop.details(selectedId).then(row => {
-        if (current && row) select(track => track?.id === selectedId ? row : track)
+        if (current && row) select(track => track?.id === selectedId ? { ...row, sourceLocation: track.sourceLocation } : track)
       }).catch(() => {})
     }
     return () => { current = false }
@@ -250,11 +250,11 @@ export function App() {
   }
 
   function play(track: TrackRow) {
-    runPlayer(() => desktop.play(track.id, query, view))
+    runPlayer(() => desktop.play(track.id, query, view, track.sourceLocation?.fileId))
   }
 
   function changeSection(next: ViewSection) {
-    if (next === section && view?.kind !== 'album' && view?.kind !== 'artist') return
+    if (next === section && view?.kind !== 'album' && view?.kind !== 'artist' && view?.kind !== 'source') return
     setSection(next)
     setView(next === 'recent' || next === 'frequent' ? { kind: next } : null)
     select(null)

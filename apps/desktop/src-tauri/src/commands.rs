@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use an_core::{Candidate, Catalogue, Classification, Registration, Source, TrackDetails};
+use an_core::{
+    Candidate, Catalogue, Classification, Registration, SavedRegion, Source, TrackDetails,
+};
 use serde::Serialize;
 use tauri::{Emitter, Runtime, State, WebviewWindow};
 
@@ -128,13 +130,15 @@ impl Desktop {
                 .into_iter()
                 .map(|candidate| {
                     let row = ImportCandidate::new(id, &candidate);
-                    if matches!(
-                        candidate.classification(),
-                        Classification::New
-                            | Classification::AdditionalLocation { .. }
-                            | Classification::LocationNeedsRefresh { .. }
-                            | Classification::SameNameDifferentContent
-                    ) {
+                    if candidate.adds_source_membership()
+                        || matches!(
+                            candidate.classification(),
+                            Classification::New
+                                | Classification::AdditionalLocation { .. }
+                                | Classification::LocationNeedsRefresh { .. }
+                                | Classification::SameNameDifferentContent
+                        )
+                    {
                         imports.candidates.insert(id, candidate);
                     }
                     id += 1;
@@ -230,6 +234,7 @@ pub struct Details {
     archive_entry: Option<String>,
     size: u64,
     channels: Option<u32>,
+    duration_samples: Option<u64>,
 }
 
 impl From<&TrackDetails> for Details {
@@ -247,6 +252,7 @@ impl From<&TrackDetails> for Details {
             },
             size: track.size,
             channels: track.channels,
+            duration_samples: track.duration_samples,
         }
     }
 }
@@ -285,6 +291,9 @@ impl ImportCandidate {
     fn new(id: u32, candidate: &Candidate) -> Self {
         let (classification, reason) = match candidate.classification() {
             Classification::New => ("new", None),
+            Classification::Identical { .. } if candidate.adds_source_membership() => {
+                ("new", Some("取り込み元に追加できます".into()))
+            }
             Classification::Identical { .. } => ("identical", None),
             Classification::AdditionalLocation { .. } => {
                 ("new", Some("既にある曲の別の場所".into()))
@@ -442,6 +451,52 @@ fn playable(catalogue: &Catalogue, track_id: i64) -> CommandResult<TrackDetails>
 }
 
 #[tauri::command]
+pub async fn save_region(
+    state: State<'_, Arc<Desktop>>,
+    track_id: i64,
+    start_sample: u64,
+    end_sample: u64,
+) -> CommandResult<SavedRegion> {
+    blocking(state, move |desktop| {
+        desktop
+            .catalogue()?
+            .save_region(track_id, start_sample, end_sample)
+            .map_err(message)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_regions(
+    state: State<'_, Arc<Desktop>>,
+    track_id: i64,
+) -> CommandResult<Vec<SavedRegion>> {
+    blocking(state, move |desktop| {
+        desktop.catalogue()?.list_regions(track_id).map_err(message)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn play_region(
+    state: State<'_, Arc<Desktop>>,
+    track_id: i64,
+    region_id: i64,
+) -> CommandResult<()> {
+    blocking(state, move |desktop| {
+        let catalogue = desktop.catalogue()?;
+        let region = catalogue
+            .saved_region(track_id, region_id)
+            .map_err(message)?
+            .ok_or_else(|| format!("Region {region_id} is unavailable for track {track_id}"))?;
+        desktop
+            .player
+            .play_region(&playable(&catalogue, track_id)?, region)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn play_track(state: State<'_, Arc<Desktop>>, track_id: i64) -> CommandResult<()> {
     blocking(state, move |desktop| {
         desktop
@@ -480,18 +535,18 @@ pub async fn play_view(
     track_id: i64,
     query: String,
     view: Option<an_core::LibraryView>,
+    location_id: Option<i64>,
 ) -> CommandResult<()> {
     blocking(state, move |desktop| {
         let catalogue = desktop.catalogue()?;
         let tracks = match view {
-            Some(view) => catalogue.library_view_queue(&view, &query, track_id),
+            Some(view) => catalogue.library_view_queue_from(&view, &query, track_id, location_id),
             None => catalogue.playback_queue(&query, track_id),
         }
         .map_err(message)?;
-        if tracks
-            .first()
-            .is_none_or(|track| track.hit.track_id != track_id)
-        {
+        if tracks.first().is_none_or(|track| {
+            track.hit.track_id != track_id || location_id.is_some_and(|id| track.hit.file_id != id)
+        }) {
             return Err(format!("Track {track_id} is no longer in this view"));
         }
         desktop.player.play_queue(&tracks)
@@ -569,6 +624,9 @@ pub fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R
         get_track_details,
         scan_paths,
         register_candidates,
+        save_region,
+        list_regions,
+        play_region,
         play_track,
         pause_player,
         seek_player,
@@ -584,6 +642,8 @@ pub fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R
         queue_preview,
         views::library_view_page,
         views::library_groups,
+        views::list_source_groups,
+        views::source_group_tracks,
         views::listening_history,
         views::cover_thumbnail,
         views::upcoming_page,

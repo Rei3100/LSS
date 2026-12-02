@@ -15,12 +15,20 @@ use crate::import::{Candidate, Classification, PictureSource, Source, SourceStam
 mod tags;
 pub use tags::{TAG_FIELDS, TagChange, TagSnapshot};
 
+#[path = "catalogue_source_groups.rs"]
+mod source_groups;
+pub use source_groups::*;
+#[path = "catalogue_regions.rs"]
+mod regions;
+pub use regions::SavedRegion;
+
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_catalogue.sql"),
     include_str!("../migrations/002_search.sql"),
     include_str!("../migrations/003_content_locations.sql"),
     include_str!("../migrations/004_extraction.sql"),
     include_str!("../migrations/005_listening.sql"),
+    include_str!("../migrations/006_source_groups.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +37,12 @@ pub enum CatalogueError {
     InvalidTagField(String),
     #[error("the tag corrections changed since this preview")]
     TagConflict,
+    #[error("the sample range must be nonempty and within a track with known audio bounds")]
+    InvalidRegion,
+    #[error("no readable audio location for track {0}")]
+    RegionSourceUnavailable(i64),
+    #[error(transparent)]
+    RegionDecode(#[from] crate::NativeAudioError),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error("catalogue migration would leave invalid foreign keys")]
@@ -56,6 +70,7 @@ pub enum Registration {
     Registered { file_id: i64, track_id: i64 },
     AlreadyPresent { file_id: i64 },
     LocationAdded { file_id: i64, content_id: i64 },
+    SourceMembershipAdded { file_id: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +208,10 @@ impl Catalogue {
                     _ if same_name => Classification::SameNameDifferentContent,
                     _ => Classification::New,
                 };
+                if let Classification::Identical { file_id } = candidate.classification {
+                    candidate.adds_source_membership =
+                        source_groups::has_new_membership(&self.conn, candidate, file_id)?;
+                }
             }
         }
         Ok(candidates)
@@ -298,12 +317,14 @@ impl Catalogue {
                 None
             };
             store_observations(&tx, file.candidate, content_id, file_id, track_id)?;
+            let membership_added = source_groups::store_memberships(&tx, file.candidate, file_id)?;
             results.push(match (track_id, new_location) {
                 (Some(track_id), _) => Registration::Registered { file_id, track_id },
                 (None, Some(_)) => Registration::LocationAdded {
                     file_id,
                     content_id,
                 },
+                (None, None) if membership_added => Registration::SourceMembershipAdded { file_id },
                 (None, None) => Registration::AlreadyPresent { file_id },
             });
         }
@@ -455,13 +476,21 @@ impl Catalogue {
     }
 
     fn select_location(&self, track: &mut TrackDetails) -> Result<bool, CatalogueError> {
+        self.select_location_from(track, None)
+    }
+
+    fn select_location_from(
+        &self,
+        track: &mut TrackDetails,
+        location_id: Option<i64>,
+    ) -> Result<bool, CatalogueError> {
         let mut statement = self.conn.prepare_cached(
             "SELECT l.id, l.path, l.archive_entry, l.archive_index, l.size, l.mtime
              FROM track t JOIN location l ON l.content_id = t.content_id
-             WHERE t.id = ?1 AND l.missing = 0 ORDER BY l.id",
+             WHERE t.id = ?1 AND l.missing = 0 AND (?2 IS NULL OR l.id = ?2) ORDER BY l.id",
         )?;
         let locations = statement
-            .query_map([track.hit.track_id], |row| {
+            .query_map(params![track.hit.track_id, location_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     source_from_row(row, 1)?,

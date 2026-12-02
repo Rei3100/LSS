@@ -164,6 +164,47 @@ fn commands_page_and_search_a_temporary_catalogue() {
 }
 
 #[test]
+fn source_group_commands_use_the_selected_root_and_registered_locations() {
+    let fixture = Fixture::new(NoopPlayer);
+    let nested = fixture.wav("music/disc/first.wav", 1);
+    let root = fixture.temp.path().join("music");
+    let standalone = fixture.scan(&[&nested]);
+    fixture.call(
+        "register_candidates",
+        json!({ "ids": [standalone[0]["candidates"][0]["id"]] }),
+    );
+    let scanned = fixture.scan(&[&root]);
+    let candidate = &scanned[0]["candidates"][0];
+    assert_eq!(candidate["classification"], "new");
+    assert_eq!(
+        fixture.call("register_candidates", json!({ "ids": [candidate["id"]] }))["registered"],
+        1
+    );
+
+    let groups = fixture.call("list_source_groups", json!({}));
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    let group = &groups[0];
+    assert_eq!(group["kind"], "folder");
+    assert_eq!(group["path"], json!(root));
+    let page = fixture.call(
+        "source_group_tracks",
+        json!({
+            "groupId": group["id"], "query": "first", "offset": 0, "limit": 5
+        }),
+    );
+    assert_eq!(page["total"], 1);
+    assert_eq!(
+        Path::new(page["rows"][0]["sourceLocation"]["path"].as_str().unwrap()),
+        nested
+    );
+    assert_eq!(page["rows"][0]["sourceLocation"]["subFolder"], Value::Null);
+    assert_eq!(
+        fixture.scan(&[&root])[0]["candidates"][0]["classification"],
+        "identical"
+    );
+}
+
+#[test]
 fn commands_classify_candidates_and_register_only_the_selection() {
     let fixture = Fixture::new(NoopPlayer);
     let original = fixture.wav("first/風.wav", 1);
@@ -335,6 +376,77 @@ fn engine_fixture(
         let _ = send.send(serde_json::from_str::<Value>(event.payload()).unwrap());
     });
     (fixture, handle.unwrap(), receive)
+}
+
+#[test]
+fn saved_region_commands_check_the_track_and_stop_at_the_saved_end() {
+    let (fixture, _handle, events) = engine_fixture(an_playback::NullSink::default());
+    let source = fixture.wav_frames("source.wav", 1, 16_000);
+    let other = fixture.wav_frames("other.wav", 2, 16_000);
+    let scanned = fixture.scan(&[&source, &other]);
+    fixture.call(
+        "register_candidates",
+        json!({ "ids": [scanned[0]["candidates"][0]["id"], scanned[1]["candidates"][0]["id"]] }),
+    );
+    let rows = fixture.call("list_tracks", json!({ "offset": 0, "limit": 2 }));
+    let source = &rows["rows"][0]["id"];
+    let other = &rows["rows"][1]["id"];
+    assert!(
+        fixture
+            .invoke(
+                "save_region",
+                json!({ "trackId": source, "startSample": 0, "endSample": 16001 })
+            )
+            .is_err()
+    );
+    let region = fixture.call(
+        "save_region",
+        json!({ "trackId": source, "startSample": 1603, "endSample": 8011 }),
+    );
+    assert_eq!(region["sampleRate"], 16_000);
+    assert_eq!(region["startSample"], 1603);
+    assert_eq!(region["endSample"], 8011);
+    assert_eq!(
+        fixture.call("list_regions", json!({ "trackId": source })),
+        json!([region])
+    );
+    assert_eq!(
+        fixture.call("list_regions", json!({ "trackId": other })),
+        json!([])
+    );
+    let region_id = &region["id"];
+    assert!(
+        fixture
+            .invoke(
+                "play_region",
+                json!({ "trackId": other, "regionId": region_id })
+            )
+            .is_err()
+    );
+    fixture.call(
+        "play_region",
+        json!({ "trackId": source, "regionId": region_id }),
+    );
+    fixture.call("enqueue_track", json!({ "trackId": other }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut started = false;
+    loop {
+        let state = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        assert!(state["error"].is_null(), "{state}");
+        assert_eq!(&state["track"]["id"], source);
+        if state["playing"] == true && !started {
+            assert_eq!(state["positionMs"], 100);
+            started = true;
+        }
+        if started && state["playing"] == false {
+            assert_eq!(state["positionMs"], 500);
+            assert_eq!(state["upcoming"], 1);
+            assert!(state["outputRate"].is_null());
+            break;
+        }
+    }
 }
 
 #[test]
