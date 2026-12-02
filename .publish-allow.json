@@ -41,6 +41,8 @@
     "scripts/hooks/shell_scan.py",
     "scripts/hooks/RULES.json",
     "tests/test_cookie_privacy_guard.py",
+    "scripts/hooks/allocation_guard.py",
+    "tests/test_allocation_guard.py",
     ".claude/settings.json",
     ".codex/hooks.json",
     ".codex/config.toml",
@@ -975,6 +977,8 @@
     "scripts/hooks/cookie_privacy_guard.py",
     "scripts/hooks/RULES.json",
     "tests/test_cookie_privacy_guard.py",
+    "scripts/hooks/allocation_guard.py",
+    "tests/test_allocation_guard.py",
     ".claude/settings.json",
     ".codex/hooks.json",
     ".codex/config.toml",
@@ -1048,6 +1052,7 @@
     "apps/desktop/src/listeningDisplay.test.ts",
     "apps/desktop/src/listeningDisplay.ts",
     "apps/desktop/src/main.tsx",
+    "apps/desktop/src/sourceGroups.test.ts",
     "apps/desktop/src/sourceText.test.ts",
     "apps/desktop/src/styles.css",
     "apps/desktop/src/tagEdits.test.ts",
@@ -1062,8 +1067,10 @@
     "crates/an-core/migrations/003_content_locations.sql",
     "crates/an-core/migrations/004_extraction.sql",
     "crates/an-core/migrations/005_listening.sql",
+    "crates/an-core/migrations/006_source_groups.sql",
     "crates/an-core/src/audio.rs",
     "crates/an-core/src/catalogue.rs",
+    "crates/an-core/src/catalogue_source_groups.rs",
     "crates/an-core/src/catalogue_tags.rs",
     "crates/an-core/src/catalogue_views.rs",
     "crates/an-core/src/catalogue_views_tests.rs",
@@ -1591,7 +1598,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "0f97e5a0edf2b9d6e40c09e05d4517323ef6c7cd",
+      "blob_oid": "873c99a410811fd8573b481ffe189e46ba3d1664",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

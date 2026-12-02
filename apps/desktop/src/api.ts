@@ -9,6 +9,16 @@ export interface TrackRow {
   sampleRate: number | null
   bitDepth: number | null
   durationMs: number | null
+  sourceLocation?: SourceLocation
+}
+
+interface SourceLocation {
+  fileId: number
+  path: string
+  archiveEntry: string | null
+  archiveIndex: number | null
+  subFolder: string | null
+  size: number
 }
 
 export interface TrackDetails extends TrackRow {
@@ -29,7 +39,14 @@ export interface TrackPage {
 export type LibraryView =
   | { kind: 'album'; artist: string | null; album: string | null }
   | { kind: 'artist'; artist: string | null }
+  | { kind: 'source'; groupId: number; path: string }
   | { kind: 'recent' | 'frequent' }
+
+export interface SourceGroup {
+  id: number
+  path: string
+  kind: 'folder' | 'archive'
+}
 
 export interface LibraryGroup {
   artist: string | null
@@ -111,9 +128,12 @@ export const desktop = {
   details: (trackId: number) => invoke<TrackDetails | null>('get_track_details', { trackId }),
   scan: (paths: string[], scanId: number) => invoke<ImportSource[]>('scan_paths', { paths, scanId }),
   register: (ids: number[]) => invoke<Registration>('register_candidates', { ids }),
-  play: (trackId: number, query: string, view: LibraryView | null = null) => invoke<void>('play_view', { trackId, query, view }),
+  play: (trackId: number, query: string, view: LibraryView | null = null, locationId?: number) =>
+    invoke<void>('play_view', { trackId, query, view, locationId }),
   viewPage: (view: LibraryView, query: string, offset: number, limit: number) =>
-    invoke<TrackPage>('library_view_page', { view, query, offset, limit }),
+    view.kind === 'source' ? invoke<TrackPage>('source_group_tracks', { groupId: view.groupId, query, offset, limit })
+      : invoke<TrackPage>('library_view_page', { view, query, offset, limit }),
+  sourceGroups: () => invoke<SourceGroup[]>('list_source_groups'),
   groups: (albums: boolean, query: string, offset: number, limit: number) =>
     invoke<{ total: number; rows: LibraryGroup[] }>('library_groups', { albums, query, offset, limit }),
   history: (trackId: number) => invoke<ListeningSummary>('listening_history', { trackId }),

@@ -69,11 +69,13 @@ def _rows(path):
     return rows
 
 
-def ingest(summary_path, *, ledger=LEDGER, note=None):
-    """Append one row per task of a finished ``strata_task`` summary; returns the rows added."""
+def ingest(summary_path, *, ledger=LEDGER, note=None, kind_suffix=''):
+    """Append one row per task of a finished ``strata_task`` summary; returns the rows added.
+
+    ``kind_suffix`` (for example ``@qwen3.5-9b-q4``) keeps another model's evidence in its own window."""
     summary = json.loads(Path(summary_path).read_text(encoding='utf-8'))
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    rows = [{'at': now, 'task': t['id'], 'kind': t.get('kind', 'code'), 'status': t['status'],
+    rows = [{'at': now, 'task': t['id'], 'kind': t.get('kind', 'code') + kind_suffix, 'status': t['status'],
              'attempts': t['attempts'], 'tokens': t['tokens'], 'seconds': t['seconds'],
              'paying': t['status'] == 'PASS' and t['attempts'] <= PAYING_ATTEMPTS,
              'engine': (summary.get('identity') or {}).get('engine') if isinstance(summary.get('identity'), dict) else None,

@@ -127,6 +127,20 @@
         }
       },
       "notes": "Experimental reviewed drafts; not adopted for autonomous code or Product decisions. Pinned unsloth/Qwen3.5-9B-GGUF@3885219b6810b007914f3a7950a8d1b469d598a5 Q8_0, Apache-2.0. RAM10.2GB is a conservative admission estimate from file size, not an observed working set; shared4GB reserve remains. Completed4096-contextGPU trials show9.02-9.12GB process peaks; admission remains10.2GB plus4GBreserve. It does not replace4B repair or Ornith test-vector routes."
+    },
+    "qwen3.5-9b-q4": {
+      "size_bytes": 5680522464,
+      "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+      "kind": "chat",
+      "ctx": 8192,
+      "args": [],
+      "ram_gb": 7,
+      "request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "notes": "Light local drafter for strata_task.py --local-model when the Strata Coder does not fit in memory. Pinned unsloth/Qwen3.5-9B-GGUF@3885219b6810b007914f3a7950a8d1b469d598a5 Q4_K_M, Apache-2.0. RAM 7 GB is an admission estimate from file size and an 8192 context, not an observed working set. Its ledger rows are counted apart from the Strata Coder (kind suffix @qwen3.5-9b-q4)."
     }
   }
 }

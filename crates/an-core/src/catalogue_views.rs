@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 mod tests;
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum LibraryView {
     Album {
         artist: Option<String>,
@@ -14,6 +18,9 @@ pub enum LibraryView {
     },
     Artist {
         artist: Option<String>,
+    },
+    Source {
+        group_id: i64,
     },
     Recent,
     Frequent,
@@ -69,7 +76,7 @@ fn tag(field: &str) -> String {
         ELSE (SELECT value FROM observed_tag WHERE content_id=t.content_id AND field='{field}' ORDER BY value_index LIMIT 1) END")
 }
 
-fn library_sql(query: &str) -> (String, Option<String>) {
+fn library_sql(query: &str, source_group: Option<i64>) -> (String, Option<String>) {
     let (predicate, pattern) = if query.trim().is_empty() {
         ("", None)
     } else if let Some((predicate, pattern)) = search_filter(query) {
@@ -77,14 +84,24 @@ fn library_sql(query: &str) -> (String, Option<String>) {
     } else {
         ("WHERE 0", None)
     };
+    let (track_from, source_columns) = if source_group.is_some() {
+        (
+            "FROM source_group_location m JOIN location f ON f.id = m.location_id
+             JOIN content c ON c.id = f.content_id JOIN track t ON t.content_id = c.id
+             AND m.group_id = (SELECT source_group FROM arguments)",
+            "m.sub_folder, m.relative_path",
+        )
+    } else {
+        (TRACK_FROM, "NULL, NULL")
+    };
     let sql = format!(
-        "WITH arguments AS (SELECT ?1 AS search, ?2 AS selected_artist, ?3 AS selected_album),
-        base ({BASE_COLUMNS}, registered, album_artist_tag, disc, track_no, artwork) AS (
+        "WITH arguments AS (SELECT ?1 AS search, ?2 AS selected_artist, ?3 AS selected_album, ?4 AS source_group),
+        base ({BASE_COLUMNS}, registered, album_artist_tag, disc, track_no, artwork, sub_folder, relative_path) AS (
             SELECT {TRACK_COLUMNS}, {DETAIL_COLUMNS}, t.registered_at_ms, {album_artist},
                    {disc}, {track_no},
                    EXISTS (SELECT 1 FROM location l JOIN artwork a ON a.location_id=l.id
-                           WHERE l.content_id=c.id AND l.missing=0)
-            {TRACK_FROM} {predicate}
+                           WHERE l.content_id=c.id AND l.missing=0), {source_columns}
+            {track_from} {predicate}
         ), library AS (
             SELECT *, coalesce(nullif(album_artist_tag, ''), artist) AS album_artist
             FROM base CROSS JOIN arguments
@@ -97,6 +114,13 @@ fn library_sql(query: &str) -> (String, Option<String>) {
 }
 
 impl LibraryView {
+    fn source_group(&self) -> Option<i64> {
+        match self {
+            Self::Source { group_id } => Some(*group_id),
+            _ => None,
+        }
+    }
+
     fn clauses(&self) -> (&'static str, &'static str, Option<&str>, Option<&str>) {
         match self {
             Self::Album { artist, album } => (
@@ -105,6 +129,13 @@ impl LibraryView {
                 artist.as_deref(), album.as_deref(),
             ),
             Self::Artist { artist } => ("FROM library WHERE artist IS selected_artist", "id", artist.as_deref(), None),
+            Self::Source { .. } => (
+                "FROM library",
+                "sub_folder, coalesce(nullif(CAST(disc AS INTEGER), 0), 1),
+                 CAST(track_no AS INTEGER) <= 0 OR track_no IS NULL, CAST(track_no AS INTEGER),
+                 relative_path, archive_entry, path, archive_index, location_id, id",
+                None, None,
+            ),
             Self::Recent => ("FROM library", "registered DESC, id DESC", None, None),
             Self::Frequent => (
                 "FROM library JOIN (SELECT track_id, count(*) AS plays, max(started_at_ms) AS last_play
@@ -147,7 +178,7 @@ impl Catalogue {
         limit: u32,
         offset: u32,
     ) -> Result<LibraryGroupPage, CatalogueError> {
-        let (base, pattern) = library_sql(query);
+        let (base, pattern) = library_sql(query, None);
         let columns = if albums {
             "album_artist AS artist, album"
         } else {
@@ -167,17 +198,24 @@ impl Catalogue {
         let tx = self.conn.unchecked_transaction()?;
         let total: i64 = tx.query_row(
             &format!("{sql} SELECT count(*) FROM groups"),
-            params![pattern, None::<String>, None::<String>],
+            params![pattern, None::<String>, None::<String>, None::<i64>],
             |r| r.get(0),
         )?;
         let rows = tx
             .prepare_cached(&format!(
                 "{sql} SELECT * FROM groups
             ORDER BY artist IS NULL, artist COLLATE NOCASE, artist, album COLLATE NOCASE, album
-            LIMIT ?4 OFFSET ?5"
+            LIMIT ?5 OFFSET ?6"
             ))?
             .query_map(
-                params![pattern, None::<String>, None::<String>, limit, offset],
+                params![
+                    pattern,
+                    None::<String>,
+                    None::<String>,
+                    None::<i64>,
+                    limit,
+                    offset
+                ],
                 |r| {
                     Ok(LibraryGroup {
                         artist: r.get(0)?,
@@ -202,29 +240,61 @@ impl Catalogue {
         limit: u32,
         offset: u32,
     ) -> Result<TrackPage, CatalogueError> {
-        let (base, pattern) = library_sql(query);
+        let (rows, total) = self.library_page(view, query, limit, offset, track_details)?;
+        Ok(TrackPage { rows, total })
+    }
+
+    pub fn source_group_tracks(
+        &self,
+        group_id: i64,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SourceGroupTrackPage, CatalogueError> {
+        let (rows, total) = self.library_page(
+            &LibraryView::Source { group_id },
+            query,
+            limit,
+            offset,
+            |row| {
+                Ok(SourceGroupTrack {
+                    track: track_details(row)?,
+                    sub_folder: row.get("sub_folder")?,
+                })
+            },
+        )?;
+        Ok(SourceGroupTrackPage { rows, total })
+    }
+
+    fn library_page<T>(
+        &self,
+        view: &LibraryView,
+        query: &str,
+        limit: u32,
+        offset: u32,
+        read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<(Vec<T>, u64), CatalogueError> {
+        let group_id = view.source_group();
+        let (base, pattern) = library_sql(query, group_id);
         let (from, order, artist, album) = view.clauses();
         let tx = self.conn.unchecked_transaction()?;
         let total: i64 = tx.query_row(
             &format!("{base} SELECT count(*) {from}"),
-            params![pattern, artist, album],
+            params![pattern, artist, album, group_id],
             |r| r.get(0),
         )?;
         let rows = tx
             .prepare_cached(&format!(
-                "{base} SELECT {BASE_COLUMNS} {from}
-            ORDER BY {order} LIMIT ?4 OFFSET ?5"
+                "{base} SELECT {BASE_COLUMNS}, sub_folder {from}
+            ORDER BY {order} LIMIT ?5 OFFSET ?6"
             ))?
             .query_map(
-                params![pattern, artist, album, limit, offset],
-                track_details,
+                params![pattern, artist, album, group_id, limit, offset],
+                read,
             )?
             .collect::<rusqlite::Result<_>>()?;
         tx.commit()?;
-        Ok(TrackPage {
-            total: total as u64,
-            rows,
-        })
+        Ok((rows, total as u64))
     }
 
     pub fn library_view_queue(
@@ -233,21 +303,42 @@ impl Catalogue {
         query: &str,
         first_id: i64,
     ) -> Result<Vec<TrackDetails>, CatalogueError> {
-        let (base, pattern) = library_sql(query);
+        self.library_view_queue_from(view, query, first_id, None)
+    }
+
+    pub fn library_view_queue_from(
+        &self,
+        view: &LibraryView,
+        query: &str,
+        first_id: i64,
+        first_location_id: Option<i64>,
+    ) -> Result<Vec<TrackDetails>, CatalogueError> {
+        let group_id = view.source_group();
+        let (base, pattern) = library_sql(query, group_id);
         let (from, order, artist, album) = view.clauses();
         let sql = format!(
             "{base}, ordered AS (
             SELECT {BASE_COLUMNS}, row_number() OVER (ORDER BY {order}) AS ordinal {from}
         ) SELECT {BASE_COLUMNS} FROM ordered WHERE ordinal >=
-            (SELECT ordinal FROM ordered WHERE id=?4) ORDER BY ordinal"
+            (SELECT min(ordinal) FROM ordered WHERE id=?5 AND (?6 IS NULL OR location_id=?6))
+            ORDER BY ordinal"
         );
         let mut statement = self.conn.prepare_cached(&sql)?;
         let mut tracks = Vec::new();
-        for track in
-            statement.query_map(params![pattern, artist, album, first_id], track_details)?
-        {
+        for track in statement.query_map(
+            params![
+                pattern,
+                artist,
+                album,
+                group_id,
+                first_id,
+                first_location_id
+            ],
+            track_details,
+        )? {
             let mut track = track?;
-            if self.select_location(&mut track)? {
+            let location_id = group_id.map(|_| track.hit.file_id);
+            if self.select_location_from(&mut track, location_id)? {
                 tracks.push(track);
             }
         }
