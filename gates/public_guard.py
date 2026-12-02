@@ -662,7 +662,7 @@ def pre_push(repo: Path, allowlist: Path | None, denylist: Path | None,
                 published = published_main(repo, remote, url)
                 if published:
                     # A new branch: commits on the destination's current main are already published there;
-                    # scanning them again protects nothing and grows with main's history. lss-gh still scans
+                    # scanning them again protects nothing and grows with main's history. gated-gh still scans
                     # every ancestor before it pushes.
                     args.append("^" + published)
             # Always inspect the exact tip, even when rev-list is empty.

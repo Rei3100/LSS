@@ -1,4 +1,4 @@
-# Codex has no GitHub role (Claude publishes through lss-gh), so every gh command is refused: a prefix
+# Codex has no GitHub role (Claude publishes through gated-gh), so every gh command is refused: a prefix
 # rule cannot see options placed before a subcommand. Push is a conservative denial for the same reason.
 prefix_rule(pattern = ["gh"], decision = "forbidden")
 prefix_rule(pattern = ["git","push"], decision = "forbidden")
