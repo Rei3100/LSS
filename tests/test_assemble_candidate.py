@@ -151,6 +151,38 @@ def test_competing_assembly_cannot_remove_the_candidate(inputs, monkeypatch):
     assert sorted(path.name for path in output.iterdir()) == ["audio-next.exe", "models", "runtime"]
 
 
+def test_nested_assembly_cannot_remove_the_enclosing_candidate(inputs, monkeypatch):
+    output = inputs[4]
+    nested = output / "nested"
+    copy_new = assemble.copy_new
+    refusals = []
+
+    def copy_with_nested(original, target):
+        monkeypatch.setattr(assemble, "copy_new", copy_new)
+        try:
+            run(inputs, nested)
+        except ValueError as error:
+            refusals.append(str(error))
+        copy_new(original, target)
+
+    monkeypatch.setattr(assemble, "copy_new", copy_with_nested)
+    run(inputs)
+    assert len(refusals) == 1 and "another reserved output" in refusals[0]
+    assert not nested.exists()
+    assert sorted(path.name for path in output.iterdir()) == ["audio-next.exe", "models", "runtime"]
+
+
+def test_repo_subdirectory_still_keeps_candidates_outside_the_checkout(inputs, capsys):
+    repo, exe, worker, models, _, commit = inputs
+    (repo / "scripts").mkdir()
+    output = repo / "candidate"
+    with pytest.raises(SystemExit):
+        assemble.main(["--repo", str(repo / "scripts"), "--commit", commit, "--exe", str(exe),
+                       "--worker", str(worker), "--models", str(models), "--output", str(output)])
+    assert "outside the checkout" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_output_inside_worker_build_is_refused_before_copying(inputs, monkeypatch):
     output = inputs[2] / "nested" / "candidate"
 

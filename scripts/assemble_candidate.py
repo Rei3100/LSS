@@ -57,6 +57,10 @@ def reserve_output(output, repo, exe, worker, models):
         except FileExistsError as error:
             raise ValueError(f"Output directory is already reserved: {output}") from error
         try:
+            # Each invocation reserves first and checks the others afterwards: a nested output sees the
+            # enclosing reservation, and an enclosing output sees the nested one's directories as content.
+            gate.require(not any((parent / ".assemble.lock").exists() for parent in output.parents),
+                         f"Output directory lies inside another reserved output: {output}")
             gate.require(not any(child != reservation for child in output.iterdir()),
                          f"Output directory is not empty: {output}")
             try:
@@ -134,6 +138,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         repo = gate.root_path(args.repo)
+        # A subdirectory of the checkout still names the whole checkout, which candidates must stay outside.
+        repo = gate.root_path(Path(gate.git(repo, "rev-parse", "--show-toplevel").decode().strip()))
         print(json.dumps(assemble(repo, args.commit, args.exe, args.worker, args.models, args.output)))
     except gate.ERRORS as error:
         parser.exit(1, f"{error}\n")
