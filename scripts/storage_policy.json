@@ -144,6 +144,23 @@
   "dependency_inventory_about": "Disabled in scheduled cleanup: machine-wide dependency inspection does not reclaim bytes and needlessly visits unrelated applications. Explicit read-only inventory remains available; historical errors are retained.",
   "development_sweep": {
     "root_env": "WORK_ROOT",
+    "worktree_regenerable": [
+      "target",
+      "node_modules",
+      "dist",
+      "build",
+      "gen",
+      "__pycache__",
+      ".pytest_cache",
+      ".cache",
+      ".venv",
+      "htmlcov",
+      ".coverage"
+    ],
+    "worktree_regenerable_suffixes": [
+      ".egg-info",
+      ".pyc"
+    ],
     "minimum_free_gb": {
       "C": 30,
       "D": 50

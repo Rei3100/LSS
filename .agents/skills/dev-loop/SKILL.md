@@ -14,7 +14,7 @@ This procedure is shared by every product that uses this development environment
 3. **Build**: one purpose per unit, in its own worktree and branch. Decide the delegate once (below).
 4. **Measure**: deterministic checks first, using the product's verification commands. Evidence goes to private storage. What cannot be measured is `Not checked` or `UNRESOLVED`, with the decision it would change.
 5. **Review**: the engine that did not implement reviews the diff against the purpose. Fix and re-review once.
-6. **Integrate**: merge into `main` after the check and review pass. Deploy a packaged build when it makes the owner's use better, with a rollback path.
+6. **Integrate**: merge into `main` after the check and review pass. Deploy a packaged build when it makes the owner's use better, with a rollback path. After the merge, remove the unit's worktree with `python scripts/storage_sweep.py --retire-worktree <path> --github`; it keeps a worktree that has changes, is not merged or is in use, and the branch stays.
 7. **Record**: rewrite the progress record (below).
 
 ## Choose the usable result before the task

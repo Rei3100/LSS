@@ -84,6 +84,170 @@ def registered_worktrees():
     return protected
 
 
+def retirement_command(command, *, cwd=None, env=None, check=True):
+    return subprocess.run(
+        command, cwd=cwd, env=env, capture_output=True, check=check, timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+
+
+def retirement_environment():
+    env = os.environ.copy()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_GRAFT_FILE",
+                 "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GH_REPO"):
+        env.pop(name, None)
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0",
+               GH_PROMPT_DISABLED="1")
+    return env
+
+
+def merged_pull_requests(repo, branch):
+    result = retirement_command(
+        ["gh", "pr", "list", "--state", "merged", "--head", branch,
+         "--json", "number,headRefOid,headRefName", "--limit", "5"],
+        cwd=repo, env=retirement_environment(),
+    )
+    return json.loads(result.stdout)
+
+
+def running_processes():
+    if os.name != "nt":
+        raise OSError("Process listing is unavailable on this platform")
+    result = retirement_command([
+        "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+        "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -ErrorAction Stop | "
+        "Select-Object ProcessId,ExecutablePath,CommandLine)",
+    ], env=retirement_environment())
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list) or not all(
+        isinstance(row, dict) and {"ProcessId", "ExecutablePath", "CommandLine"} <= row.keys()
+        and type(row["ProcessId"]) is int
+        and all(row[key] is None or isinstance(row[key], str) for key in ("ExecutablePath", "CommandLine"))
+        for row in rows
+    ):
+        raise ValueError("Unexpected process list")
+    return rows
+
+
+def worktree_registration(path, listing):
+    for index, record in enumerate(listing.split(b"\0\0")):
+        fields = dict(field.split(b" ", 1) if b" " in field else (field, b"")
+                      for field in record.split(b"\0") if field)
+        if b"worktree" not in fields or Path(os.fsdecode(fields[b"worktree"])) != path:
+            continue
+        if b"bare" in fields:
+            return None, "bare"
+        if index == 0:
+            return None, "main_worktree"
+        if b"locked" in fields:
+            return None, "locked"
+        if b"prunable" in fields:
+            return None, "prunable"
+        branch = fields.get(b"branch", b"")
+        if b"detached" in fields or not branch.startswith(b"refs/heads/"):
+            return None, "detached"
+        if not fields.get(b"HEAD"):
+            return None, "missing_head"
+        return (os.fsdecode(branch[len(b"refs/heads/"):]), os.fsdecode(fields[b"HEAD"])), None
+    return None, None
+
+
+def retire_worktree(path, *, repo, github=False, check=False):
+    """Check a registered linked worktree and let Git remove it when eligible."""
+    path = Path(os.path.abspath(path))
+    env = retirement_environment()
+    errors = (OSError, subprocess.SubprocessError, ValueError)
+
+    def kept(reason, **details):
+        return {"path": str(path), "status": "kept", "reason": reason, **details}
+
+    def git(directory, *args, check=True):
+        return retirement_command(["git", "-C", str(directory), *args], env=env, check=check)
+
+    try:
+        listing = git(repo, "worktree", "list", "--porcelain", "-z").stdout
+        registration, detail = worktree_registration(path, listing)
+        if registration is None:
+            return kept("not_registered", detail=detail) if detail else kept("not_registered")
+        if Path.cwd().resolve().is_relative_to(path):
+            return kept("not_registered", detail="current_directory")
+        if not real_directory(path):
+            return kept("not_registered", detail="missing_or_linked_directory")
+    except errors:
+        return kept("not_registered", detail="registration_unavailable")
+    branch, head = registration
+
+    try:
+        if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
+            return kept("dirty")
+    except errors:
+        return kept("dirty", detail="status_unavailable")
+
+    try:
+        merged = git(path, "merge-base", "--is-ancestor", "HEAD", "refs/heads/main", check=False).returncode == 0
+        if not merged and github:
+            pulls = merged_pull_requests(repo, branch)
+            merged = (isinstance(pulls, list) and len(pulls) == 1 and isinstance(pulls[0], dict)
+                      and pulls[0].get("headRefOid") == head)
+    except errors:
+        merged = False
+    if not merged:
+        return kept("not_merged_or_unchecked")
+
+    try:
+        ignored = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").stdout
+    except errors:
+        return kept("ignored_content", detail="ignored_list_unavailable")
+    names = set(POLICY["worktree_regenerable"])
+    suffixes = tuple(POLICY["worktree_regenerable_suffixes"])
+    items = []
+    for raw in ignored.split(b"\0"):
+        if raw:
+            item = os.fsdecode(raw)
+            name = item.rstrip("/").rsplit("/", 1)[-1]
+            if name not in names and not name.endswith(suffixes):
+                items.append(item)
+                if len(items) == 10:
+                    break
+    if items:
+        return kept("ignored_content", items=items)
+
+    try:
+        size, _, has_link, _ = measure(path)
+    except (OSError, RecursionError):
+        return kept("contains_link", detail="link_check_unavailable")
+    if has_link:
+        return kept("contains_link")
+
+    try:
+        processes = running_processes()
+    except errors:
+        return kept("process_list_unavailable")
+    target = os.path.normcase(str(path)).casefold()
+    for process in processes:
+        references = [process["ExecutablePath"]]
+        # The current command already passed the working-directory check.
+        if process["ProcessId"] != os.getpid():
+            references.append(process["CommandLine"])
+        if any(value and target in os.path.normcase(value).casefold() for value in references):
+            return kept("in_use")
+
+    if check:
+        return {"path": str(path), "status": "would_remove", "bytes": size}
+    try:
+        retirement_command(["git", "-c", "core.longpaths=true", "-C", str(repo),
+                            "worktree", "remove", str(path)], env=env)
+    except subprocess.CalledProcessError as error:
+        lines = os.fsdecode(error.stderr or b"").splitlines()
+        return {"path": str(path), "status": "error", "error": lines[0] if lines else "Git worktree remove failed"}
+    except (OSError, subprocess.SubprocessError):
+        return {"path": str(path), "status": "error", "error": "Git worktree remove could not complete"}
+    return {"path": str(path), "status": "removed", "branch": branch, "head": head, "bytes": size}
+
+
 OWNER_MARKER = ".storage-owner"
 OWNED_PATTERN = r"pytest-owned-[a-z0-9_]+"
 PYTEST_PARENT = Path("temp")
@@ -314,8 +478,24 @@ def main(argv=None):
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--run-pytest", nargs=argparse.REMAINDER, metavar="PYTEST_ARGS",
                       help="Run pytest with its own temporary output under the development root")
+    mode.add_argument("--retire-worktree", action="append", metavar="PATH",
+                      help="Remove an unused worktree whose branch has been merged")
+    parser.add_argument("--github", action="store_true", help="Check merged pull requests on GitHub")
+    parser.add_argument("--check", action="store_true", help="Report eligible worktrees without removing them")
     args = parser.parse_args(argv)
+    if (args.github or args.check) and not args.retire_worktree:
+        parser.error("--github and --check require --retire-worktree")
+    if args.retire_worktree:
+        repo = Path(__file__).resolve().parent.parent
+        failed = False
+        for path in args.retire_worktree:
+            row = retire_worktree(path, repo=repo, github=args.github, check=args.check)
+            print(json.dumps(row))
+            failed |= row["status"] == "error"
+        return int(failed)
     if args.run_pytest is not None:
+        if any(arg.split("=", 1)[0] == "--retire-worktree" for arg in args.run_pytest):
+            parser.error("--run-pytest and --retire-worktree are mutually exclusive")
         root = Path(devenv_vars.get(POLICY["root_env"], default=""))
         if os.name != "nt" or root.drive.upper() != "D:" or not root.is_absolute() or ".." in root.parts:
             parser.error("An absolute development root on drive D: is required")
