@@ -12,9 +12,29 @@ param(
 $ErrorActionPreference = 'Stop'
 $gateHome = $env:LSS_DEPLOY_GATE_HOME
 if (-not $gateHome) { $gateHome = 'C:\ProgramData\DevEnv\gates' }
-if (-not $gateHome) { throw 'Set LSS_DEPLOY_GATE_HOME to locate the installed deployment gate.' }
 $gate = Join-Path $gateHome 'deploy-gated.cmd'
 if (-not (Test-Path -LiteralPath $gate -PathType Leaf)) { throw 'Install the protected deployment gate first.' }
+# At the fixed path, run only a gate that an ordinary user cannot have placed or replaced: the gate
+# directory, its parent and the entry point must be owned by and writable only by Administrators, SYSTEM or
+# TrustedInstaller. An explicit LSS_DEPLOY_GATE_HOME is the caller's own test installation.
+$checkOwner = -not $env:LSS_DEPLOY_GATE_HOME
+$trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$writeRights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, CreateDirectories, CreateFiles'
+foreach ($path in @(if ($checkOwner) { $gate, $gateHome, [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($gateHome)) })) {
+    if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "The deployment gate path has a reparse point: $path"
+    }
+    $acl = Get-Acl -LiteralPath $path
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+        throw "The deployment gate is not administrator-owned: $path"
+    }
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+            ($rule.FileSystemRights -band $writeRights)) {
+            throw "The deployment gate is writable by a non-administrator: $path"
+        }
+    }
+}
 $layoutPath = Join-Path $gateHome 'deploy-layout.json'
 $requestVariable = (Get-Content -Raw -LiteralPath $layoutPath -Encoding UTF8 | ConvertFrom-Json).environment.request
 if ($requestVariable -isnot [string] -or $requestVariable -cnotmatch '^[A-Z][A-Z0-9_]*$') {
