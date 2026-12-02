@@ -16,7 +16,7 @@
    python -B tests/acceptance/run_acceptance.py --exe $acceptanceExe --deployed-worker
    ```
 
-   Set `AN_EVIDENCE_DIR` and supply an authorized local recording via `--real-input` or `AN_ACCEPT_REAL_INPUT`. Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
+   Run acceptance from a standard (non-elevated) session: WebView2 cannot create the app window on the hidden desktop from an elevated process, and the harness refuses to start there. From an elevated shell, start it through a one-time scheduled task with the Limited run level. Set `AN_EVIDENCE_DIR` and supply an authorized local recording via `--real-input` or `AN_ACCEPT_REAL_INPUT`. Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
 
    ```powershell
    python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance

@@ -265,3 +265,17 @@ def test_each_failed_fixture_run_gets_a_new_temporary_directory(tmp_path, monkey
         assert run(tmp_path / "missing.exe", evidence) == 1
         assert not roots[-1].exists()
     assert roots[0] != roots[1]
+
+
+def test_hidden_desktop_refuses_an_elevated_session_before_creating_anything(monkeypatch):
+    import hidden_desktop
+    monkeypatch.setattr(hidden_desktop, "elevated", lambda: True)
+    desktop = hidden_desktop.HiddenDesktop()
+    desktop.create_desktop = Mock(side_effect=AssertionError("no desktop may be created"))
+    with pytest.raises(RuntimeError, match="elevated"):
+        desktop.launch(Path("audio-next.exe"), {})
+
+
+def test_elevation_is_read_from_the_process_token():
+    import hidden_desktop
+    assert hidden_desktop.elevated() in (True, False)

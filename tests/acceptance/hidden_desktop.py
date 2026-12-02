@@ -33,6 +33,30 @@ def bind(dll, name, result, *args):
     return function
 
 
+def elevated() -> bool:
+    """True when this process runs with an elevated (administrator) token."""
+    advapi = c.WinDLL("advapi32", use_last_error=True)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    current = bind(kernel, "GetCurrentProcess", w.HANDLE)
+    open_token = bind(advapi, "OpenProcessToken", w.BOOL, w.HANDLE, w.DWORD, c.POINTER(w.HANDLE))
+    information = bind(advapi, "GetTokenInformation", w.BOOL, w.HANDLE, c.c_int, c.c_void_p, w.DWORD,
+                       c.POINTER(w.DWORD))
+    close = bind(kernel, "CloseHandle", w.BOOL, w.HANDLE)
+    token = w.HANDLE()
+    checked(open_token(current(), 0x0008, c.byref(token)))   # TOKEN_QUERY
+    try:
+        value, size = w.DWORD(), w.DWORD()
+        checked(information(token, 20, c.byref(value), c.sizeof(value), c.byref(size)))   # TokenElevation
+        return bool(value.value)
+    finally:
+        close(token)
+
+
+ELEVATED_REFUSAL = ("The app cannot be checked from an elevated session: WebView2 refuses to create its window "
+                    "on a separate desktop from an elevated process (HRESULT 0x80070578). Run the check from a "
+                    "standard user session, for example through a scheduled task with the Limited run level.")
+
+
 def checked(value):
     if not value:
         raise c.WinError(c.get_last_error())
@@ -63,6 +87,8 @@ class HiddenDesktop:
         self.assigned = False
 
     def launch(self, executable: Path, environment: dict[str, str], *, arguments=()):
+        if elevated():
+            raise RuntimeError(ELEVATED_REFUSAL)
         name = f"audio-next-acceptance-{uuid4().hex}"
         self.desktop = checked(self.create_desktop(name, None, None, 0, 0x10000000, None))
         self.job = checked(self.create_job(None, None))
