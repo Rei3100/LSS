@@ -157,3 +157,37 @@ def test_preflight_accepts_running_judges_and_skips_code_tasks(tmp_path):
     passing = {'id': 'ok', 'writes_test': True, 'test': f'"{PY}" -c "import sys; sys.exit(5)"', 'test_timeout': 30}
     code_task = {'id': 'code', 'writes_test': False, 'test': f'"{PY}" -c "import sys; sys.exit(1)"', 'test_timeout': 30}
     subject.preflight_judges([passing, code_task], tmp_path)
+
+
+def test_local_model_runs_registry_chat_model_with_ledger_suffix(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'm.py').write_bytes(SOURCE.encode())
+    test = (f'"{PY}" -c "import sys; sys.path.insert(0, \'.\'); import m; '
+            f'sys.exit(0 if m.add(2, 3) == 5 else 1)"')
+    task = {'id': 't1', 'file': 'm.py', 'function': 'add', 'spec': 'add two numbers', 'test': test,
+            'context_files': [], 'max_tokens': 256, 'test_timeout': 60, 'writes_test': False}
+    served, extras, ingested = [], [], []
+
+    @contextlib.contextmanager
+    def serving(name, ctx=None, purpose=None):
+        served.append((name, ctx))
+        yield 'url'
+
+    def complete(url, messages, schema, *, max_tokens, extra):
+        extras.append(extra)
+        return reply(GOOD)
+
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='chat', ctx=4096, request={'k': 1}, sha256='abc'),
+                           serving=serving, complete=complete)
+    status = subject.run_local_model('m', [task], repo, tmp_path / 'out', attempts=2, ledger=True, llm=fake,
+                                     ingest=lambda path, note=None, kind_suffix='': ingested.append((path.name, note, kind_suffix)))
+    assert status == 0 and served == [('m', 8192)] and extras == [{'k': 1}]
+    assert ingested == [('summary.json', 'local model m', '@m')]
+    assert json.loads((tmp_path / 'out/summary.json').read_text())['identity']['engine'] == 'llama.cpp:m'
+
+
+def test_local_model_refuses_a_non_chat_model(tmp_path):
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='embedding', ctx=512, request={}, sha256=None))
+    with pytest.raises(ValueError, match='not a chat model'):
+        subject.run_local_model('e', [], tmp_path, tmp_path / 'out', attempts=1, ledger=False, llm=fake)

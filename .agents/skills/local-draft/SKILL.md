@@ -37,6 +37,10 @@ Write `tasks.jsonl` (fields in the `scripts/strata_task.py` docstring: `id, file
 
 A passing draft stays in the working tree, unstaged. Read the diff before keeping it (the judge says it passes, not that it is the code you want); a failed draft restores the file byte for byte, so nobody edits a file while a task is drafting it (the restore erases those edits). Cut tasks so each task's judging command can pass with that task's draft alone: two functions judged by one test are one task, not two. Every run appends one row per task to `.state/strata-ledger.jsonl` of the main checkout (`strata_ledger.LEDGER`, shared by all worktrees).
 
+### When the Coder does not fit in memory
+
+The Coder needs about 16 GB of free RAM and commit at admission. When the machine has less (a product run, a browser and the desktop together), use the light model instead of writing the draft yourself: add `--local-model qwen3.5-9b-q4` to the same `strata_task.py` command (no `hidden_run`/`--protect` needed; `local_llm.py` serves it with llama-server behind the GPU lease, about 6 GB RAM and 10 GB VRAM). Its rows are counted as `<kind>@qwen3.5-9b-q4` (`strata_ledger.py gate test@qwen3.5-9b-q4`), so it never opens or closes the Coder's kinds. Measured 2026-12-02: two test tasks, 1 passed on the first attempt (load 6 s, 5 s draft); the other failed because the test file's own helpers were not in `context_files`. Always list the target test file in `context_files` when the test should reuse its helpers.
+
 ## After a failure
 
 Do the job yourself once. Do not re-spec and retry more than once. Three failures of a kind inside its window close it; `python scripts/strata_ledger.py reopen <kind> "<what changed: engine, model, prompt, task shape>"` starts a new window only with a recorded change.
