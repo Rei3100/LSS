@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use an_core::{ListenOutcome, Source, TrackDetails};
+use an_core::{ListenOutcome, SavedRegion, Source, TrackDetails};
 use an_playback::output::Encoding;
 use an_playback::{Event, Track};
 use serde::Serialize;
@@ -20,6 +20,9 @@ pub const PLAYBACK_EVENT: &str = "playback-state";
 /// Playback boundary. A track includes its original file or ZIP entry reference.
 pub trait Player: Send + Sync + 'static {
     fn play(&self, track: &TrackDetails) -> Result<(), String>;
+    fn play_region(&self, _: &TrackDetails, _: SavedRegion) -> Result<(), String> {
+        Err("Saved region playback is unavailable".into())
+    }
     fn play_queue(&self, tracks: &[TrackDetails]) -> Result<(), String> {
         let first = tracks.first().ok_or("The playback queue is empty")?;
         self.queue(tracks)?;
@@ -125,6 +128,7 @@ impl Default for PlaybackState {
 struct Queue {
     ids: Vec<i64>,
     tracks: HashMap<i64, TrackDetails>,
+    region: Option<SavedRegion>,
 }
 
 impl Queue {
@@ -134,7 +138,11 @@ impl Queue {
             .into_iter()
             .map(|track| (track.hit.track_id, track))
             .collect();
-        Self { ids, tracks }
+        Self {
+            ids,
+            tracks,
+            region: None,
+        }
     }
 
     fn get(&self, index: usize) -> Option<&TrackDetails> {
@@ -229,6 +237,10 @@ impl State {
             Event::TrackStarted { index, sample } => {
                 self.select(index, sample);
                 self.view.error = None;
+                if index == 0 && self.queue.region.is_some() {
+                    self.save_listening(database, ListenOutcome::Interrupted);
+                    return true;
+                }
                 if let Some(track) = self.queue.get(index) {
                     if self
                         .listening
@@ -271,7 +283,9 @@ impl State {
                     listen.ended();
                 }
                 self.save_listening(database, ListenOutcome::Ended);
-                if let Some(length) = self.view.track.as_ref().and_then(|row| row.duration_ms) {
+                if !(index == 0 && self.queue.region.is_some())
+                    && let Some(length) = self.view.track.as_ref().and_then(|row| row.duration_ms)
+                {
                     self.view.position_ms = length;
                 }
             }
@@ -283,7 +297,9 @@ impl State {
             Event::QueueEnded => {
                 self.save_listening(database, ListenOutcome::Interrupted);
                 self.view.playing = false;
-                self.view.upcoming = 0;
+                if self.index != 0 || self.queue.region.is_none() {
+                    self.view.upcoming = 0;
+                }
             }
             Event::Playing(playing) => self.view.playing = playing,
             Event::Volume(volume) => self.view.volume = volume,
@@ -428,9 +444,10 @@ impl EnginePlayer {
         tracks: Vec<TrackDetails>,
         index: usize,
         start: bool,
+        region: Option<SavedRegion>,
     ) -> Result<(), String> {
         let engine = self.engine()?;
-        let sources = tracks
+        let mut sources: Vec<_> = tracks
             .iter()
             .map(|track| match &track.hit.source {
                 Source::File(path) => Track::new(path),
@@ -445,16 +462,18 @@ impl EnginePlayer {
         if tracks.is_empty() {
             return Err("The playback queue is empty".into());
         }
-        if start {
+        if start && let Some(region) = region {
+            engine.start_region(sources.remove(0), region, tag)
+        } else if start {
             engine.start_queue(sources, tag)
         } else {
             engine.replace_queue(sources, tag, index.min(tracks.len() - 1))
         }
         .map_err(|error| error.to_string())?;
         state.tag = tag;
-        state
-            .pending
-            .insert(tag, (Queue::from_tracks(tracks), index, start));
+        let mut queue = Queue::from_tracks(tracks);
+        queue.region = region;
+        state.pending.insert(tag, (queue, index, start));
         Ok(())
     }
 
@@ -470,11 +489,12 @@ impl EnginePlayer {
                 (queue, *index)
             });
         let mut tracks = queue.iter().cloned().collect::<Vec<_>>();
+        let region = queue.region;
         let changed = edit(&mut tracks, index + usize::from(!queue.ids.is_empty()));
         if !changed || tracks.is_empty() {
             return Ok(());
         }
-        self.submit_queue(&mut state, tracks, index, false)
+        self.submit_queue(&mut state, tracks, index, false, region)
     }
 }
 
@@ -493,7 +513,23 @@ impl Player for EnginePlayer {
     }
 
     fn play_queue(&self, tracks: &[TrackDetails]) -> Result<(), String> {
-        self.submit_queue(&mut self.state.lock().unwrap(), tracks.to_vec(), 0, true)
+        self.submit_queue(
+            &mut self.state.lock().unwrap(),
+            tracks.to_vec(),
+            0,
+            true,
+            None,
+        )
+    }
+
+    fn play_region(&self, track: &TrackDetails, region: SavedRegion) -> Result<(), String> {
+        self.submit_queue(
+            &mut self.state.lock().unwrap(),
+            vec![track.clone()],
+            0,
+            true,
+            Some(region),
+        )
     }
 
     fn queue(&self, tracks: &[TrackDetails]) -> Result<(), String> {
