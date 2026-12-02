@@ -181,7 +181,8 @@ def test_local_model_runs_registry_chat_model_with_ledger_suffix(tmp_path):
     fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='chat', ctx=4096, request={'k': 1}, sha256='abc'),
                            serving=serving, complete=complete)
     status = subject.run_local_model('m', [task], repo, tmp_path / 'out', attempts=2, ledger=True, llm=fake,
-                                     ingest=lambda path, note=None, kind_suffix='': ingested.append((path.name, note, kind_suffix)))
+                                     ingest=lambda path, note=None, kind_suffix='': ingested.append((path.name, note, kind_suffix)),
+                                     quiet_gate=lambda: (Deferred, lambda: None), output_directory=lambda out: out)
     assert status == 0 and served == [('m', 4096)] and extras == [{'k': 1}]
     assert ingested == [('summary.json', 'local model m', '@m')]
     assert json.loads((tmp_path / 'out/summary.json').read_text())['identity']['engine'] == 'llama.cpp:m'
@@ -190,4 +191,38 @@ def test_local_model_runs_registry_chat_model_with_ledger_suffix(tmp_path):
 def test_local_model_refuses_a_non_chat_model(tmp_path):
     fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='embedding', ctx=512, request={}, sha256=None))
     with pytest.raises(ValueError, match='not a chat model'):
-        subject.run_local_model('e', [], tmp_path, tmp_path / 'out', attempts=1, ledger=False, llm=fake)
+        subject.run_local_model('e', [], tmp_path, tmp_path / 'out', attempts=1, ledger=False, llm=fake,
+                                quiet_gate=lambda: (Deferred, lambda: None), output_directory=lambda out: out)
+
+
+class Deferred(Exception):
+    pass
+
+
+def test_local_model_defers_with_exit_3_when_quiet_mode_starts_while_serving(tmp_path, capsys):
+    @contextlib.contextmanager
+    def serving(name, ctx=None, purpose=None):
+        raise Deferred('GPU work is deferred')
+        yield 'url'
+
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='chat', ctx=4096, request={}, sha256=None),
+                           serving=serving, complete=None)
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    task = {'id': 't1', 'file': 'm.py', 'function': 'add', 'spec': 's', 'test': 'x', 'context_files': [],
+            'max_tokens': 256, 'test_timeout': 60, 'writes_test': False}
+    ingested = []
+    status = subject.run_local_model('m', [task], repo, tmp_path / 'out', attempts=1, ledger=True, llm=fake,
+                                     ingest=lambda *a, **k: ingested.append(a),
+                                     quiet_gate=lambda: (Deferred, lambda: None), output_directory=lambda out: out)
+    assert status == 3 and ingested == [] and 'deferred' in capsys.readouterr().err
+
+
+def test_local_model_output_must_pass_the_trial_output_check(tmp_path):
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='chat', ctx=4096, request={}, sha256=None))
+
+    def refuse(out):
+        raise ValueError('trial output must be inside .cache/local-ai or release-evidence')
+    with pytest.raises(ValueError, match='trial output'):
+        subject.run_local_model('m', [], tmp_path, tmp_path / 'elsewhere', attempts=1, ledger=False, llm=fake,
+                                quiet_gate=lambda: (Deferred, lambda: None), output_directory=refuse)
