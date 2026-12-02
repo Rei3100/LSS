@@ -23,3 +23,11 @@ def test_every_hook_entry_point_is_registered_for_claude_and_codex():
     assert entry_points == {"cookie_privacy_guard.py", "allocation_guard.py"}
     assert _names(ROOT / ".claude" / "settings.json") == entry_points
     assert _names(ROOT / ".codex" / "hooks.json") == entry_points - {"allocation_guard.py"}
+
+
+def test_allocation_guard_runs_as_the_stop_hook_and_the_status_line():
+    data = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    stops = [hook["command"] for group in data["hooks"]["Stop"] for hook in group["hooks"]]
+    assert any(re.search(r"scripts/hooks/allocation_guard\.py\"? stop$", command) for command in stops)
+    assert data["statusLine"]["type"] == "command"
+    assert re.search(r"scripts/hooks/allocation_guard\.py\"? statusline$", data["statusLine"]["command"])

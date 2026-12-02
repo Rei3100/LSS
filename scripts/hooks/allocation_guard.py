@@ -104,7 +104,16 @@ def valid_record(usage):
         recorded = datetime.fromisoformat(usage['recorded_at'])
     except (KeyError, TypeError, ValueError):
         return False
-    return recorded.tzinfo is not None and isinstance(usage.get('rate_limits'), dict)
+    limits = usage.get('rate_limits')
+    if recorded.tzinfo is None or not isinstance(limits, dict):
+        return False
+    for item in limits.values():   # every recorded window must hold a valid percentage and reset time
+        if not isinstance(item, dict):
+            return False
+        used, resets = item.get('used_percentage'), item.get('resets_at')
+        if type(used) not in (int, float) or not 0 <= used <= 100 or type(resets) not in (int, float):
+            return False
+    return True
 
 
 def long_run_active(state, now):

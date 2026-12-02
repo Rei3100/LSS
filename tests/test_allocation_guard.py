@@ -144,7 +144,9 @@ def test_statusline_keeps_the_other_window_until_it_resets(tmp_path):
 
 
 def test_uninterpretable_usage_record_allows_the_stop(tmp_path):
-    for content in ('null', '{}', '{"recorded_at": "x", "rate_limits": {}}'):
+    bad_window = json.dumps({'recorded_at': NOW.isoformat(), 'rate_limits': {'five_hour': {'used_percentage': 'unknown', 'resets_at': 1}}})
+    negative = json.dumps({'recorded_at': NOW.isoformat(), 'rate_limits': {'five_hour': {'used_percentage': -1, 'resets_at': 1}}})
+    for content in ('null', '{}', '{"recorded_at": "x", "rate_limits": {}}', bad_window, negative):
         root = state(tmp_path)
         (root / subject.USAGE_FILE).write_text(content, encoding='utf-8')
         assert subject.stop_decision({'background_tasks': []}, root, NOW) is None
