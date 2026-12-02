@@ -1,194 +1,379 @@
-"""Pin/rollback logic of scripts/strata_update.py with fake operations (no network, GPU or Strata process)."""
+"""Check unattended updates with fake components and no network, model, or GPU."""
 import copy
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from contextlib import nullcontext
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-import strata_pin  # noqa: E402
+from scripts import strata_pin  # noqa: E402
 import strata_update as up  # noqa: E402
 
-SHA = 'ab' * 32
+ENGINE_HASH = 'ab' * 32
+CONTROL_HASH = 'cd' * 32
+MANIFEST_HASH = 'ef' * 32
+PIN = strata_pin.DEFAULT_PIN
 
 
-def report(offered='0.1.54', installed='0.1.52', status='available', trusted='built-in keys', sequence=117, ok=True):
-    return {'ok': ok, 'error': {'message': 'boom'}, 'feed': {'trusted_by': trusted, 'sequence': sequence},
-            'engine': {'status': status, 'installed': {'version': installed, 'signed': True},
-                       'offered': {'version': offered, 'url': f'strata-engine-{offered}-windows-x86_64-cuda-cuda13.tar.gz',
-                                   'sha256': SHA, 'size': 5}},
-            'control': {'installed': '0.1.53', 'offered': '0.1.54'}}
+def pair(engine='0.1.52', control='0.1.53', control_hash='01' * 32, manifest='02' * 32):
+    return {'engine': {'version': engine, 'folder': f'cuda-{engine}', 'signed': True, 'manifest_sha256': manifest},
+            'control': {'version': control, 'folder': control, 'sha256': control_hash}}
 
 
-def default_pin():
-    return strata_pin.load(Path('does-not-exist.json'))
-
-
-def test_default_pin_matches_first_install_and_validates():
-    pin = default_pin()
-    assert pin['engine'] == '0.1.52' and pin['release_tag'] == 'v0.2.7'
-    strata_pin.validate(pin)
-
-
-def test_advance_and_revert_round_trip():
-    pin = default_pin()
-    new = strata_pin.advance(pin, {**{k: pin[k] for k in strata_pin.REQUIRED}, 'engine': '0.1.54', 'release_tag': 'v0.2.8'})
-    assert new['previous']['engine'] == '0.1.52' and new['engine'] == '0.1.54'
-    back = strata_pin.revert(new)
-    assert back['engine'] == '0.1.52' and back['previous'] is None and back['rejected'] == ['0.1.54']
-    with pytest.raises(ValueError):
-        strata_pin.revert(back)
-
-
-def test_save_is_atomic_and_rejects_bad_pins(tmp_path):
-    path = tmp_path / 'pin.json'
-    pin = default_pin()
-    strata_pin.save(pin, path)
-    assert strata_pin.load(path) == pin
-    bad = copy.deepcopy(pin)
-    bad['engine_sha256'] = 'zz'
-    with pytest.raises(ValueError):
-        strata_pin.save(bad, path)
-
-
-@pytest.mark.parametrize('kwargs,action', [
-    ({}, 'update'),
-    ({'offered': '0.1.52'}, 'current'),
-    ({'status': 'up-to-date'}, 'current'),
-    ({'trusted': 'unsigned'}, 'refuse'),
-    ({'ok': False}, 'refuse'),
-    ({'offered': '0.2.0'}, 'refuse'),
-    ({'sequence': 100}, 'refuse'),
-    ({'installed': '0.1.50'}, 'refuse'),
-])
-def test_decide(kwargs, action):
-    pin = {**default_pin(), 'feed_sequence': 116}
-    assert up.decide(report(**kwargs), pin)['action'] == action
-
-
-def test_decide_minor_step_and_rejected_versions_need_flags():
-    pin = default_pin()
-    assert up.decide(report(offered='0.2.0'), pin, allow_minor=True)['action'] == 'update'
-    pin['rejected'] = ['0.1.54']
-    assert up.decide(report(), pin)['action'] == 'refuse'
-    assert up.decide(report(), pin, force=True)['action'] == 'update'
-
-
-def test_regression_rules():
-    base = {'ids_run': ['a', 'b', 'c', 'd'], 'passed_ids': ['a', 'b', 'c'], 'decode_tok_s': 40}
-    good = {'smoke_passed': True, 'ids_run': ['a', 'b', 'c', 'd'], 'passed_ids': ['a', 'b', 'd'], 'decode_tok_s': 42}
-    assert up.regression(base, good) is None  # one loss is inside the tolerance
-    assert 'regression' in up.regression(base, {**good, 'passed_ids': ['a']})
-    assert 'smoke' in up.regression(base, {**good, 'smoke_passed': False})
-    assert 'speed' in up.regression(base, {**good, 'decode_tok_s': 20})
-    assert up.regression(None, good) is None
-    # tasks not run now (smaller context) are not counted as losses
-    assert up.regression(base, {**good, 'ids_run': ['a'], 'passed_ids': ['a']}) is None
+def report(*, engine_status='available', control_status='available', sequence=117, before=None):
+    before = before or pair()
+    return {
+        'ok': True, 'feed': {'trusted_by': 'built-in keys', 'sequence': sequence}, 'active': before,
+        'engine': {'status': engine_status, 'installed': before['engine'],
+                   'offered': {'version': '0.1.56', 'url': 'engine.tar.gz', 'sha256': ENGINE_HASH,
+                               'manifest_sha256': MANIFEST_HASH}},
+        'control': {'status': control_status, 'installed': before['control']['version'],
+                    'offered': {'version': '0.1.57', 'sha256': CONTROL_HASH}},
+    }
 
 
 class FakeOps:
-    def __init__(self, gate=None, held=False, update_ok=True, archive=None):
-        self.calls, self.held, self.update_ok = [], held, update_ok
-        self._gate = gate or {'smoke_passed': True, 'ids_run': ['a', 'b'], 'passed_ids': ['a', 'b'], 'decode_tok_s': 40}
-        self.archive = archive
+    def __init__(self, **options):
+        self.feed = report(**options)
+        self.active_pair = copy.deepcopy(self.feed['active'])
+        self.calls = []
+        self.tag = 'v0.2.23'
+        self.engine, self.control = '0.1.56', '0.1.57'
+        self.gate_passes = True
+        self.admission_error = None
+        self.update_error = None
+        self.control_hash = CONTROL_HASH
+        self.manifest_hash = MANIFEST_HASH
 
     def latest_tag(self):
-        return 'v0.2.8'
+        return self.tag
 
     def check(self, tag):
         self.calls.append('check')
-        return report()
+        return self.feed
 
-    def lease_held(self):
-        return self.held
+    def admit_smoke(self):
+        if self.admission_error:
+            raise up.Deferred(self.admission_error)
 
     def server_running(self):
         return False
 
-    def run_update(self, tag, out):
+    def require_ready_model(self):
+        pass
+
+    def run_update(self, decision):
         self.calls.append('update')
-        return {'ok': self.update_ok, 'control': {'installed': '0.1.54'}, 'error': {'message': 'no'}}
+        before = up.versions(self.active_pair)
+        after = pair(self.engine, self.control, self.control_hash, self.manifest_hash)
+        results = []
+        for name in up.COMPONENTS:
+            changed = name in decision['packages']
+            row = {'component': name, 'installed_before': before[name], 'changed': changed}
+            if changed:
+                self.active_pair[name] = after[name]
+                row['installed_after'] = after[name] if name == 'engine' else after[name]['version']
+            results.append(row)
+            if self.update_error and name == self.update_error['component']:
+                return {'ok': False, 'results': [*results[:-1], self.update_error]}
+        return {'ok': True, 'results': results, 'control': {'installed': 'ignored'}}
 
-    def archive_sha(self, name):
-        return self.archive
+    def active(self):
+        return self.active_pair
 
-    def gate(self, label, out):
-        self.calls.append('gate')
-        return self._gate
+    def gate(self, out):
+        self.calls.append('smoke')
+        return {'passed': self.gate_passes}
 
-    def rollback(self):
-        self.calls.append('rollback')
-        return {'ok': True}
+    def restore(self, snapshot):
+        self.calls.append('restore')
+        self.active_pair = copy.deepcopy(snapshot['active'])
+        return self.active_pair
 
 
-def run(tmp_path, ops, **kwargs):
+def run(tmp_path, ops, pin=PIN, **kwargs):
     saved = []
-    pin = {**default_pin(), 'bench_baseline': {'ids_run': ['a', 'b'], 'passed_ids': ['a', 'b'], 'decode_tok_s': 40}}
-    code, receipt = up.do_apply(ops, pin, directory=tmp_path, save=saved.append, **kwargs)
-    return code, receipt, saved, pin
+    result = up.apply_update(ops, pin, tmp_path, tmp_path, save=saved.append, **kwargs)
+    return result, saved
 
 
-def test_apply_success_moves_pin_one_step_and_keeps_previous(tmp_path):
-    code, receipt, saved, pin = run(tmp_path, FakeOps())
-    assert code == 0 and receipt['status'] == 'applied'
-    final = saved[-1]
-    assert final['engine'] == '0.1.54' and final['control'] == '0.1.54' and final['release_tag'] == 'v0.2.8'
-    assert final['previous']['engine'] == '0.1.52' and final['bench_baseline']['ids_run'] == ['a', 'b']
-    assert json.loads(next(tmp_path.glob('*-apply.json')).read_text())['status'] == 'applied'
+def test_existing_pin_format_round_trips(tmp_path, monkeypatch):
+    monkeypatch.delenv('DEVENV_STRATA_PIN', raising=False)
+    monkeypatch.delenv('LSS_STRATA_PIN', raising=False)
+    path = tmp_path / 'pin.json'
+    old = strata_pin.load(path)
+    new = strata_pin.advance(old, {**old, 'engine': '0.1.54'})
+    strata_pin.save(new, path)
+    assert strata_pin.load(path) == new
+    assert strata_pin.revert(new)['engine'] == old['engine']
+    with pytest.raises(ValueError):
+        strata_pin.save({**old, 'engine_sha256': 'zz'}, path)
 
 
-def test_apply_reverts_on_quality_regression(tmp_path):
-    ops = FakeOps(gate={'smoke_passed': True, 'ids_run': ['a', 'b'], 'passed_ids': [], 'decode_tok_s': 40})
-    code, receipt, saved, pin = run(tmp_path, ops)
-    assert code == 1 and receipt['status'] == 'reverted' and 'rollback' in ops.calls
-    assert saved[-1]['engine'] == '0.1.52' and saved[-1]['rejected'] == ['0.1.54']
+@pytest.mark.parametrize('engine_status,control_status,changed', [
+    ('available', 'available', {'engine', 'control'}),
+    ('current', 'available', {'control'}),
+    ('not-in-feed', 'available', {'control'}),
+    ('available', 'current', {'engine'}),
+    ('current', 'current', set()),
+])
+def test_decide_uses_both_component_statuses(engine_status, control_status, changed):
+    decision = up.decide(report(engine_status=engine_status, control_status=control_status), PIN)
+    assert decision['action'] == ('update' if changed else 'current')
+    assert set(decision['packages']) == changed
 
 
-def test_apply_reverts_when_smoke_fails(tmp_path):
-    code, receipt, saved, _ = run(tmp_path, FakeOps(gate={'smoke_passed': False}))
-    assert code == 1 and receipt['reason'] == 'smoke failed' and saved[-1]['engine'] == '0.1.52'
+def test_refuses_unsigned_replayed_and_malformed_feeds():
+    for checked in (report(sequence=100), report(sequence=None), report()):
+        if checked['feed']['sequence'] == 117:
+            checked['feed']['trusted_by'] = 'test key file'
+        assert up.decide(checked, PIN)['action'] == 'refuse'
+    checked = report(engine_status='current')
+    checked['control']['offered']['sha256'] = 'z' * 64
+    assert up.decide(checked, PIN)['action'] == 'refuse'
 
 
-def test_apply_skips_when_gpu_lease_is_held_and_changes_nothing(tmp_path):
-    ops = FakeOps(held=True)
-    code, receipt, saved, _ = run(tmp_path, ops)
-    assert code == 3 and receipt['status'] == 'skipped' and not saved and 'update' not in ops.calls
+def test_minor_check_uses_active_versions_not_pin():
+    checked = report(before=pair(engine='0.2.53'), engine_status='current')
+    checked['control']['offered']['version'] = '0.2.0'
+    assert up.decide(checked, PIN)['action'] == 'refuse'
+    assert up.decide(checked, PIN, allow_minor=True)['action'] == 'update'
 
 
-def test_apply_failed_update_keeps_pin(tmp_path):
-    code, receipt, saved, _ = run(tmp_path, FakeOps(update_ok=False))
-    assert code == 1 and receipt['status'] == 'failed-update' and not saved
-
-
-def test_apply_reverts_on_archive_hash_mismatch(tmp_path):
-    ops = FakeOps(archive='cd' * 32)
-    code, receipt, saved, _ = run(tmp_path, ops)
-    assert code == 1 and 'hash' in receipt['reason'] and 'rollback' in ops.calls and 'gate' not in ops.calls
-
-
-def test_apply_is_idempotent_when_current(tmp_path):
+def test_apply_records_actual_versions_and_only_saves_after_smoke(tmp_path):
     ops = FakeOps()
-    ops.check = lambda tag: report(offered='0.1.52')
-    code, receipt, saved, _ = run(tmp_path, ops)
-    assert code == 0 and receipt['status'] == 'current' and 'update' not in ops.calls and not saved
+    ops.engine, ops.control = '0.1.55', '0.1.56'
+    accepted = []
+
+    def save(pin):
+        assert ops.calls[-1] == 'smoke'
+        accepted.append(pin)
+
+    result = up.apply_update(ops, PIN, tmp_path, tmp_path, save=save)
+    assert result['status'] == 'applied'
+    final, = accepted
+    assert (final['engine'], final['control'], final['release_tag']) == ('0.1.55', '0.1.56', ops.tag)
+    assert final['previous']['engine'] == PIN['engine']
+    assert final['bench_baseline'] is None
+    assert not (tmp_path / 'pending.json').exists()
 
 
-def test_apply_error_after_update_restores_previous_pin(tmp_path):
+def test_control_only_keeps_active_engine_and_its_archive(tmp_path):
+    result, saved = run(tmp_path, FakeOps(engine_status='not-in-feed'))
+    assert result['status'] == 'applied'
+    assert saved[0]['engine'] == PIN['engine']
+    assert saved[0]['engine_archive'] == PIN['engine_archive']
+    assert saved[0]['engine_release_tag'] == PIN['release_tag']
+    assert saved[0]['control'] == '0.1.57'
+
+
+def test_control_only_tracks_a_signed_engine_already_active_outside_the_pin(tmp_path):
+    existing = pair(engine='0.1.55')
+    result, saved = run(tmp_path, FakeOps(engine_status='not-in-feed', before=existing))
+    assert result['status'] == 'applied'
+    assert saved[0]['engine'] == '0.1.55' and saved[0]['active']['engine'] == existing['engine']
+    assert saved[0]['engine_archive'] is None and saved[0]['engine_sha256'] is None
+    with pytest.raises(ValueError, match='signed engine'):
+        strata_pin.validate({**saved[0], 'active': None})
+
+
+def test_failed_smoke_restores_exact_pre_update_pair_even_if_pin_differs(tmp_path):
+    before = pair(engine='0.1.54', control='0.1.55')
+    ops = FakeOps(before=before)
+    ops.gate_passes = False
+    result, saved = run(tmp_path, ops)
+    assert result['status'] == 'reverted' and result['reverted']
+    assert result['restored'] == before == ops.active()
+    assert not saved and not (tmp_path / 'pending.json').exists()
+
+
+def test_failed_smoke_rejects_same_tag_and_hash_but_new_candidates_proceed(tmp_path):
     ops = FakeOps()
-    ops.gate = lambda label, out: (_ for _ in ()).throw(RuntimeError('crash'))
-    code, receipt, saved, pin = run(tmp_path, ops)
-    assert code == 1 and receipt['status'] == 'error' and receipt['reverted'] and saved[-1] == pin
+    ops.gate_passes = False
+    assert run(tmp_path, ops)[0]['status'] == 'reverted'
+    history = up.read_json(tmp_path / 'rejected.json')
+    assert history['candidates'] == [{'tag': ops.tag, 'sha256': {'engine': ENGINE_HASH, 'control': CONTROL_HASH}}]
+    ops.gate_passes = True
+    ops.calls.clear()
+    assert run(tmp_path, ops)[0]['status'] == 'rejected-candidate'
+    assert ops.calls == ['check']
+    ops.tag = 'v0.2.24'
+    assert run(tmp_path, ops)[0]['status'] == 'applied'
 
 
-def test_dry_run_changes_nothing(tmp_path):
+def test_same_tag_with_changed_signed_hash_is_retried(tmp_path):
+    ops = FakeOps(engine_status='current')
+    ops.gate_passes = False
+    assert run(tmp_path, ops)[0]['status'] == 'reverted'
+    ops.control_hash = ops.feed['control']['offered']['sha256'] = '99' * 32
+    ops.gate_passes = True
+    assert run(tmp_path, ops)[0]['status'] == 'applied'
+
+
+@pytest.mark.parametrize('deferral', ['a Strata server is running', 'not enough free RAM'])
+def test_defers_without_rejecting_or_switching_for_unavailable_resources(tmp_path, deferral):
     ops = FakeOps()
-    code, receipt, saved, _ = run(tmp_path, ops, dry_run=True)
-    assert code == 0 and receipt['status'] == 'dry-run' and ops.calls == ['check']
+    ops.admission_error = deferral
+    with pytest.raises(up.Deferred, match=deferral):
+        run(tmp_path, ops)
+    assert ops.calls == ['check'] and not list(tmp_path.iterdir())
 
 
-def test_gate_without_bench_result_reverts_and_empty_baseline_is_no_baseline():
-    import strata_update
-    assert 'no result' in strata_update.regression(None, {'smoke_passed': True, 'exit': 120})
-    empty = {'label': None, 'ids_run': None, 'passed_ids': None, 'decode_tok_s': None}
-    assert strata_update.regression(empty, {'smoke_passed': True, 'ids_run': ['a'], 'passed_ids': ['a']}) is None
+@pytest.mark.parametrize('code,expected,rejected', [(7, 'deferred', False), (5, 'failed-update', True), (6, 'failed-update', False)])
+def test_partial_update_restores_both_and_defers_or_rejects_appropriately(tmp_path, code, expected, rejected):
+    ops = FakeOps()
+    ops.update_error = {'component': 'control', 'status': 'failed', 'exit_code': code, 'error': 'test failure'}
+    result, saved = run(tmp_path, ops)
+    assert result['status'] == expected and result['restored'] == pair()
+    assert not saved and 'smoke' not in ops.calls
+    assert (tmp_path / 'rejected.json').exists() is rejected
+
+
+@pytest.mark.parametrize('name', ['manifest_hash', 'control_hash'])
+def test_hash_mismatch_is_never_smoke_tested_or_saved(tmp_path, name):
+    ops = FakeOps()
+    setattr(ops, name, '88' * 32)
+    result, saved = run(tmp_path, ops)
+    assert result['status'] == 'failed-update' and 'hash' in result['reason']
+    assert 'smoke' not in ops.calls and not saved
+    assert ops.active() == pair()
+
+
+def test_fails_if_apply_does_not_report_activated_versions(tmp_path):
+    ops = FakeOps()
+
+    def missing_versions(decision):
+        ops.active_pair = pair('0.1.56', '0.1.57')
+        return {'ok': True, 'results': [{'component': 'engine', 'changed': True}]}
+
+    ops.run_update = missing_versions
+    result, saved = run(tmp_path, ops)
+    assert result['status'] == 'failed-update'
+    assert ops.active() == pair() and not saved
+
+
+def test_rollback_is_not_successful_when_only_the_engine_was_restored(tmp_path):
+    ops = FakeOps()
+    ops.gate_passes = False
+    original_restore = ops.restore
+    ops.restore = lambda snapshot: {**pair(), 'control': ops.active()['control']}
+    result, saved = run(tmp_path, ops)
+    assert result['status'] == 'failed-rollback' and 'reverted' not in result
+    assert result['recovery_pending'] is True and not saved
+    assert up.read_json(tmp_path / 'pending.json')['before'] == pair()
+    ops.restore = original_restore
+    assert run(tmp_path, ops)[0]['status'] == 'rejected-candidate'
+    assert ops.active() == pair() and not (tmp_path / 'pending.json').exists()
+
+
+def test_busy_during_smoke_restores_without_rejecting(tmp_path):
+    ops = FakeOps()
+
+    def defer(out):
+        raise up.Deferred('not enough RAM')
+
+    ops.gate = defer
+    result, saved = run(tmp_path, ops)
+    assert result['status'] == 'deferred' and result['restored'] == pair()
+    assert not saved and not (tmp_path / 'rejected.json').exists()
+
+
+def test_interrupted_update_recovers_before_reading_newest_feed(tmp_path):
+    ops = FakeOps(engine_status='current', control_status='current')
+    ops.active_pair = pair('0.1.56', '0.1.57')
+    up.write_state(tmp_path / 'pending.json', {'before': pair()})
+    assert run(tmp_path, ops)[0]['status'] == 'current'
+    assert ops.calls == ['restore', 'check']
+    assert ops.active() == pair()
+
+
+@pytest.mark.parametrize('payload,identifier,passed', [
+    ('{"status":"ok","value":42}', 'LSS_CurrentBest_cue_001', True),
+    ('{"status":"ok","value":42.0}', 'LSS_CurrentBest_cue_001', False),
+    ('{"status":"ok","value":42,"value":42}', 'LSS_CurrentBest_cue_001', False),
+    ('{"status":"ok","value":42,"extra":0}', 'LSS_CurrentBest_cue_001', False),
+    ('{"status":"ok","value":42}', 'LSS_currentbest_cue_001', False),
+])
+def test_smoke_checks_strict_schema_and_exact_identifier(payload, identifier, passed):
+    replies = iter([payload, identifier])
+    bodies = []
+
+    def request(path, body=None):
+        if path == '/health':
+            return {'status': 'ok'}
+        if path == '/v1/models':
+            return {'data': [{'id': 'test-model'}]}
+        assert path == '/v1/chat/completions' and body['model'] == 'test-model'
+        bodies.append(body)
+        return {'choices': [{'message': {'content': next(replies)}}]}
+
+    result = up.api_smoke(request)
+    assert result['passed'] is passed
+    form = bodies[0]['response_format']
+    assert form['type'] == 'json_schema' and form['json_schema']['strict'] is True
+    assert form['json_schema']['schema']['additionalProperties'] is False
+
+
+def test_runner_defer_and_no_windows(tmp_path, monkeypatch):
+    def launched(command, **kwargs):
+        assert '--defer-if-busy' in command and '--owned-job' in command
+        assert kwargs['creationflags'] == up.FLAGS and kwargs['stdin'] == up.subprocess.DEVNULL
+        up.write_state(tmp_path / 'deferred.json', {'reason': 'GPU lease held'})
+        return SimpleNamespace(returncode=3)
+
+    monkeypatch.setattr(up.subprocess, 'run', launched)
+    ops = SimpleNamespace(home=tmp_path, model=tmp_path / 'model',
+                          dev=SimpleNamespace(study_duty=lambda: 0.1, performance_args=lambda: []))
+    result = up.run_admitted(ops, {}, tmp_path)
+    assert result == {'status': 'deferred', 'reason': 'GPU lease held'}
+    assert up.EXIT_CODES[result['status']] == 3
+
+
+@pytest.mark.parametrize('busy,reason', [(True, 'GPU lease held'), (False, 'not enough free RAM or commit headroom')])
+def test_strata_gpu_runner_never_waits_for_lease_or_memory(tmp_path, monkeypatch, busy, reason):
+    from scripts import gpu_lease, gpu_run
+
+    def acquire(index, *, on_wait, checkpoint):
+        if busy:
+            on_wait()
+            pytest.fail('the launcher continued waiting for a busy GPU')
+        return nullcontext()
+
+    monkeypatch.setattr(gpu_lease, 'WindowsMutexLease', lambda: SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(gpu_run, '_check_quiet_mode', lambda *args, **kwargs: None)
+    monkeypatch.setattr(gpu_run, 'wait_for_memory', lambda *args, **kwargs: pytest.fail('the launcher waited for RAM'))
+    monkeypatch.setattr(gpu_run, '_run_with_lease', lambda *args: pytest.fail('the worker ran'))
+    monkeypatch.setattr(gpu_run, 'memory_headroom', lambda: (gpu_run.MIN_COMMIT_GB, gpu_run.MIN_RAM_GB - 1))
+    marker = tmp_path / 'deferred.json'
+    args = SimpleNamespace(purpose='Strata update', defer_if_busy=True, ignore_owner_load=True, defer_marker=marker)
+    assert gpu_run._run_reserved(args, ['unused'], {}) == 3
+    assert up.read_json(marker)['reason'] == reason
+
+
+def test_control_switch_saves_upstream_state(monkeypatch):
+    checked = report(engine_status='current')
+    decision = up.decide(checked, PIN) | {'before': checked['active']}
+    events = []
+    state = SimpleNamespace(save=lambda: events.append('save'))
+    row = {'component': 'control', 'changed': True, 'installed_after': '0.1.57'}
+    updater = SimpleNamespace(idle_gate=lambda ctx: ctx.serving(),
+                              update_engine=lambda *args: pytest.fail('unexpected engine switch'),
+                              update_control=lambda *args: events.append('control') or row)
+    monkeypatch.setattr(up, 'memory_blocker', lambda *args: None)
+    ctx = SimpleNamespace(serving=lambda: [])
+    feed = SimpleNamespace(sequence=117)
+    result = up.apply_components(updater, ctx, state, feed, checked, {'decision': decision, 'memory': (10, 20)})
+    assert result['ok'] and result['results'][1] == row
+    assert events == ['control', 'save']
+
+
+def test_changed_signed_package_is_refused_before_either_component_mutates():
+    checked = report()
+    decision = up.decide(checked, PIN) | {'before': checked['active']}
+    now = copy.deepcopy(checked)
+    now['control']['offered']['sha256'] = '10' * 32
+    with pytest.raises(up.Refused, match='signed control package changed'):
+        up.apply_components(None, None, None, SimpleNamespace(sequence=117), now, {'decision': decision})
