@@ -18,17 +18,21 @@ use sha2::{Digest, Sha256};
 
 fn main() {
     match env::args().nth(1).as_deref() {
-        Some("-m") => fake_worker(),
+        Some("-m" | "-B" | "-I") => fake_worker(),
         Some("--scenarios") => scenarios(),
-        _ => assert!(
-            Command::new(env::current_exe().unwrap())
-                .arg("--scenarios")
-                .env_remove("AN_WORKER_PYTHON")
-                .env_remove("AN_MODELS_DIR")
-                .status()
-                .unwrap()
-                .success()
-        ),
+        Some("--cache-scenario") => cache_scenario(&env::args().nth(2).unwrap()),
+        _ => {
+            assert!(
+                Command::new(env::current_exe().unwrap())
+                    .arg("--scenarios")
+                    .env_remove("AN_WORKER_PYTHON")
+                    .env_remove("AN_MODELS_DIR")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            cache_scenarios();
+        }
     }
 }
 
@@ -58,16 +62,19 @@ fn emit(message: Value) {
 }
 
 fn fake_worker() {
-    assert_eq!(env::args().nth(2).as_deref(), Some("an_separation"));
-    assert_eq!(env::args().nth(3).as_deref(), Some("--models-dir"));
-    assert!(Path::new(&env::args().nth(4).unwrap()).is_dir());
+    let args: Vec<_> = env::args().skip_while(|arg| arg != "-m").collect();
+    assert_eq!(args[1..3], ["an_separation", "--models-dir"]);
+    assert!(Path::new(&args[3]).is_dir());
     let mut lines = io::stdin().lock().lines();
     let request: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
     assert_eq!(request["op"], "extract");
     assert_eq!(request["v"], 1);
     let id = request["id"].as_str().unwrap();
-    emit(json!({"v":1,"type":"progress","id":id,"phase":"separating","provider":"fake"}));
     let sound = request["sounds"][0].as_str().unwrap();
+    if matches!(sound, "numba cache" | "library caches") {
+        write_worker_caches(sound);
+    }
+    emit(json!({"v":1,"type":"progress","id":id,"phase":"separating","provider":"fake"}));
     match sound {
         "cancel me" => {
             let cancel: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
@@ -89,6 +96,203 @@ fn fake_worker() {
                     {"text":"rain","status":"none","files":[]},
                     {"text":"other","status":"held","files":[]}],
                 "provenance":{"worker_version":"fake-v1","recipe_id":"fake-recipe","engines_used":{"models":{"fake":{}}}}}));
+        }
+    }
+}
+
+const LIBRARY_CACHES: [(&str, &str); 7] = [
+    ("MPLCONFIGDIR", "matplotlib"),
+    ("CUDA_CACHE_PATH", "cuda"),
+    ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
+    ("TORCH_EXTENSIONS_DIR", "torch-extensions"),
+    ("PYTORCH_KERNEL_CACHE_PATH", "torch-kernels"),
+    ("TRITON_CACHE_DIR", "triton"),
+    ("LIBROSA_CACHE_DIR", "librosa"),
+];
+
+fn write_worker_caches(sound: &str) {
+    // Model Numba's in-tree fallback on a write failure or with an inherited in-tree locator.
+    let numba = PathBuf::from(env::var_os("NUMBA_CACHE_DIR").unwrap());
+    assert!(numba.is_absolute());
+    let locator = env::var("NUMBA_CACHE_LOCATOR_CLASSES").unwrap_or_default();
+    let result = fs::write(numba.join("compiled.nbi"), b"compiled");
+    if locator == "InTreeCacheLocator" || result.is_err() {
+        assert_ne!(locator, "UserProvidedCacheLocator");
+        fs::write(
+            env::current_exe().unwrap().with_file_name("compiled.nbi"),
+            b"fallback",
+        )
+        .unwrap();
+    }
+    if sound == "library caches" {
+        for (variable, _) in LIBRARY_CACHES {
+            let path = PathBuf::from(env::var_os(variable).unwrap());
+            assert!(path.is_absolute(), "{variable}");
+            fs::write(path.join("cache-entry"), variable).unwrap();
+        }
+    }
+}
+
+fn cache_scenarios() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = root.join("releases").join("a".repeat(64));
+    let runtime = release.join("runtime/worker-111111111111");
+    let external_runtime = root.join("external-runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::create_dir(&external_runtime).unwrap();
+    fs::create_dir(release.join("models")).unwrap();
+    fs::write(
+        release.join("bundle.json"),
+        r#"{"worker":{"name":"worker-111111111111"}}"#,
+    )
+    .unwrap();
+    let app = release.join("audio-next.exe");
+    let development_app = root.join("audio-next.exe");
+    let external_python = external_runtime.join("python.exe");
+    let executable = env::current_exe().unwrap();
+    for path in [
+        &app,
+        &runtime.join("python.exe"),
+        &development_app,
+        &external_python,
+    ] {
+        if fs::hard_link(&executable, path).is_err() {
+            fs::copy(&executable, path).unwrap();
+        }
+    }
+    let mut failed = Vec::new();
+    for (case, cwd, state) in [
+        ("release", release.as_path(), "."),
+        ("runtime", external_runtime.as_path(), "."),
+        ("numba", root, "./numba-state"),
+        ("overrides", root, "./override-state"),
+        #[cfg(windows)]
+        ("read-only", root, "./read-only-state"),
+    ] {
+        let mut command = Command::new(if case == "runtime" {
+            &development_app
+        } else {
+            &app
+        });
+        command
+            .args(["--cache-scenario", case])
+            .current_dir(cwd)
+            .env("AN_STATE_DIR", state)
+            .env_remove("NUMBA_CACHE_LOCATOR_CLASSES");
+        if case == "runtime" {
+            command
+                .env("AN_WORKER_PYTHON", &external_python)
+                .env("AN_MODELS_DIR", release.join("models"));
+        }
+        if case == "numba" {
+            command.env("NUMBA_CACHE_LOCATOR_CLASSES", "InTreeCacheLocator");
+        }
+        if case == "overrides" {
+            for (variable, _) in LIBRARY_CACHES {
+                command.env(variable, &runtime);
+            }
+        }
+        let success = command.status().unwrap().success();
+        let worker = if case == "runtime" {
+            &external_runtime
+        } else {
+            &runtime
+        };
+        let runtime_cache = ["compiled.nbi", "cache-entry"].map(|name| worker.join(name));
+        if runtime_cache.iter().any(|path| path.is_file()) {
+            failed.push(case);
+            for path in runtime_cache.into_iter().filter(|path| path.is_file()) {
+                eprintln!(
+                    "{case}: worker wrote {} into its runtime",
+                    path.file_name().unwrap().display()
+                );
+                fs::remove_file(path).unwrap();
+            }
+        } else if !success {
+            failed.push(case);
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "Worker cache scenarios failed: {failed:?}"
+    );
+}
+
+fn cache_scenario(case: &str) {
+    let root = PathBuf::from(env::var_os("AN_STATE_DIR").unwrap());
+    fs::create_dir_all(&root).unwrap();
+    let database = root.join("catalogue.sqlite3");
+    let source = root.join("input.wav");
+    fs::write(&source, wav(1)).unwrap();
+    let mut catalogue = Catalogue::open(&database).unwrap();
+    let candidates = catalogue.scan([&source]).unwrap();
+    let an_core::Registration::Registered { track_id, .. } =
+        catalogue.register(&candidates).unwrap()[0]
+    else {
+        panic!("input was not registered")
+    };
+    let cache = root.join("worker-cache");
+    #[cfg(windows)]
+    if case == "read-only" {
+        let numba = cache.join("numba");
+        fs::create_dir_all(&numba).unwrap();
+        let acl = Command::new("icacls.exe")
+            .arg(&numba)
+            .args(["/deny", "*S-1-1-0:(WD,AD)"])
+            .output()
+            .unwrap();
+        assert!(acl.status.success(), "{:?}", acl);
+        assert!(fs::create_dir_all(&numba).is_ok());
+        assert_eq!(
+            fs::write(numba.join("probe"), b"test").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    let runner = ExtractionRunner::start(&database, &root).unwrap();
+    let request = if case == "overrides" {
+        "library caches"
+    } else {
+        "numba cache"
+    };
+    let id = catalogue
+        .submit_extraction(runner.root(), track_id, request)
+        .unwrap();
+    let job = wait_for(&catalogue, id, |j| {
+        matches!(j.state.as_str(), "completed" | "failed")
+    });
+    match case {
+        "release" | "runtime" | "read-only" => {
+            if case != "read-only" {
+                assert!(!cache.exists(), "cache was created in the {case}");
+            }
+            let expected = if case == "read-only" {
+                "not writable"
+            } else {
+                "release or worker runtime"
+            };
+            assert_eq!(job.state, "failed");
+            assert!(
+                job.reason.as_deref().is_some_and(|s| s.contains(expected)),
+                "{:?}",
+                job.reason
+            );
+        }
+        _ => {
+            assert_eq!(job.state, "completed", "{:?}", job.reason);
+            assert_eq!(
+                fs::read(cache.join("numba/compiled.nbi")).unwrap(),
+                b"compiled"
+            );
+            assert!(!root.join("extraction-staging/worker-cache").exists());
+            if case == "overrides" {
+                for (variable, dir) in LIBRARY_CACHES {
+                    assert_eq!(
+                        fs::read_to_string(cache.join(dir).join("cache-entry")).unwrap(),
+                        variable
+                    );
+                }
+            }
         }
     }
 }
