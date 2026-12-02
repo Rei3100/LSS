@@ -2,13 +2,7 @@
   "permissions": {
     "allow": [
       "Bash(gh pr merge --auto --squash *)",
-      "PowerShell(gh pr merge --auto --squash *)",
-      "Bash(C:/ProgramData/DevEnv/gates/gated-gh.cmd *)",
-      "PowerShell(C:/ProgramData/DevEnv/gates/gated-gh.cmd *)",
-      "Bash(C:/ProgramData/DevEnv/gates/lss-gh.cmd *)",
-      "PowerShell(C:/ProgramData/DevEnv/gates/lss-gh.cmd *)",
-      "Bash(C:/ProgramData/DevEnv/gates/deploy-gated.cmd *)",
-      "PowerShell(C:/ProgramData/DevEnv/gates/deploy-gated.cmd *)"
+      "PowerShell(gh pr merge --auto --squash *)"
     ],
     "deny": [
       "Bash(gh pr merge *--admin*)",
