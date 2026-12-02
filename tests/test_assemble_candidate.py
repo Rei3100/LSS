@@ -180,6 +180,21 @@ def test_output_inside_a_finished_candidate_is_refused(inputs):
     assert not (output / "models" / "nested").exists()
 
 
+def test_nested_run_that_created_models_first_does_not_break_the_enclosing_run(inputs, monkeypatch):
+    output = inputs[4]
+    copy_new = assemble.copy_new
+
+    def copy_after_nested_parent(original, target):
+        monkeypatch.setattr(assemble, "copy_new", copy_new)
+        # A nested run passed its first check before the reservation and created its parent directory.
+        (output / "models").mkdir()
+        copy_new(original, target)
+
+    monkeypatch.setattr(assemble, "copy_new", copy_after_nested_parent)
+    run(inputs)
+    assert sorted(path.name for path in output.iterdir()) == ["audio-next.exe", "models", "runtime"]
+
+
 def test_repo_subdirectory_still_keeps_candidates_outside_the_checkout(inputs, capsys):
     repo, exe, worker, models, _, commit = inputs
     (repo / "scripts").mkdir()

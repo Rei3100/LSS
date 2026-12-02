@@ -36,6 +36,13 @@ def reserve_output(output, repo, exe, worker, models, executable):
         gate.require(not path.resolve(strict=True).is_relative_to(output),
                      f"Input lies inside the output directory: {path}")
 
+    def inside_another_output():
+        return any((parent / ".assemble.lock").exists() or (parent / executable).exists()
+                   for parent in output.parents)
+
+    # Checked before creating any directory, so a nested run does not create directories inside an
+    # enclosing candidate that is already being assembled, and checked again after reserving below.
+    gate.require(not inside_another_output(), f"Output directory lies inside another reserved output: {output}")
     created = []
     try:
         directory = prefix
@@ -61,8 +68,7 @@ def reserve_output(output, repo, exe, worker, models, executable):
             # enclosing reservation, or the enclosing candidate's executable once that run has finished (the
             # executable is copied before any directory a nested output could use), and an enclosing output
             # sees the nested one's directories as content.
-            gate.require(not any((parent / ".assemble.lock").exists() or (parent / executable).exists()
-                                 for parent in output.parents),
+            gate.require(not inside_another_output(),
                          f"Output directory lies inside another reserved output: {output}")
             gate.require(not any(child != reservation for child in output.iterdir()),
                          f"Output directory is not empty: {output}")
@@ -122,7 +128,8 @@ def assemble(repo, commit, exe, worker, models, output):
         for relative, path in gate.tree_files(worker, shared=True):
             copy_new(path, worker_target / relative)
         models_target = output / layout["models"]["directory"]
-        models_target.mkdir()
+        # A refused nested run may have created this directory in the moment before it saw the reservation.
+        models_target.mkdir(exist_ok=True)
         for relative, path in sources.items():
             copy_new(path, models_target / relative)
         gate.verify_models(gate.root_path(models_target), required)
