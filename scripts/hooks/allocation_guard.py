@@ -47,8 +47,9 @@ def window_pace(window, used, resets_at, now):
     left = max(timedelta(0), datetime.fromtimestamp(resets_at, timezone.utc) - now)
     elapsed = min(1.0, max(0.0, 1 - left / length))
     expected = round(TARGET * elapsed, 1)
+    # Pushing needs a clear lag (SLACK); holding back needs only being past the line.
     return {'window': window, 'used': used, 'expected': expected, 'behind': used < expected - SLACK,
-            'ahead': used > expected + SLACK, 'resets_jst': datetime.fromtimestamp(resets_at, JST).strftime('%m-%d %H:%M'),
+            'ahead': used > expected, 'resets_jst': datetime.fromtimestamp(resets_at, JST).strftime('%m-%d %H:%M'),
             'minutes_left': int(left.total_seconds() // 60)}
 
 
@@ -107,7 +108,7 @@ def stop_decision(event, state, now):
         usage = None
     found = pace(usage, now)
     if found and found['near_limit']:
-        return None
+        return None   # within 2 points of the target: never push Claude toward its limit, even when idle
     running = event.get('background_tasks')
     idle = isinstance(running, list) and not running
     if found and found['more_wanted']:
@@ -127,7 +128,12 @@ def record_usage(event, state, now):
     limits = event.get('rate_limits')
     if not isinstance(limits, dict):
         return None
-    doc = {'recorded_at': now.isoformat(), 'rate_limits': {k: limits[k] for k in WINDOWS if isinstance(limits.get(k), dict)}}
+    kept = {}
+    for window in WINDOWS:   # only the percentage and reset time, never other fields the harness may add
+        item = limits.get(window)
+        if isinstance(item, dict):
+            kept[window] = {key: item[key] for key in ('used_percentage', 'resets_at') if key in item}
+    doc = {'recorded_at': now.isoformat(), 'rate_limits': kept}
     path = Path(state) / USAGE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + f'.{os.getpid()}.tmp')
@@ -156,9 +162,9 @@ def status_line(doc, now):
                       f"->{r['resets_jst'][-5:]}" for r in found['windows'].values())
 
 
-def main(argv=None):
+def main(argv=None, now=None):
     mode = (argv or sys.argv[1:] or [''])[0]
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     try:
         event = json.loads(sys.stdin.buffer.read(1024 * 1024) or b'{}')
         state = state_dir()

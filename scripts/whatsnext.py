@@ -332,7 +332,7 @@ def claude_usage(state_root=None, now=None):
     import datetime as dt
     sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
     import allocation_guard
-    root = Path(state_root) if state_root else _strata_ledger().LEDGER.parent
+    root = Path(state_root) if state_root else allocation_guard.state_dir()   # where the statusLine writes
     now = now or dt.datetime.now(dt.timezone.utc)
     try:
         doc = json.loads((root / allocation_guard.USAGE_FILE).read_text(encoding="utf-8"))

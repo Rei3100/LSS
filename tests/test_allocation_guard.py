@@ -41,6 +41,9 @@ def test_more_wanted_when_short_window_behind_and_weekly_not_ahead():
     # A weekly window far ahead of its line holds the short window back.
     found = subject.pace(usage((11, timedelta(hours=1)), (90, timedelta(days=5))), NOW)
     assert not found['more_wanted']
+    # Past the weekly line by less than the slack is still ahead: 24 h before reset the line is 84.9%.
+    found = subject.pace(usage((11, timedelta(hours=1)), (90, timedelta(hours=24))), NOW)
+    assert found['windows']['seven_day']['expected'] == 84.9 and not found['more_wanted']
 
 
 def test_near_limit_never_pushes():
@@ -84,9 +87,10 @@ def test_stop_allows_outside_a_long_run_or_near_the_limit(tmp_path):
 def test_statusline_records_usage_and_prints_pace(tmp_path, monkeypatch, capsys):
     event = {'rate_limits': {'five_hour': {'used_percentage': 11, 'resets_at': (NOW + timedelta(hours=4)).timestamp()},
                              'other': {'x': 1}}}
+    event['rate_limits']['five_hour']['account_id'] = 'should-not-be-kept'
     doc = subject.record_usage(event, tmp_path, NOW)
     saved = json.loads((tmp_path / subject.USAGE_FILE).read_text(encoding='utf-8'))
-    assert saved == doc and list(saved['rate_limits']) == ['five_hour']
+    assert saved == doc and saved['rate_limits'] == {'five_hour': {'used_percentage': 11, 'resets_at': event['rate_limits']['five_hour']['resets_at']}}
     assert subject.status_line(doc, NOW) == '5h 11%/20% ->16:30'
     assert subject.record_usage({}, tmp_path, NOW) is None and subject.status_line(None, NOW) == 'usage: not reported yet'
 
@@ -95,9 +99,9 @@ def test_main_never_fails_and_prints_a_block_decision(tmp_path, monkeypatch, cap
     root = state(tmp_path)
     monkeypatch.setattr(subject, 'state_dir', lambda: root)
     monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'{"background_tasks": []}')))
-    assert subject.main(['stop']) == 0
+    assert subject.main(['stop'], now=NOW) == 0
     assert json.loads(capsys.readouterr().out)['decision'] == 'block'
     seen = json.loads((root / subject.STOP_EVENT_FILE).read_text(encoding='utf-8'))
     assert seen['keys'] == ['background_tasks'] and seen['background_tasks'] == 0
     monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'not json')))
-    assert subject.main(['stop']) == 0 and capsys.readouterr().out == ''
+    assert subject.main(['stop'], now=NOW) == 0 and capsys.readouterr().out == ''
