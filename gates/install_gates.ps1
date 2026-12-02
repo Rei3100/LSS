@@ -8,7 +8,9 @@ param(
     [string]$Target = $(if ($env:LSS_DEPLOY_GATE_HOME) { $env:LSS_DEPLOY_GATE_HOME }
                        else { 'C:\ProgramData\DevEnv\gates' }),
     [string]$Python,
-    [string]$NormalUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    [string]$NormalUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+    [string]$Git,
+    [string]$Gh
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Target) { throw 'Set LSS_DEPLOY_GATE_HOME, LSS_PRIVATE_ROOT or -Target' }
@@ -59,10 +61,26 @@ function Resolve-GateGitPath([string]$Path) {
     return [IO.Path]::GetFullPath($executables[0])
 }
 function Get-GateToolRecord([string]$Name, [string]$Path) {
+    $unsafePath = '["%!\r\n]'
+    if ($Path -match $unsafePath) { throw "Unsafe $Name path" }
     $Path = [IO.Path]::GetFullPath($Path)
     if ($Name -eq 'git') { $Path = Resolve-GateGitPath $Path }
+    if ($Path -match $unsafePath) { throw "Unsafe $Name path" }
     Assert-AdministratorPath $Path (Split-Path -Parent $Path)
-    return @{path=$Path; sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+    # Hash the open stream so provider resolution cannot suppress the read under -WhatIf.
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        return @{path=$Path; sha256=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()}
+    } finally {
+        $stream.Dispose()
+    }
+}
+function Resolve-GateToolPath([string]$Name, [string]$Path) {
+    if ($Path) { return $Path }
+    $command = Get-Command -Name "$Name.exe" -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $command) { throw "Cannot find $Name.exe in the administrator's PATH" }
+    return $command.Path
 }
 $plan = [ordered]@{ trusted_main=$TrustedMain; repository=$Repository; target=$targetPath;
     python=$pythonPath; source='gates/'; manifest='gates-manifest.json';
@@ -75,13 +93,20 @@ if (-not $WhatIfPreference) {
         throw 'Elevation required; no files were changed'
     }
     if (-not $PSCmdlet.ShouldProcess($targetPath, 'Install integrated gate copy and protect ACL')) { return }
-    $tools = [ordered]@{}
-    foreach ($name in @('git', 'gh')) {
-        $command = Get-Command -Name "$name.exe" -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if (-not $command) { throw "Cannot find $name.exe in the administrator's PATH" }
-        $tools[$name] = Get-GateToolRecord $name $command.Path
+}
+$tools = [ordered]@{}
+$toolPaths = [ordered]@{git=$Git; gh=$Gh}
+foreach ($name in $toolPaths.Keys) {
+    $path = $null
+    try {
+        $path = Resolve-GateToolPath $name $toolPaths[$name]
+        $tools[$name] = Get-GateToolRecord $name $path
+    } catch {
+        if (-not $WhatIfPreference) { throw }
+        $tools[$name] = @{path=$path; refused=$_.Exception.Message}
     }
+}
+if (-not $WhatIfPreference -or ($Git -and $tools.git.sha256)) {
     $gitPath = $tools.git.path
 }
 if (-not $WhatIfPreference -or $TrustedMain) {
@@ -100,7 +125,10 @@ if (-not $WhatIfPreference -or $TrustedMain) {
 }
 if ($WhatIfPreference) {
     $plan.deploy_root = $DeployRoot
-    $plan | ConvertTo-Json
+    $plan.tools = $tools
+    # Refusal reasons can be localized; print the plan as UTF-8 whatever the console code page is.
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $plan | ConvertTo-Json -Depth 3
     return
 }
 if (-not $DeployRoot -or -not $ApprovalFile) { throw 'Supply -DeployRoot (or its configured variable) and -ApprovalFile.' }
