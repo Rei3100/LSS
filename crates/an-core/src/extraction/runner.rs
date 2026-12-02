@@ -217,13 +217,30 @@ struct Input {
     destination: PathBuf,
 }
 
+/// The worker command. Libraries that cache compiled code (numba through librosa) write to `cache`, because the
+/// deployed worker runtime must stay identical to its manifest and may be read-only.
+fn worker_command(python: &Path, models: &Path, deployed: bool, cache: &Path) -> Result<Command> {
+    let numba = cache.join("numba");
+    fs::create_dir_all(&numba)?;
+    let mut command = Command::new(python);
+    if deployed {
+        command.args(["-I", "-B", "-X", "utf8"]);
+    }
+    command
+        .args(["-m", "an_separation", "--models-dir"])
+        .arg(models)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("NUMBA_CACHE_DIR", &numba);
+    Ok(command)
+}
+
 struct Worker {
     child: Child,
     messages: mpsc::Receiver<io::Result<String>>,
 }
 
 impl Worker {
-    fn start(catalogue: &Catalogue) -> Result<Self> {
+    fn start(catalogue: &Catalogue, cache: &Path) -> Result<Self> {
         let exe = env::current_exe().ok();
         let (configured_python, configured_models) = if bundled_release(exe.as_deref()).is_some() {
             (None, None)
@@ -239,15 +256,9 @@ impl Worker {
             configured_models,
             exe.as_deref(),
         )?;
-        let mut command = Command::new(&python);
-        if deployed_python {
-            command.args(["-I", "-B", "-X", "utf8"]);
-        }
+        let mut command = worker_command(&python, &models, deployed_python, cache)?;
         // GUI builds can have no inherited stderr handle. Python redirects diagnostics here.
         command
-            .args(["-m", "an_separation", "--models-dir"])
-            .arg(models)
-            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -398,6 +409,21 @@ mod worker_path_tests {
     use super::*;
 
     #[test]
+    fn compiled_code_caches_go_to_state_not_the_worker_runtime() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = temp.path().join("state").join("worker-cache");
+        let command = worker_command(Path::new("python.exe"), Path::new("models"), true, &cache)?;
+        let numba = command
+            .get_envs()
+            .find(|(key, _)| *key == "NUMBA_CACHE_DIR")
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from);
+        assert_eq!(numba, Some(cache.join("numba")));
+        assert!(cache.join("numba").is_dir());
+        Ok(())
+    }
+
+    #[test]
     fn bundled_release_uses_its_own_worker_and_models() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let releases = temp.path().join("releases");
@@ -546,7 +572,12 @@ fn run_job(
     }
 
     let output = attempt.path().join("output");
-    let mut worker = Worker::start(catalogue)?;
+    // Next to the staging folder, never inside it (reconcile owns its entries) or in the worker runtime.
+    let cache = staging
+        .parent()
+        .ok_or("The extraction staging folder has no parent")?
+        .join("worker-cache");
+    let mut worker = Worker::start(catalogue, &cache)?;
     let request_id = id.to_string();
     worker.send(
         json!({"v":1,"op":"extract","id":request_id,"input":unicode_path(&path)?,
