@@ -273,8 +273,93 @@ def test_thread_list_reads_only_the_assigned_branch_threads(publication, capsys)
     assert not any("mutation" in " ".join(argv) for argv, _ in calls)
 
 
-@pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor", "private_text",
-                                  "private_text_at_cut"])
+PRIVATE = "synthetic-" + "private-phrase"
+
+
+@pytest.mark.parametrize("body", [
+    PRIVATE,
+    "x" * 3990 + PRIVATE,                       # passes only if the check reads past the printed 4,000
+    "x" * 3995 + PRIVATE,                       # straddles the cut
+    "see \\u0073ynthetic-private-phrase",      # a written escape that resolves to the literal
+])
+def test_thread_list_withholds_only_the_text_that_fails_the_checks(publication, capsys, body):
+    runner, calls, _ = publication
+    pages = [thread_page([thread("PRRT_a", "fine"), thread("PRRT_b", body)])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    captured = capsys.readouterr()
+    assert "private-phrase" not in captured.out + captured.err
+    rows = [json.loads(line) for line in captured.out.splitlines()]
+    assert [row["thread"] for row in rows] == ["PRRT_a", "PRRT_b"]
+    assert rows[0]["comments"][0]["body"] == "fine"
+    assert rows[1]["comments"][0] == {"author": "bot", "body": None, "body_withheld": True}
+    assert rows[1]["path"] == "x.py" and rows[1]["line"] == 3
+
+
+def test_thread_list_withholds_a_failing_path_and_author(publication, capsys):
+    runner, calls, _ = publication
+    node = thread("PRRT_a", "fine")
+    node["path"] = PRIVATE + ".py"
+    node["comments"]["nodes"][0]["author"] = {"login": PRIVATE}
+    pages = [thread_page([node])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    captured = capsys.readouterr()
+    assert "private-phrase" not in captured.out + captured.err
+    row = json.loads(captured.out)
+    assert row["path"] is None and row["path_withheld"]
+    assert row["comments"][0] == {"author": None, "author_withheld": True, "body": "fine", "truncated": False}
+
+
+@pytest.mark.parametrize("field", ["thread", "more_comments", "isResolved", "isOutdated", "line"])
+def test_thread_list_prints_nothing_when_structure_is_unexpected(publication, capsys, field):
+    runner, calls, _ = publication
+    node = thread("PRRT_a", "fine")
+    if field == "thread":
+        node["id"] = PRIVATE
+    elif field == "more_comments":
+        node["comments"]["pageInfo"]["hasNextPage"] = PRIVATE
+    else:
+        node[field] = PRIVATE
+    pages = [thread_page([node])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) != 0
+    captured = capsys.readouterr()
+    assert captured.out == "" and "private-phrase" not in captured.err
+
+
+def test_rejected_numbers_are_not_echoed(publication, capsys):
+    runner, _, _ = publication
+    for argv in (["thread-list", "--pr", PRIVATE], ["thread-list", "--pr=" + PRIVATE]):
+        with pytest.raises(SystemExit):
+            gh.main(argv, runner=runner)
+        captured = capsys.readouterr()
+        assert "private-phrase" not in captured.out + captured.err
+
+
+def test_thread_list_prints_no_backslash_so_nothing_decodes_further(publication, capsys):
+    runner, calls, _ = publication
+    body = "regex a\\s+b and \\x5cu0073 and \\\\n"
+    pages = [thread_page([thread("PRRT_a", body)])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    out = capsys.readouterr().out
+    printed = json.loads(out)["comments"][0]["body"]
+    assert out.isascii()
+    assert "\\" not in printed and printed == body.replace("\\", "\u2216")
+    # A backslash inside a private literal prints as U+2216 and no longer forms it.
+    pages = [thread_page([thread("PRRT_b", "see synthetic\\-private-phrase")])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, [], pages)) == 0
+    printed = json.loads(capsys.readouterr().out)["comments"][0]["body"]
+    assert printed == "see synthetic\u2216-private-phrase"
+
+
+def test_thread_list_keeps_other_threads_when_one_value_is_withheld(publication, capsys):
+    runner, calls, _ = publication
+    pages = [thread_page([thread("PRRT_a", "Cook" + "ie: ok"), thread("PRRT_b", "fine")])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["thread"] for row in rows] == ["PRRT_a", "PRRT_b"]
+    assert rows[1]["comments"][0]["body"] == "fine"
+
+
+@pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor"])
 def test_thread_list_prints_nothing_unless_complete_and_clean(publication, capsys, case):
     runner, calls, replies = publication
     pages = [thread_page([thread("PRRT_a", "fine")], "c1"), thread_page([thread("PRRT_b", "fine")])]
@@ -282,12 +367,8 @@ def test_thread_list_prints_nothing_unless_complete_and_clean(publication, capsy
         replies["pr_branch"] = "codex/other"
     elif case == "page_branch":
         pages[1] = thread_page([thread("PRRT_b", "fine")], branch="codex/other")
-    elif case == "repeated_cursor":
-        pages = [thread_page([], "c1"), thread_page([], "c1"), thread_page([])]
-    elif case == "private_text":
-        pages[1] = thread_page([thread("PRRT_b", "synthetic-" + "private-phrase")])
     else:
-        pages[1] = thread_page([thread("PRRT_b", "x" * 3990 + "synthetic-" + "private-phrase")])
+        pages = [thread_page([], "c1"), thread_page([], "c1"), thread_page([])]
     assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 1
     captured = capsys.readouterr()
     assert captured.out == "" and "BLOCK" in captured.err

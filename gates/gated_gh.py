@@ -75,6 +75,13 @@ def numeric_id(value):
     return value
 
 
+def positive_number(value):
+    # The rejected value is never echoed: argparse would otherwise print it before any check runs.
+    if not re.fullmatch(r"[0-9]{1,20}", value) or not int(value):
+        raise argparse.ArgumentTypeError("Expected a positive number")
+    return int(value)
+
+
 def format_review_record(record, head):
     """Validate design 7.3 identity/completion fields and emit the collector format."""
     if not isinstance(record, dict):
@@ -124,14 +131,14 @@ def main(argv=None, *, runner=run):
         p = sub.add_parser(name, allow_abbrev=False)
         p.add_argument("--reason-file", type=Path, required=True)
         if name == "review-record":
-            p.add_argument("--pr", type=int, required=True)
+            p.add_argument("--pr", type=positive_number, required=True)
         else:
             p.add_argument("--thread", required=True)
     p = sub.add_parser("thread-list", allow_abbrev=False)
-    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--pr", type=positive_number, required=True)
     sub.add_parser("push", allow_abbrev=False)
     p = sub.add_parser("ci-rerun", allow_abbrev=False)
-    p.add_argument("--run-id", type=int, required=True)
+    p.add_argument("--run-id", type=positive_number, required=True)
     args = parser.parse_args(argv)
     try:
         # owner/name comes from the machine, not the public tree (no account names in it).
@@ -270,8 +277,8 @@ def main(argv=None, *, runner=run):
                       "repos/" + REPOSITORY + "/issues/comments/" + args.comment_id])
         elif args.operation == "thread-list":
             # Read only: lists the assigned branch's review threads so they can be answered and resolved.
-            # Comment text is data written by others; it is printed, never acted on. Every string passes the
-            # publication checks first, and nothing is printed unless the whole listing is complete and clean.
+            # Comment text is data written by others; it is printed, never acted on. Nothing is printed unless
+            # the listing is complete; each value that fails the publication checks is withheld.
             if args.pr <= 0:
                 raise ValueError("Invalid pull request")
             info = json.loads(runner(["gh", "pr", "view", str(args.pr), "--repo", "github.com/" + REPOSITORY,
@@ -299,23 +306,59 @@ def main(argv=None, *, runner=run):
                     for comment in node["comments"]["nodes"]:
                         text = comment["body"]
                         comments.append({"author": (comment.get("author") or {}).get("login"),
-                                         "body": text, "truncated": len(text) > 4000})
+                                         "body": text, "truncated": isinstance(text, str) and len(text) > 4000})
                     rows.append({"thread": node["id"], "isResolved": node["isResolved"],
                                  "isOutdated": node["isOutdated"], "path": node["path"], "line": node["line"],
                                  "comments": comments,
                                  "more_comments": node["comments"]["pageInfo"]["hasNextPage"]})
                 if not threads["pageInfo"]["hasNextPage"]:
+                    def shown(value):
+                        # A printed value carries no backslash, so its JSON line decodes to exactly the text that
+                        # was checked: no escape (of any kind or depth) can turn into something else when read.
+                        return value.replace("\\", "\u2216") if isinstance(value, str) else None
+
+                    def clean(value):
+                        # Both the original value (as text and with escapes resolved) and the printed form pass.
+                        if not isinstance(value, str):
+                            return False
+                        check = guard.Reporter(reporter.literals)
+                        check.text("<incoming>", value)
+                        check.content("<incoming>", value.encode("utf-8"))
+                        check.text("<incoming>", shown(value))
+                        return not check.findings
+                    lines = []
                     for row in rows:
-                        # Raw strings: JSON escaping must not hide private literals.
-                        for value in [row["path"] or ""] + [part for c in row["comments"]
-                                                            for part in (c["author"] or "", c["body"])]:
-                            reporter.text("<incoming>", value)
-                    if reporter.findings:
-                        raise ValueError("Incoming text rejected")
-                    for row in rows:
+                        # Structure is not text: anything other than the expected types stops the listing.
+                        if (not re.fullmatch(r"PRRT_[A-Za-z0-9_=-]{1,200}", str(row["thread"]))
+                                or not isinstance(row["thread"], str) or not clean(row["thread"])
+                                or any(type(row[k]) is not bool for k in ("isResolved", "isOutdated",
+                                                                         "more_comments"))
+                                or not (row["line"] is None or type(row["line"]) is int)
+                                or (row["line"] is not None and not clean(str(row["line"])))):
+                            raise ValueError("Unexpected review thread data")
+                        # A value that fails the publication checks is withheld, not printed. The thread id,
+                        # state and line still print, so the thread can be found, answered and resolved.
+                        if clean(row["path"]):
+                            row["path"] = shown(row["path"])
+                        else:
+                            row["path"], row["path_withheld"] = None, True
                         for comment in row["comments"]:
-                            comment["body"] = comment["body"][:4000]   # shortened only after the full text passed
-                        print(json.dumps(row, ensure_ascii=False))
+                            if clean(comment["author"]):
+                                comment["author"] = shown(comment["author"])
+                            else:
+                                comment["author"], comment["author_withheld"] = None, True
+                            text = comment["body"]
+                            printed = shown(text)[:4000] if isinstance(text, str) else None
+                            if clean(text) and clean(printed):
+                                comment["body"] = printed
+                            else:
+                                # Nothing derived from withheld text (not even its length) is printed.
+                                del comment["truncated"]
+                                comment["body"], comment["body_withheld"] = None, True
+                        # ASCII: any console code page can write it; its only backslashes are JSON's own escapes.
+                        lines.append(json.dumps(row, ensure_ascii=True))
+                    for line in lines:
+                        print(line)
                     return 0
                 cursor = threads["pageInfo"]["endCursor"]
                 if not cursor or cursor in seen:
