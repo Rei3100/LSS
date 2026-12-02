@@ -53,6 +53,55 @@ def codex_refuses_gh(rules: Path, run=subprocess.run) -> bool | None:
         m.get("matchedPrefix") == ["gh"] and m.get("decision") == "forbidden" for m in matched)
 
 
+GATE_HOME = Path(r"C:\ProgramData\DevEnv\gates")
+# Administrators, SYSTEM and TrustedInstaller, and the same replace/create rights as gates/install_gates.ps1
+# (CreateFiles is the WriteData bit; WriteAttributes alone is accepted by the installer too).
+GATE_OWNER_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$write = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, CreateDirectories, CreateFiles'
+$gateHome = $env:ENV_CHECK_GATE_HOME
+foreach ($path in @($gateHome, [IO.Path]::GetDirectoryName($gateHome))) {
+  $acl = Get-Acl -LiteralPath $path
+  if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { 'FAIL'; exit }
+  foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+        -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+        ($rule.FileSystemRights -band $write)) { 'FAIL'; exit }
+  }
+}
+'PASS'
+"""
+
+
+def gate_home(env) -> Path | None:
+    """The installed gate directory: an override for test installations, else the fixed path."""
+    value = env.get("LSS_DEPLOY_GATE_HOME")
+    if value:
+        return Path(value) if Path(value).is_absolute() else None
+    return GATE_HOME if os.name == "nt" else None
+
+
+def gate_home_owner(folder: Path | None) -> str:
+    """PASS when the gate directory and its parent can be written only by administrators.
+
+    The permission rules allow the entry points at a fixed path, so a directory the ordinary user
+    created or can write there would run without a prompt; this is reported at every start.
+    """
+    if folder is None or not folder.is_dir():
+        return "UNKNOWN"
+    if not shutil.which("pwsh"):
+        return "UNKNOWN"
+    try:
+        proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", GATE_OWNER_SCRIPT],
+                              capture_output=True, text=True, timeout=30,
+                              env={**os.environ, "ENV_CHECK_GATE_HOME": str(folder)})
+        answer = (proc.stdout or "").strip() if isinstance(proc.stdout, str) else ""
+    except (OSError, subprocess.SubprocessError):
+        return "UNKNOWN"
+    return answer if getattr(proc, "returncode", 1) == 0 and answer in ("PASS", "FAIL") else "UNKNOWN"
+
+
 def check(root: Path = ROOT, environ=None) -> dict:
     env = os.environ if environ is None else environ
     checks = {}
@@ -114,11 +163,8 @@ def check(root: Path = ROOT, environ=None) -> dict:
             checks[name] = "FAIL"
     checks["state_junction"] = "FAIL" if (root / ".state").is_symlink() or (
         (root / ".state").exists() and (root / ".state").resolve() != root.resolve() / ".state") else "PASS"
-    try:
-        private = devenv_vars.get("PRIVATE_ROOT", env)
-    except devenv_vars.ConflictError:
-        private = None
-    folder = Path(private) / "bin" if private and Path(private).is_absolute() else None
+    folder = gate_home(env)
+    checks["gate_home_owner"] = gate_home_owner(folder)
     checks["gate_manifest"] = "UNKNOWN"
     if folder is not None and (folder / "gates-manifest.json").is_file():
         try:
