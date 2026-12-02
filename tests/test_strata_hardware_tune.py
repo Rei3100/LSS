@@ -1,17 +1,7 @@
 """A faster setting cannot win after a quality or repeatability failure."""
-try:
-    from scripts.dev_state import dev_evidence_root
-except ModuleNotFoundError:  # Direct execution outside the checkout root.
-    from dev_state import dev_evidence_root
+from tests.strata_evidence_import import load_strata_evidence
 
-import importlib.util
-from pathlib import Path
-
-
-ARTIFACT = dev_evidence_root(Path(__file__).resolve().parents[1]) / 'release-evidence/strata-matrix-20261029/hardware_tune.py'
-spec = importlib.util.spec_from_file_location('strata_hardware_tune', ARTIFACT)
-tune = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tune)
+tune = load_strata_evidence('hardware_tune')
 
 
 def measured(settings, seconds, **changes):
