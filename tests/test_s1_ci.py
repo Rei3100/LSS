@@ -256,11 +256,14 @@ def test_installed_manifest_checks_all_files_and_substituted_cmd(tmp_path, monke
     import hashlib
     folder = tmp_path / "bin"
     folder.mkdir()
-    sources = {"example.py": b"pass\n", "lss-gh.cmd": b'@"__LSS_GATE_PYTHON__" -I -B gate.py\r\n'}
+    # The renamed entry point carries the new marker; one from before the rename the former one.
+    sources = {"example.py": b"pass\n", "lss-gh.cmd": b'@"__LSS_GATE_PYTHON__" -I -B gate.py\r\n',
+               "gated-gh.cmd": b'@"__DEVENV_GATE_PYTHON__" -I -B gate.py\r\n'}
     python = "synthetic-python.exe"
     files = []
     for name, raw in sources.items():
-        installed = raw.replace(b"__LSS_GATE_PYTHON__", python.encode())
+        installed = raw.replace(b"__LSS_GATE_PYTHON__", python.encode()).replace(
+            b"__DEVENV_GATE_PYTHON__", python.encode())
         (folder / name).write_bytes(installed)
         files.append({"path": name, "source_blob": "a" * 40, "sha256": hashlib.sha256(installed).hexdigest()})
     manifest = {"schema_version": 2, "source_commit": "b" * 40, "python": python, "files": files}
@@ -487,14 +490,15 @@ def test_unrelated_fence_tag_is_ignored(review, monkeypatch):
     ("local-records", "claude", "codex"),
 ])
 def test_wrapper_record_collects_and_passes_review_gate(review, monkeypatch, mode, implementation, reviewer):
-    from gates import lss_gh
+    from gates import gated_gh
     pr, policy, _ = review
     policy["mode"] = mode
     pr["implementation_engines"] = [implementation]
     receipt = {**pr["reviews"][0]["receipt"], "review_id": 123}
     record = {**pr["reviews"][0]["receipt"], "engine": reviewer, "complete": True,
               "summary": "Independent synthetic review", "findings_p0p1": 0, "unresolved_p0p1": 0}
-    posted = lss_gh.format_review_record(record, pr["head_sha"])
+    posted = gated_gh.format_review_record(record, pr["head_sha"])
+    assert posted.startswith("```dev-review-record\n")
     class API:
         repo = "synthetic/repo"
         association = "OWNER"
@@ -576,3 +580,10 @@ def test_an_unclosed_fence_is_not_a_record():
 
 def test_a_record_with_windows_line_ends_is_read():
     assert ci.embedded_records("```dev-review-record\r\n{\"a\": 1}\r\n```", ci.RECORD_TAGS) == [{"a": 1}]
+
+
+def test_both_github_entry_points_run_the_renamed_gate():
+    gates = Path(__file__).resolve().parents[1] / "gates"
+    new = (gates / "gated-gh.cmd").read_bytes()
+    assert new == (gates / "lss-gh.cmd").read_bytes()
+    assert b'"%~dp0gated_gh.py"' in new and b"__DEVENV_GATE_PYTHON__" in new

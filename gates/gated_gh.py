@@ -89,7 +89,7 @@ def format_review_record(record, head):
     if (type(record.get("findings_p0p1")) is not int or record["findings_p0p1"] < 0
             or type(record.get("unresolved_p0p1")) is not int):
         raise ValueError("Invalid independent review finding counts")
-    return "```lss-review-record\n" + json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n```"
+    return "```dev-review-record\n" + json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n```"
 
 
 def main(argv=None, *, runner=run):

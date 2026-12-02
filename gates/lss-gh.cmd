@@ -1,4 +1,4 @@
 @echo off
 setlocal
-"__LSS_GATE_PYTHON__" -I -B "%~dp0lss_gh.py" %*
+"__DEVENV_GATE_PYTHON__" -I -B "%~dp0gated_gh.py" %*
 exit /b %errorlevel%
