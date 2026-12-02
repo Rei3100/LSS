@@ -46,10 +46,10 @@ def window_pace(window, used, resets_at, now):
     length = WINDOWS[window]
     left = max(timedelta(0), datetime.fromtimestamp(resets_at, timezone.utc) - now)
     elapsed = min(1.0, max(0.0, 1 - left / length))
-    expected = round(TARGET * elapsed, 1)
-    # Pushing needs a clear lag (SLACK); holding back needs only being past the line.
-    return {'window': window, 'used': used, 'expected': expected, 'behind': used < expected - SLACK,
-            'ahead': used > expected, 'resets_jst': datetime.fromtimestamp(resets_at, JST).strftime('%m-%d %H:%M'),
+    line = TARGET * elapsed
+    # Pushing needs a clear lag (SLACK); holding back needs only being past the line (compared unrounded).
+    return {'window': window, 'used': used, 'expected': round(line, 1), 'behind': used < line - SLACK,
+            'ahead': used > line, 'resets_jst': datetime.fromtimestamp(resets_at, JST).strftime('%m-%d %H:%M'),
             'minutes_left': int(left.total_seconds() // 60)}
 
 
@@ -84,6 +84,19 @@ def pace(usage, now):
     return {'windows': rows, 'more_wanted': wanted, 'near_limit': near_limit}
 
 
+def recorded_near_limit(usage, now):
+    """True when any recorded window that has not reset yet is within 2 points of the target, however old the
+    record is: usage only grows until the reset, so a stale near-limit reading still holds."""
+    limits = usage.get('rate_limits') if isinstance(usage, dict) else None
+    for item in (limits or {}).values():
+        if not isinstance(item, dict):
+            continue
+        used, resets = item.get('used_percentage'), item.get('resets_at')
+        if type(used) in (int, float) and type(resets) in (int, float) and resets > now.timestamp()                 and used >= TARGET - 2:
+            return True
+    return False
+
+
 def long_run_active(state, now):
     try:
         data = json.loads((Path(state) / LONG_RUN_FILE).read_text(encoding='utf-8-sig'))
@@ -104,8 +117,12 @@ def stop_decision(event, state, now):
         return None
     try:
         usage = json.loads((Path(state) / USAGE_FILE).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        usage = None   # the statusLine has not reported: decide by background work alone
     except (OSError, ValueError):
-        usage = None
+        return None    # an unreadable record is an error, and errors allow the stop
+    if recorded_near_limit(usage, now):
+        return None
     found = pace(usage, now)
     if found and found['near_limit']:
         return None   # within 2 points of the target: never push Claude toward its limit, even when idle
@@ -132,7 +149,9 @@ def record_usage(event, state, now):
     for window in WINDOWS:   # only the percentage and reset time, never other fields the harness may add
         item = limits.get(window)
         if isinstance(item, dict):
-            kept[window] = {key: item[key] for key in ('used_percentage', 'resets_at') if key in item}
+            used, resets = item.get('used_percentage'), item.get('resets_at')
+            if type(used) in (int, float) and 0 <= used <= 100 and type(resets) in (int, float):
+                kept[window] = {'used_percentage': used, 'resets_at': resets}
     doc = {'recorded_at': now.isoformat(), 'rate_limits': kept}
     path = Path(state) / USAGE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)

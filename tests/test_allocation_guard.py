@@ -105,3 +105,28 @@ def test_main_never_fails_and_prints_a_block_decision(tmp_path, monkeypatch, cap
     assert seen['keys'] == ['background_tasks'] and seen['background_tasks'] == 0
     monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'not json')))
     assert subject.main(['stop'], now=NOW) == 0 and capsys.readouterr().out == ''
+
+
+def test_stale_near_limit_record_still_allows_the_stop(tmp_path):
+    root = state(tmp_path, usage((98, timedelta(hours=1)), recorded=NOW - timedelta(minutes=40)))
+    assert subject.stop_decision({'background_tasks': []}, root, NOW) is None
+
+
+def test_unreadable_usage_record_allows_the_stop(tmp_path):
+    root = state(tmp_path)
+    (root / subject.USAGE_FILE).write_text('{broken', encoding='utf-8')
+    assert subject.stop_decision({'background_tasks': []}, root, NOW) is None
+
+
+def test_weekly_ahead_is_compared_before_rounding():
+    # 7 days minus 3.4 h before reset the line is about 97.0%; 2 days in it is a fraction above a rounded value.
+    resets = NOW + timedelta(days=7) * (1 - 50 / 99) + timedelta(seconds=1)
+    row = subject.window_pace('seven_day', 50.0, resets.timestamp(), NOW)
+    assert row['expected'] == 50.0 and row['ahead']
+
+
+def test_statusline_drops_invalid_values(tmp_path):
+    event = {'rate_limits': {'five_hour': {'used_percentage': {'account_id': 'x'}, 'resets_at': 1},
+                             'seven_day': {'used_percentage': 30, 'resets_at': (NOW + timedelta(days=1)).timestamp()}}}
+    doc = subject.record_usage(event, tmp_path, NOW)
+    assert list(doc['rate_limits']) == ['seven_day']
