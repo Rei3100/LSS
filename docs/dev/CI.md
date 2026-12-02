@@ -129,7 +129,8 @@ nor reads global profiles, sandbox logs or credentials. It never prints environm
 values. Runtime hook injection, ACLs, trust, real sandbox enforcement, state guard
 behavior and GitHub administrative facts remain `UNKNOWN` pending their own checks.
 
-By default the installer writes `bin/gates-manifest.json` under `LSS_PRIVATE_ROOT` with
+By default the installer writes `gates-manifest.json` in `C:\ProgramData\DevEnv\gates`
+(`LSS_DEPLOY_GATE_HOME` overrides it for a test installation) with
 `schema_version: 2` and a `files` array of `path`, `source_blob` and `sha256`.
 Every listed file is checked against its installed hash and
 `origin/main:gates/<path>` when available. For each `.cmd` entry point,

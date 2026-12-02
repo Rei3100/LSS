@@ -6,7 +6,7 @@ param(
     [string]$ApprovalFile,
     [string]$Repository,
     [string]$Target = $(if ($env:LSS_DEPLOY_GATE_HOME) { $env:LSS_DEPLOY_GATE_HOME }
-                       elseif ($env:LSS_PRIVATE_ROOT) { Join-Path $env:LSS_PRIVATE_ROOT 'bin' }),
+                       else { 'C:\ProgramData\DevEnv\gates' }),
     [string]$Python,
     [string]$NormalUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
