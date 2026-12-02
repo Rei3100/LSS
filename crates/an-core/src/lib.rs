@@ -13,6 +13,7 @@ pub use zip_source::open_zip_audio;
 
 pub use catalogue::{
     LibraryGroup, LibraryGroupPage, LibraryView, Listen, ListenOutcome, ListeningSummary,
+    SourceGroup, SourceGroupTrack, SourceGroupTrackPage,
 };
 pub use catalogue::{TAG_FIELDS, TagChange, TagSnapshot};
 pub mod extraction;

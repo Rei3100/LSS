@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use an_tags::{Artwork, ArtworkSource, Inspection, ItemValue, Resolution, TagType};
@@ -59,6 +60,8 @@ pub enum Classification {
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub(crate) source: Source,
+    pub(crate) folder_roots: Vec<Arc<Path>>,
+    pub(crate) adds_source_membership: bool,
     pub(crate) classification: Classification,
     pub(crate) hash: Option<blake3::Hash>,
     pub(crate) audio: Option<AudioInfo>,
@@ -69,6 +72,10 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    pub fn adds_source_membership(&self) -> bool {
+        self.adds_source_membership
+    }
+
     pub fn source(&self) -> &Source {
         &self.source
     }
@@ -161,6 +168,8 @@ impl Candidate {
     fn unreadable(source: Source, error: impl ToString) -> Self {
         Self {
             source,
+            folder_roots: Vec::new(),
+            adds_source_membership: false,
             classification: Classification::Unreadable {
                 reason: error.to_string(),
             },
@@ -191,6 +200,8 @@ impl Candidate {
         };
         Self {
             source,
+            folder_roots: Vec::new(),
+            adds_source_membership: false,
             classification,
             hash: Some(hash),
             audio,
@@ -272,7 +283,7 @@ where
     let mut pending = Vec::new();
     for path in paths {
         match std::path::absolute(path.as_ref()) {
-            Ok(path) => pending.push(path),
+            Ok(path) => pending.push((path, None)),
             Err(error) => candidates.push(Candidate::unreadable(
                 Source::File(path.as_ref().into()),
                 error,
@@ -281,7 +292,7 @@ where
     }
     pending.reverse();
     let mut dirs = HashSet::new();
-    let mut files = HashSet::new();
+    let mut files = HashMap::new();
     let mut folder_pictures = HashMap::new();
     let mut processed = 0;
     let mut advance = |count| {
@@ -291,23 +302,32 @@ where
         }
     };
     advance(candidates.len());
-    while let Some(path) = pending.pop() {
+    while let Some((path, folder_root)) = pending.pop() {
         let before = candidates.len();
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
+                let root = folder_root
+                    .unwrap_or_else(|| Arc::from(path.components().collect::<PathBuf>()));
                 if let Err(error) =
-                    enqueue_directory(&path, &mut dirs, &mut pending, &mut candidates)
+                    enqueue_directory(&path, &root, &mut dirs, &mut pending, &mut candidates)
                 {
                     candidates.push(Candidate::unreadable(Source::File(path), error));
                 }
             }
             Ok(metadata) if metadata.is_file() => {
-                if files.insert(path.clone())
-                    && let Err(error) =
+                let range = files.entry(path.clone()).or_insert_with(|| {
+                    if let Err(error) =
                         scan_file(&path, &mut candidates, &mut folder_pictures, || advance(1))
-                {
-                    candidates.push(Candidate::unreadable(Source::File(path), error));
-                    advance(1);
+                    {
+                        candidates.push(Candidate::unreadable(Source::File(path), error));
+                        advance(1);
+                    }
+                    before..candidates.len()
+                });
+                if let Some(root) = folder_root {
+                    for candidate in &mut candidates[range.clone()] {
+                        candidate.folder_roots.push(Arc::clone(&root));
+                    }
                 }
                 continue;
             }
@@ -324,11 +344,12 @@ where
 
 fn enqueue_directory(
     path: &Path,
-    dirs: &mut HashSet<PathBuf>,
-    pending: &mut Vec<PathBuf>,
+    root: &Arc<Path>,
+    dirs: &mut HashSet<(PathBuf, Arc<Path>)>,
+    pending: &mut Vec<(PathBuf, Option<Arc<Path>>)>,
     candidates: &mut Vec<Candidate>,
 ) -> io::Result<()> {
-    if !dirs.insert(path.canonicalize()?) {
+    if !dirs.insert((path.canonicalize()?, Arc::clone(root))) {
         return Ok(());
     }
     let mut children = Vec::new();
@@ -345,7 +366,12 @@ fn enqueue_directory(
         }
     }
     children.sort_unstable();
-    pending.extend(children.into_iter().rev());
+    pending.extend(
+        children
+            .into_iter()
+            .rev()
+            .map(|path| (path, Some(Arc::clone(root)))),
+    );
     Ok(())
 }
 
@@ -496,7 +522,7 @@ fn scan_archive(
     Ok(entries)
 }
 
-fn archive_folder(entry: &str) -> &str {
+pub(crate) fn archive_folder(entry: &str) -> &str {
     entry
         .rsplit_once(['/', '\\'])
         .map_or("", |(folder, _)| folder)
