@@ -282,6 +282,7 @@ PRIVATE = "synthetic-" + "private-phrase"
     "x" * 3995 + PRIVATE,                       # straddles the cut
     "see \\u0073ynthetic-private-phrase",      # a written escape that resolves to the literal
     "see synthetic\\-private-phrase",           # a written escape is also read without the backslash
+    "see \\u0073ynthetic\\-private-phrase",     # both kinds of escape in one value
 ])
 def test_thread_list_withholds_only_the_text_that_fails_the_checks(publication, capsys, body):
     runner, calls, _ = publication

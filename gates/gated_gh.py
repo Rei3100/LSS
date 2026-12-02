@@ -323,7 +323,9 @@ def main(argv=None, *, runner=run):
                         check.content("<incoming>", json.dumps(value, ensure_ascii=False).encode("utf-8"))
                         # Any written escape (JSON allows \\/ for /) is also read with its backslashes removed.
                         if "\\" in value:
-                            check.text("<incoming>", value.replace("\\", ""))
+                            resolved = guard.ESCAPED_CHAR.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), value)
+                            for variant in (value, resolved):
+                                check.text("<incoming>", variant.replace("\\", ""))
                         return not check.findings
                     lines = []
                     for row in rows:
@@ -332,7 +334,8 @@ def main(argv=None, *, runner=run):
                                 or not isinstance(row["thread"], str) or not clean(row["thread"])
                                 or any(type(row[k]) is not bool for k in ("isResolved", "isOutdated",
                                                                          "more_comments"))
-                                or not (row["line"] is None or type(row["line"]) is int)):
+                                or not (row["line"] is None or type(row["line"]) is int)
+                                or (row["line"] is not None and not clean(str(row["line"])))):
                             raise ValueError("Unexpected review thread data")
                         # A value that fails the publication checks is withheld, not printed. The thread id,
                         # state and line still print, so the thread can be found, answered and resolved.
