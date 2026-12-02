@@ -182,7 +182,7 @@ def test_local_model_runs_registry_chat_model_with_ledger_suffix(tmp_path):
                            serving=serving, complete=complete)
     status = subject.run_local_model('m', [task], repo, tmp_path / 'out', attempts=2, ledger=True, llm=fake,
                                      ingest=lambda path, note=None, kind_suffix='': ingested.append((path.name, note, kind_suffix)))
-    assert status == 0 and served == [('m', 8192)] and extras == [{'k': 1}]
+    assert status == 0 and served == [('m', 4096)] and extras == [{'k': 1}]
     assert ingested == [('summary.json', 'local model m', '@m')]
     assert json.loads((tmp_path / 'out/summary.json').read_text())['identity']['engine'] == 'llama.cpp:m'
 

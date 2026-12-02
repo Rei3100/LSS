@@ -363,7 +363,7 @@ def run_local_model(name, tasks, repo, out, *, attempts, ledger, llm=None, inges
     model = llm.get_model(name)
     if model.kind != 'chat':
         raise ValueError(f'--local-model {name} is a {model.kind} model, not a chat model')
-    ctx = max(model.ctx, DEFAULT_CTX)
+    ctx = model.ctx   # the registry context is the one its admission estimate covers
     out.mkdir(parents=True, exist_ok=True)
     summary = run_tasks(tasks, repo, out,
                         serving=lambda _name: llm.serving(name, ctx=ctx, purpose='Strata coding tasks'),
