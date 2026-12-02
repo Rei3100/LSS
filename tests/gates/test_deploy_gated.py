@@ -240,6 +240,28 @@ def test_launch_does_not_read_models(candidate, monkeypatch):
         pass
 
 
+def test_launch_starts_after_a_tool_update_and_never_runs_git(candidate, monkeypatch):
+    assert run(candidate) == 0
+    installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
+    Path(installation["tools"]["git"]["path"]).write_bytes(b"updated executable")
+    launched = []
+
+    def launch(command, *, cwd):
+        launched.append(command)
+        return SimpleNamespace(pid=123, poll=lambda: None)
+
+    def unexpected_git(*args):
+        pytest.fail("Launch must not run Git")
+
+    monkeypatch.setattr(gate, "git", unexpected_git)
+    monkeypatch.setattr(gate, "running_executables", lambda pid: [Path(launched[0][0])])
+    monkeypatch.setattr(gate.subprocess, "Popen", launch)
+    assert gate.main(["--installed", "--launch"]) == 0
+    assert len(launched) == 1
+    # Operations that do run Git still refuse the changed tool.
+    assert run(candidate, "--check-only") == 1
+
+
 @pytest.mark.parametrize("release_lock", [True, False])
 def test_launch_retries_busy_deployment_lock(candidate, monkeypatch, capsys, release_lock):
     assert run(candidate) == 0

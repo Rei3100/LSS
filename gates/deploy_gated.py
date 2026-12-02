@@ -789,7 +789,12 @@ def main(argv=None):
         require(args.candidate is not None or not args.recover, "Use --recover with --candidate")
         installation = load(file_at(home, "gates-manifest.json"))
         require(installation["schema_version"] == 2, "Install the current deployment gate")
-        git_token = guard.GIT_EXECUTABLE.set(guard.verified_tools(installation)["git"])
+        if args.launch:
+            # Launching runs neither Git nor gh, so an update of those tools must not stop the approved
+            # application from starting. Any Git call on this path fails at an executable that does not exist.
+            git_token = guard.GIT_EXECUTABLE.set(str(home / "git-is-not-used-by-launch"))
+        else:
+            git_token = guard.GIT_EXECUTABLE.set(guard.verified_tools(installation)["git"])
         root = root_path(installation["deploy_root"])
         if args.launch:
             with deployment_lock(root, wait=2):
