@@ -30,6 +30,7 @@ foreach ($path in @(if ($checkOwner) { $gate, $gateHome, [IO.Path]::GetDirectory
     }
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+            -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
             ($rule.FileSystemRights -band $writeRights)) {
             throw "The deployment gate is writable by a non-administrator: $path"
         }

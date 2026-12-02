@@ -65,6 +65,7 @@ foreach ($path in @($gateHome, [IO.Path]::GetDirectoryName($gateHome))) {
   if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { 'FAIL'; exit }
   foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
     if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+        -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
         ($rule.FileSystemRights -band $write)) { 'FAIL'; exit }
   }
 }
