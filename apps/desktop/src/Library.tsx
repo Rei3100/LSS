@@ -4,13 +4,14 @@ import { desktop, type LibraryView, type TrackDetails, type TrackRow } from './a
 import { audioFormat, duration, unknown } from './format'
 import { DerivedResults, ExtractDialog } from './Extract'
 import { HEADER_HEIGHT, PAGE_SIZE, pageOffset, trackWindowOptions, windowOffsets } from './trackWindow'
-import { LibraryGroups } from './LibraryGroups'
+import { LibraryGroups, SourceGroups } from './LibraryGroups'
 import { ListeningHistory } from './Listening'
 
 const columns = ['#', 'タイトル', 'アーティスト', 'アルバム', '長さ', '形式', '版']
 export type ViewSection = 'all' | LibraryView['kind']
 const views = [
   ['all', 'すべての曲'], ['album', 'アルバム'], ['artist', 'アーティスト'],
+  ['source', '取り込み元'],
   ['recent', '最近の取り込み'], ['frequent', 'よく聴く'],
 ] as const
 const tabs = ['版', '派生', 'タグ', '来歴'] as const
@@ -56,7 +57,8 @@ export function Library(props: LibraryProps) {
       <div className="section-label playlists-label">プレイリストと条件</div>
       <div className="view muted">プレイリストは未設定です</div>
     </aside>
-    {grouped ? <LibraryGroups key={key} albums={section === 'album'} query={query} revision={revision} choose={chooseView} />
+    {view === null && section === 'source' ? <SourceGroups key={revision} choose={chooseView} />
+      : grouped ? <LibraryGroups key={key} albums={section === 'album'} query={query} revision={revision} choose={chooseView} />
       : <TrackList key={key} {...props} />}
     <Inspector track={selection} enqueue={props.enqueue} visible={props.visible} openJobs={props.openJobs}
       playDerived={props.playDerived} historyRevision={historyRevision} />
@@ -90,6 +92,7 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
   const items = virtual.getVirtualItems()
   const offsets = (total === null ? [0] : windowOffsets(items)).join(',')
   const rowAt = (index: number) => pages.get(pageOffset(index))?.[index % PAGE_SIZE]
+  const rowId = (track: TrackRow) => track.sourceLocation ? 'source-track-' + track.sourceLocation.fileId : 'track-' + track.id
 
   useEffect(() => {
     if (error || !offsets) return
@@ -134,7 +137,7 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
         const page = await desktop.viewPage(view, query, offset, Math.min(PAGE_SIZE, start + length - offset))
         ids.push(...page.rows.map(track => track.id))
       }
-      return ids
+      return [...new Set(ids)]
     }
     void idsInRange().then(ids => {
       if (mounted.current) selectIds(keep ? [...new Set([...selectedIds, ...ids])] : ids)
@@ -173,12 +176,14 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
 
   const heading = view?.kind === 'album' ? view.album ?? 'アルバム不明'
     : view?.kind === 'artist' ? view.artist ?? 'アーティスト不明'
+    : view?.kind === 'source' ? view.path
     : section === 'all' && query ? '検索結果' : views.find(([kind]) => kind === section)?.[1]
+  const canGoBack = view?.kind === 'album' || view?.kind === 'artist' || view?.kind === 'source'
   return <main className="library" data-testid={'library-tracks-' + section}>
       <div className="heading">
-        {(view?.kind === 'album' || view?.kind === 'artist') && <button data-testid="library-back-to-groups"
+        {canGoBack && <button data-testid="library-back-to-groups"
           onClick={() => changeSection(section)}>一覧へ戻る</button>}
-        <h1>{heading}</h1>
+        <h1 className={view?.kind === 'source' ? 'truncate' : undefined} title={view?.kind === 'source' ? view.path : undefined}>{heading}</h1>
         {view?.kind === 'album' && view.artist && <span className="muted">{view.artist}</span>}
         {total !== null && <span className="muted">{total.toLocaleString()} 曲</span>}
         <div className="spacer" />
@@ -198,7 +203,7 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
         aria-multiselectable="true"
         data-testid="library-track-grid"
         aria-rowcount={total === null ? -1 : total + 1}
-        aria-activedescendant={cursorTrack && items.some(item => item.index === cursor) ? 'track-' + cursorTrack.id : undefined}
+        aria-activedescendant={cursorTrack && items.some(item => item.index === cursor) ? rowId(cursorTrack) : undefined}
         onKeyDown={tableKey}
       >
         <div className="track-line table-header" role="row" aria-rowindex={1}>
@@ -216,9 +221,10 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
             if (!track) return <div className="track-line virtual-row muted" key={item.key} style={style} aria-hidden="true">
               <span>{item.index + 1}</span><span>読み込み中…</span>
             </div>
+            const location = track.sourceLocation
             return <div
               key={item.key}
-              id={'track-' + track.id}
+              id={rowId(track)}
               style={style}
               className={'track-line virtual-row track-row' + (track.id === playingId ? ' playing' : '')}
               role="row"
@@ -243,7 +249,9 @@ function TrackList({ query, view, section, changeSection, selectedIds, selectIds
               onDoubleClick={() => play(track)}
             >
               <span role="gridcell">{track.id === playingId ? '▶' : item.index + 1}</span>
-              <span role="gridcell" className="track-title truncate" title={track.title}>{track.title}</span>
+              <span role="gridcell" className="track-title truncate" title={location?.archiveEntry ?? location?.path ?? track.title}>
+                {location?.subFolder && <span className="secondary">{location.subFolder} / </span>}{track.title}
+              </span>
               <span role="gridcell" className="truncate secondary" title={track.artist ?? undefined}>{track.artist ?? '—'}</span>
               <span role="gridcell" className="truncate secondary" title={track.album ?? undefined}>{track.album ?? '—'}</span>
               <span role="gridcell" className="secondary">{duration(track.durationMs)}</span>
@@ -283,6 +291,7 @@ function Inspector({ track, enqueue, visible, openJobs, playDerived, historyRevi
   }, [id])
 
   const detail = details?.id === id ? details : null
+  const location = track?.sourceLocation ?? detail
   return <aside className="inspector panel" aria-label="選択中の曲">
     {visible && extractTrack && <ExtractDialog track={extractTrack} close={() => setExtractTrack(null)}
       openJobs={id => { setTab('派生'); setExtractTrack(null); openJobs(id) }} />}
@@ -331,13 +340,13 @@ function Inspector({ track, enqueue, visible, openJobs, playDerived, historyRevi
           <dt>形式</dt><dd>{audioFormat(track)}</dd>
           <dt>チャンネル</dt><dd>{detail?.channels ?? unknown}</dd>
         </dl>}
-        {tab === '来歴' && (detail ? <dl className="metadata">
-          <dt>元の場所</dt><dd>{detail.path}</dd>
-          {detail.archiveEntry !== null && <><dt>ZIP 内の場所</dt><dd>{detail.archiveEntry}</dd></>}
-          <dt>ファイル ID</dt><dd>{detail.fileId}</dd>
-          <dt>録音 ID</dt><dd>{detail.recordingId ?? unknown}</dd>
-          <dt>盤 ID</dt><dd>{detail.releaseId ?? unknown}</dd>
-          <dt>サイズ</dt><dd>{detail.size.toLocaleString()} バイト</dd>
+        {tab === '来歴' && (location ? <dl className="metadata">
+          <dt>元の場所</dt><dd>{location.path}</dd>
+          {location.archiveEntry !== null && <><dt>ZIP 内の場所</dt><dd>{location.archiveEntry}</dd></>}
+          <dt>ファイル ID</dt><dd>{location.fileId}</dd>
+          <dt>録音 ID</dt><dd>{detail?.recordingId ?? unknown}</dd>
+          <dt>盤 ID</dt><dd>{detail?.releaseId ?? unknown}</dd>
+          <dt>サイズ</dt><dd>{location.size.toLocaleString()} バイト</dd>
         </dl> : <span className="muted">{error ? '詳細を取得できませんでした。' : '詳細を読み込み中…'}</span>)}
         {tab === '来歴' && visible && <ListeningHistory trackId={track.id} revision={historyRevision} />}
       </>}

@@ -164,6 +164,47 @@ fn commands_page_and_search_a_temporary_catalogue() {
 }
 
 #[test]
+fn source_group_commands_use_the_selected_root_and_registered_locations() {
+    let fixture = Fixture::new(NoopPlayer);
+    let nested = fixture.wav("music/disc/first.wav", 1);
+    let root = fixture.temp.path().join("music");
+    let standalone = fixture.scan(&[&nested]);
+    fixture.call(
+        "register_candidates",
+        json!({ "ids": [standalone[0]["candidates"][0]["id"]] }),
+    );
+    let scanned = fixture.scan(&[&root]);
+    let candidate = &scanned[0]["candidates"][0];
+    assert_eq!(candidate["classification"], "new");
+    assert_eq!(
+        fixture.call("register_candidates", json!({ "ids": [candidate["id"]] }))["registered"],
+        1
+    );
+
+    let groups = fixture.call("list_source_groups", json!({}));
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    let group = &groups[0];
+    assert_eq!(group["kind"], "folder");
+    assert_eq!(group["path"], json!(root));
+    let page = fixture.call(
+        "source_group_tracks",
+        json!({
+            "groupId": group["id"], "query": "first", "offset": 0, "limit": 5
+        }),
+    );
+    assert_eq!(page["total"], 1);
+    assert_eq!(
+        Path::new(page["rows"][0]["sourceLocation"]["path"].as_str().unwrap()),
+        nested
+    );
+    assert_eq!(page["rows"][0]["sourceLocation"]["subFolder"], Value::Null);
+    assert_eq!(
+        fixture.scan(&[&root])[0]["candidates"][0]["classification"],
+        "identical"
+    );
+}
+
+#[test]
 fn commands_classify_candidates_and_register_only_the_selection() {
     let fixture = Fixture::new(NoopPlayer);
     let original = fixture.wav("first/風.wav", 1);
