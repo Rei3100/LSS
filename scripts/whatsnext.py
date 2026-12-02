@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 try:
     from . import devenv_vars, pc_state, process_state
@@ -324,6 +325,27 @@ def guarded(check):
         return {"status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"[:200]}
 
 
+def claude_usage(state_root=None, now=None):
+    """Claude 5-hour and weekly use against the straight line to the owner's 99% (scripts/hooks/allocation_guard.py).
+
+    UNKNOWN until the statusLine has recorded rate limits in the last 15 minutes."""
+    import datetime as dt
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+    import allocation_guard
+    root = Path(state_root) if state_root else allocation_guard.state_dir()   # where the statusLine writes
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        doc = json.loads((root / allocation_guard.USAGE_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        doc = None
+    found = allocation_guard.pace(doc, now)
+    long_run = allocation_guard.long_run_active(root, now)
+    if found is None:
+        return {"status": "UNKNOWN", "reason": "no fresh statusLine usage record", "long_run": long_run}
+    return {"status": "MORE_WANTED" if found["more_wanted"] else ("NEAR_LIMIT" if found["near_limit"] else "ON_PACE"),
+            "long_run": long_run, "windows": found["windows"]}
+
+
 def _strata_ledger():
     """Imported when used, so resolving the development state cannot stop the rest of the entry point."""
     try:
@@ -357,6 +379,7 @@ def main():
     result["local_drafting"] = guarded(lambda: local_drafting(
         devenv_vars.get("PRIVATE_ROOT"), _strata_ledger().LEDGER, _strata_ledger().verdict))
     result["scheduled_tasks"] = guarded(lambda: watched_tasks(_strata_ledger().LEDGER.parent))
+    result["claude_usage"] = guarded(claude_usage)
     print(json.dumps(result))
 
 

@@ -442,7 +442,7 @@ fn scan_archive(
 ) -> Result<Vec<Candidate>, ScanError> {
     let mut archive = ZipArchive::new(file.try_clone()?)?;
     let mut entries = Vec::new();
-    let mut sidecars = Vec::new();
+    let mut sidecars: HashMap<String, Vec<PictureLocation>> = HashMap::new();
     for index in 0..archive.len() {
         let entry_name = archive
             .name_for_index(index)
@@ -468,16 +468,15 @@ fn scan_archive(
                 }
                 Ok(bytes)
             });
-            match picture {
-                Ok(Some(art)) => {
-                    sidecars.push(PictureLocation::new(
+            if let Some(art) = picture? {
+                sidecars
+                    .entry(archive_folder(entry.name()).into())
+                    .or_default()
+                    .push(PictureLocation::new(
                         PictureSource::Sidecar(source.clone()),
                         art,
                     ));
-                    return Ok(None);
-                }
-                Err(_) => return Ok(None),
-                Ok(None) => {}
+                return Ok(None);
             }
             let size = entry.size();
             let hash = hash_bytes(&mut entry, size)?;
@@ -513,10 +512,17 @@ fn scan_archive(
         .filter(|candidate| candidate.audio.is_some())
     {
         if let Source::ZipEntry { entry, .. } = &candidate.source {
-            let folder = archive_folder(entry);
-            candidate.pictures.extend(sidecars.iter().filter(|picture|
-                matches!(&picture.source, PictureSource::Sidecar(Source::ZipEntry { entry, .. })
-                    if archive_folder(entry) == folder)).cloned());
+            let mut folder = archive_folder(entry);
+            loop {
+                if let Some(pictures) = sidecars.get(folder) {
+                    candidate.pictures.extend(pictures.iter().cloned());
+                    break;
+                }
+                if folder.is_empty() {
+                    break;
+                }
+                folder = archive_folder(folder);
+            }
         }
     }
     Ok(entries)

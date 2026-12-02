@@ -352,6 +352,99 @@ def server_context(_url):
     return DEFAULT_CTX
 
 
+def summary_snapshot(path, accept):
+    """A private copy of ``path`` when its identity engine passes ``accept``, else None.
+
+    The summary is read once and the copy is what gets ingested, so a concurrent run of the other model that
+    replaces ``summary.json`` in the same --out between the check and the ingest cannot be counted under this
+    run's kinds. The caller deletes the copy."""
+    import tempfile
+    try:
+        raw = Path(path).read_bytes()
+        identity = json.loads(raw.decode('utf-8')).get('identity')
+    except (OSError, ValueError, AttributeError):
+        return None
+    engine = identity.get('engine') if isinstance(identity, dict) else None
+    if not accept(str(engine or '')):
+        return None
+    handle, copy = tempfile.mkstemp(prefix='summary-', suffix='.json', dir=Path(path).parent)
+    with os.fdopen(handle, 'wb') as stream:
+        stream.write(raw)
+    return Path(copy)
+
+
+def ingest_own_summary(path, accept, ingest, **kwargs):
+    try:
+        snapshot = summary_snapshot(path, accept)
+    except OSError as exc:   # the judged work is done; a ledger copy that cannot be written is reported, not fatal
+        print(f'ledger not updated: {exc}', file=sys.stderr)
+        return False
+    if snapshot is None:
+        return False
+    try:
+        ingest(snapshot, **kwargs)
+    finally:
+        try:
+            snapshot.unlink(missing_ok=True)
+        except OSError as exc:   # the rows are already in the ledger; a leftover temporary copy is not a failure
+            print(f'temporary ledger copy not removed: {exc}', file=sys.stderr)
+    return True
+
+
+def _quiet_gate():
+    from dev_quiet_mode import GPUDeferred, require_gpu_allowed
+    return GPUDeferred, require_gpu_allowed
+
+
+def _trial_output(out):
+    import strata_trials
+    return strata_trials.output_directory(out)
+
+
+def local_chat_model(name, llm=None):
+    """The registry chat model named by --local-model; raises ValueError for any other name."""
+    if llm is None:
+        import local_llm as llm
+    model = llm.get_model(name)   # an unknown or missing model raises RegistryError, a ValueError
+    if model.kind != 'chat':
+        raise ValueError(f'--local-model {name} is a {model.kind} model, not a chat model')
+    return model
+
+
+def run_local_model(name, tasks, repo, out, *, attempts, ledger, llm=None, ingest=None,
+                    quiet_gate=_quiet_gate, output_directory=_trial_output):
+    """Run the tasks with a registry chat model behind llama-server (local_llm owns the GPU lease and admission).
+
+    The judge loop is the same as for Strata, and so are the output location check and the quiet-mode deferral
+    (exit 3, also when quiet mode starts while waiting for the GPU lease). Ledger rows get the kind suffix
+    ``@name`` so that a different model never opens or closes the Strata Coder's job kinds.
+    """
+    if llm is None:
+        import local_llm as llm
+    deferred, require_gpu_allowed = quiet_gate()
+    model = local_chat_model(name, llm)
+    ctx = model.ctx   # the registry context is the one its admission estimate covers
+    out = output_directory(out)
+    try:
+        require_gpu_allowed()
+        summary = run_tasks(tasks, repo, out,
+                            serving=lambda _name: llm.serving(name, ctx=ctx, purpose='Strata coding tasks'),
+                            complete=llm.complete, extra=dict(model.request),
+                            identify=lambda: {'engine': f'llama.cpp:{name}', 'model': name, 'sha256': model.sha256},
+                            attempts=attempts, context_size=ctx)
+    except deferred as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    print(human(summary))
+    if ledger:
+        if ingest is None:
+            import strata_ledger
+            ingest = strata_ledger.ingest
+        ingest_own_summary(out / 'summary.json', lambda engine: engine == f'llama.cpp:{name}', ingest,
+                           note=f'local model {name}', kind_suffix=f'@{name}')
+    return 0 if summary['status'] == 'PASS' else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tasks')
@@ -361,8 +454,14 @@ def main(argv=None):
     parser.add_argument('--profile', help='Strata model profile (coder, qwen36); default: the policy profile, else coder')
     parser.add_argument('--no-ledger', action='store_true',
                         help='do not append to the shared ledger (comparisons and replays, not cloud work saved)')
+    parser.add_argument('--local-model', metavar='NAME',
+                        help='draft with a chat model from scripts/local_llm_models.json served by llama-server '
+                             'instead of the Strata engine (for a model Strata cannot load, or when the Coder '
+                             'does not fit in memory); its ledger rows are counted as <kind>@NAME')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.local_model and args.profile:
+        parser.error('--local-model cannot be combined with --profile')
     if args.profile:
         devenv_vars.set_both(os.environ, 'STRATA_PROFILE', args.profile)   # inherited by the gpu_run worker
     if not 1 <= args.attempts <= 10:
@@ -375,8 +474,17 @@ def main(argv=None):
         out = Path(args.out).resolve()
         if out == repo:
             raise ValueError('--out must not be the repository root')
+        if args.local_model:
+            local_chat_model(args.local_model)   # before anything under --out is touched
         if not args.worker:
             preflight_judges(tasks, repo)
+            # Check the location first, then drop a summary left by an earlier run (of either model), so it can
+            # never be ingested as this run's result.
+            out = _trial_output(out)
+            (out / 'summary.json').unlink(missing_ok=True)
+        if args.local_model:
+            return run_local_model(args.local_model, tasks, repo, out, attempts=args.attempts,
+                                   ledger=not args.no_ledger)
         import strata_queue
         import strata_dev as runtime
         if args.worker:
@@ -402,9 +510,10 @@ def main(argv=None):
                    '--repo', str(repo), '--out', str(out), '--attempts', str(args.attempts), '--worker']
         command[4:4] = runtime.performance_args()
         status = runtime.supervise_trial(command, out, admission=runtime.admission_requirements(profile))
-        if (out / 'summary.json').is_file() and not args.no_ledger:
+        if not args.no_ledger:
             import strata_ledger
-            strata_ledger.ingest(out / 'summary.json', note=None if profile == 'coder' else f'profile {profile}')   # net-value ledger: strata_ledger.py gate <kind>
+            ingest_own_summary(out / 'summary.json', lambda engine: not engine.startswith('llama.cpp:'),
+                               strata_ledger.ingest, note=None if profile == 'coder' else f'profile {profile}')   # net-value ledger: strata_ledger.py gate <kind>
         return status
     except (OSError, ValueError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
