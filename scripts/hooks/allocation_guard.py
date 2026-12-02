@@ -64,12 +64,19 @@ def pace(usage, now):
         recorded = datetime.fromisoformat(usage['recorded_at'])
     except (KeyError, TypeError, ValueError):
         return None
-    if recorded.tzinfo is None or now - recorded > FRESH:
+    if recorded.tzinfo is None:
         return None
     rows = {}
     for window in WINDOWS:
         item = (usage.get('rate_limits') or {}).get(window)
         if not isinstance(item, dict):
+            continue
+        # A window carried over from an earlier statusLine report keeps the time it was measured.
+        try:
+            measured = datetime.fromisoformat(item['recorded_at']) if 'recorded_at' in item else recorded
+        except (TypeError, ValueError):
+            continue
+        if measured.tzinfo is None or now - measured > FRESH:
             continue
         used, resets = item.get('used_percentage'), item.get('resets_at')
         if type(used) not in (int, float) or type(resets) not in (int, float) or resets <= now.timestamp():
@@ -173,17 +180,22 @@ def record_usage(event, state, now):
         if isinstance(item, dict):
             used, resets = item.get('used_percentage'), item.get('resets_at')
             if type(used) in (int, float) and 0 <= used <= 100 and type(resets) in (int, float):
-                kept[window] = {'used_percentage': used, 'resets_at': resets}
+                kept[window] = {'used_percentage': used, 'resets_at': resets, 'recorded_at': now.isoformat()}
     path = Path(state) / USAGE_FILE
     # The statusLine may send only one window; keep the other's earlier reading until it resets.
     try:
-        previous = json.loads(path.read_text(encoding='utf-8')).get('rate_limits') or {}
+        earlier = json.loads(path.read_text(encoding='utf-8'))
+        previous = earlier.get('rate_limits') or {}
+        earlier_at = earlier.get('recorded_at')
     except (OSError, ValueError, AttributeError):
-        previous = {}
+        previous, earlier_at = {}, None
     for window in WINDOWS:
         item = previous.get(window) if isinstance(previous, dict) else None
         if window not in kept and isinstance(item, dict) and type(item.get('resets_at')) in (int, float)                 and item['resets_at'] > now.timestamp() and type(item.get('used_percentage')) in (int, float):
-            kept[window] = {'used_percentage': item['used_percentage'], 'resets_at': item['resets_at']}
+            measured = item.get('recorded_at', earlier_at)
+            if isinstance(measured, str):   # without a measurement time the carried reading could pass as fresh
+                kept[window] = {'used_percentage': item['used_percentage'], 'resets_at': item['resets_at'],
+                                'recorded_at': measured}
     doc = {'recorded_at': now.isoformat(), 'rate_limits': kept}
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + f'.{os.getpid()}.tmp')

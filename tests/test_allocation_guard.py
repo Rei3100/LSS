@@ -90,7 +90,8 @@ def test_statusline_records_usage_and_prints_pace(tmp_path, monkeypatch, capsys)
     event['rate_limits']['five_hour']['account_id'] = 'should-not-be-kept'
     doc = subject.record_usage(event, tmp_path, NOW)
     saved = json.loads((tmp_path / subject.USAGE_FILE).read_text(encoding='utf-8'))
-    assert saved == doc and saved['rate_limits'] == {'five_hour': {'used_percentage': 11, 'resets_at': event['rate_limits']['five_hour']['resets_at']}}
+    assert saved == doc and saved['rate_limits'] == {'five_hour': {'used_percentage': 11, 'resets_at': event['rate_limits']['five_hour']['resets_at'],
+                                                                     'recorded_at': NOW.isoformat()}}
     assert subject.status_line(doc, NOW) == '5h 11%/20% ->16:30'
     assert subject.record_usage({}, tmp_path, NOW) is None and subject.status_line(None, NOW) == 'usage: not reported yet'
 
@@ -137,10 +138,21 @@ def test_statusline_keeps_the_other_window_until_it_resets(tmp_path):
     subject.record_usage({'rate_limits': {'five_hour': {'used_percentage': 98, 'resets_at': soon}}}, tmp_path, NOW)
     week = {'used_percentage': 40, 'resets_at': (NOW + timedelta(days=2)).timestamp()}
     doc = subject.record_usage({'rate_limits': {'seven_day': week}}, tmp_path, NOW)
-    assert doc['rate_limits']['five_hour'] == {'used_percentage': 98, 'resets_at': soon}
+    assert doc['rate_limits']['five_hour'] == {'used_percentage': 98, 'resets_at': soon, 'recorded_at': NOW.isoformat()}
     later = NOW + timedelta(hours=2)
     doc = subject.record_usage({'rate_limits': {'seven_day': week}}, tmp_path, later)
     assert list(doc['rate_limits']) == ['seven_day']
+
+
+def test_a_carried_window_keeps_its_measurement_time(tmp_path):
+    soon = (NOW + timedelta(hours=1)).timestamp()
+    subject.record_usage({'rate_limits': {'five_hour': {'used_percentage': 10, 'resets_at': soon}}}, tmp_path, NOW)
+    later = NOW + timedelta(hours=1, minutes=-10)
+    week = {'used_percentage': 50, 'resets_at': (NOW + timedelta(days=2)).timestamp()}
+    doc = subject.record_usage({'rate_limits': {'seven_day': week}}, tmp_path, later)
+    # An hour-old 10% reading must not count as fresh just because the weekly window was reported now.
+    result = subject.pace(doc, later)
+    assert result is not None and 'five_hour' not in result['windows'] and not result['more_wanted']
 
 
 def test_uninterpretable_usage_record_allows_the_stop(tmp_path):
