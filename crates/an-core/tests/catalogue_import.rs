@@ -579,6 +579,103 @@ fn checkerboard_bmp() -> Vec<u8> {
     bmp
 }
 
+#[test]
+fn zip_member_errors_keep_readable_siblings_registrable() {
+    let temp = tempdir().unwrap();
+    let zipped = temp.path().join("music.zip");
+    let cover = checkerboard_bmp();
+    let mut archive = ZipWriter::new(File::create(&zipped).unwrap());
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, data) in [
+        ("Album/broken.wav", b"not audio".as_slice()),
+        ("Album/cover.bmp", cover.as_slice()),
+        ("Album/good.wav", wav(440.0).as_slice()),
+    ] {
+        archive.start_file(name, options).unwrap();
+        archive.write_all(data).unwrap();
+    }
+    drop(archive.finish().unwrap());
+
+    // Change the stored cover payload without updating its ZIP checksum.
+    let mut bytes = fs::read(&zipped).unwrap();
+    let offset = bytes
+        .windows(cover.len())
+        .position(|bytes| bytes == cover)
+        .unwrap();
+    bytes[offset] ^= 1;
+    fs::write(&zipped, bytes).unwrap();
+
+    let mut catalogue = Catalogue::open(temp.path().join("catalogue.sqlite")).unwrap();
+    let candidates = catalogue.scan([&zipped]).unwrap();
+    assert_eq!(candidates.len(), 3);
+    for (index, name) in ["broken.wav", "cover.bmp"].into_iter().enumerate() {
+        let candidate = candidate_named(&candidates, name, true);
+        assert_eq!(
+            candidate.source(),
+            &Source::ZipEntry {
+                archive: zipped.clone(),
+                index,
+                entry: format!("Album/{name}"),
+            }
+        );
+        assert!(matches!(
+            candidate.classification(),
+            Classification::Unreadable { reason } if !reason.trim().is_empty()
+        ));
+    }
+    let good = candidate_named(&candidates, "good.wav", true);
+    assert!(matches!(
+        catalogue.register([good]).unwrap().as_slice(),
+        [Registration::Registered { .. }]
+    ));
+}
+
+#[test]
+fn zip_cover_inherits_from_album_folder() {
+    let temp = tempdir().unwrap();
+    let zipped = temp.path().join("music.zip");
+    let cover = checkerboard_bmp();
+    let mut archive = ZipWriter::new(File::create(&zipped).unwrap());
+    for (name, data) in [
+        ("Album/Disc 1/first.wav", wav(440.0).as_slice()),
+        ("Album/Disc 2/second.wav", wav(880.0).as_slice()),
+        ("Album/cover.bmp", cover.as_slice()),
+        ("Album/Disc 1/cover.bmp", cover.as_slice()),
+    ] {
+        archive
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(data).unwrap();
+    }
+    drop(archive.finish().unwrap());
+
+    let mut catalogue = Catalogue::open(temp.path().join("catalogue.sqlite")).unwrap();
+    let candidates = catalogue.scan([&zipped]).unwrap();
+    assert_eq!(candidates.len(), 2);
+    for (name, entry, index) in [
+        ("first.wav", "Album/Disc 1/cover.bmp", 3),
+        ("second.wav", "Album/cover.bmp", 2),
+    ] {
+        let candidate = candidate_named(&candidates, name, true);
+        let [Registration::Registered { file_id, .. }] =
+            catalogue.register([candidate]).unwrap()[..]
+        else {
+            panic!("expected {name} to register");
+        };
+        assert_eq!(
+            catalogue.registered_artwork(file_id).unwrap(),
+            vec![(
+                0,
+                Some(Source::ZipEntry {
+                    archive: zipped.clone(),
+                    index,
+                    entry: entry.into(),
+                }),
+            )]
+        );
+    }
+}
+
 fn wave_with_id3(title: &[u8], cover: &[u8]) -> Vec<u8> {
     let mut frames = Vec::new();
     let mut append = |id: &[u8; 4], data: &[u8]| {
