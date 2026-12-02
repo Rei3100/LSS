@@ -1,9 +1,6 @@
 import json
-from pathlib import Path
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-import strata_ledger as subject
+from scripts import strata_ledger as subject
 
 
 def summary(tmp_path, rows, name='summary.json'):
