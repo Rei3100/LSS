@@ -42,6 +42,10 @@
 
 The gate's code and approvals depend on the administrator-controlled directory, its parent directories and the pinned interpreter, including its libraries. Build provenance and independent review are administrator attestations. The gate checks approved identities and receipt hashes. The gate prevents deployment mistakes, and protection against writes by another process running as the same Windows user depends on an administrator restricting write access to the deployment root with Windows ACLs. Deployment and rollback verify all file hashes. Launch verifies the deployment record, the EXE, the worker interpreter and manifest, and worker files up to 1 MiB by hash, and checks the presence and sizes of the other worker files and models. Keep the deployment directory outside development cleanup roots.
 
+## Prepare a public release
+
+For a release the owner has approved for public distribution, make it easy for someone new to the project to find a compatible package from the project page, follow the setup instructions and provide feedback. State which features the package supports and the terms under which it is distributed. The owner decides what to publish and when.
+
 ## Tester reports
 
 Application logs and bug reports stay on this PC. Logs contain fixed event names, timestamps and numeric fields such as job IDs or OS error codes. Report exports filter older log entries to these same fields. When opening a GitHub Issue based on a report, developers must omit private paths and titles of works.

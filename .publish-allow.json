@@ -1582,7 +1582,7 @@
       "reason": "Claude Design drawing of the project tray icons and cursors (the owner's own design); tests/test_ui_system_assets.py checks the generated assets against it. Reviewed 2026-11-14: geometry notes only."
     },
     "docs/dev/AGENT_PLAYBOOK.md": {
-      "blob_oid": "2899de3aa1625766421396a68bbbd0171e6dd317",
+      "blob_oid": "d7614a3922cd2c3124a519ee9b3890f96e6f07cb",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
@@ -1590,7 +1590,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "1bb7dadc0d1a4c52931c806d07b8d96f425b2206",
+      "blob_oid": "3325576b71dd13a46160f592809665a5ea959b3c",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
@@ -1678,19 +1678,19 @@
       "reason": "Third-party file published verbatim under its upstream licence; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/__init__.py": {
-      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
       "reason": "Third-party file published verbatim under its upstream licence; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/__init__.py": {
-      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
       "reason": "Third-party MIT source published verbatim (upstream package name `models`); restored 2026-11-15 after migration dropped it; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/e2e/__init__.py": {
-      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
       "reason": "Third-party MIT source published verbatim (upstream package name `models`); restored 2026-11-15 after migration dropped it; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/e2e/bandit/__init__.py": {
-      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
       "reason": "Third-party MIT source published verbatim (upstream package name `models`); restored 2026-11-15 after migration dropped it; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/e2e/bandit/bandsplit.py": {

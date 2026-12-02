@@ -28,6 +28,7 @@ React UI (WebView2)  --commands / events-->  Rust core  --JSON lines-->  inferen
 
 - SQLite in WAL mode. Separate tables for work, song, recording, release, track, content (unique content hash and audio properties), location (file or archive member), region, derived item, provenance (inputs, ranges, model and runtime versions, parameters, output hash), preference and history.
 - Each track references content, which can have multiple locations. Imported tag observations belong to content, and track corrections have separate storage. Artwork records identify embedded pictures or sidecars by location.
+- Store analysis with the source asset, the interval it covers, the kind of observation and the analysis revision. Editing, search, repair and extraction can share these records within the recorded interval and asset. Keep direct observations, inferences and externally verified facts distinct.
 - Long jobs never hold a write transaction. Outputs are written to a temporary path, hashed, moved into place, then registered in one short transaction; startup reconciles unregistered outputs.
 - Search: original text, normalised text, reading and aliases. FTS5 trigram for three or more characters and a separate index path for one- and two-character Japanese queries.
 - Fingerprints (Chromaprint and a local landmark index) only propose identities; they never merge or delete on their own.

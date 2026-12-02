@@ -11,12 +11,12 @@
     {
       "path": "ARCHITECTURE.md",
       "class": "architecture",
-      "sha256": "6b811748b89a12c1fdb2395b9802b5d2f25ee841ca00c04d8436cc65b006fab1"
+      "sha256": "e780f74b54b578357f08970f72b851abcdc614a24379cbc6617e163862a8cf42"
     },
     {
       "path": "docs/PRODUCT.md",
       "class": "product_contract",
-      "sha256": "6886c740d1d3c34882c8877f860a3b7b68aea810387e7858c9dc98617530c596"
+      "sha256": "3507c582fd10d1720efc3828159d9a4cc85477aeb2510e31a0f7cb3076b64873"
     },
     {
       "path": "docs/scripts/check_docs.ps1",
@@ -26,7 +26,7 @@
     {
       "path": "docs/dev/AGENT_PLAYBOOK.md",
       "class": "development",
-      "sha256": "785b690afdf7444fbf29a0ba22db2fd511a1425a17f08b53df754cff73130d13"
+      "sha256": "acbe12ffb08208992ea9d3ed9c9be64c35bae59771796438f65a1ca7100a73e9"
     },
     {
       "path": "docs/dev/CI.md",
@@ -41,12 +41,12 @@
     {
       "path": "docs/dev/DATA_LIFECYCLE.md",
       "class": "development",
-      "sha256": "8c6b55047a0bfc8f7d07664d15a89610e5396367e0214e01ba14eaf4943efa26"
+      "sha256": "fdacc9b3b3e9c9ae6616aff5cca96a06e083c47e5867fb69bd17d9a6efd2ba99"
     },
     {
       "path": "docs/dev/RENAMING.md",
       "class": "development",
-      "sha256": "d43eed4ddc53c4b75328781759d5fa1dc68573dfe9dc18d332125b044116ed43"
+      "sha256": "ad89bc47690305d418f97744faf68e7ba7e7d790a5b8624d9da1c9287a616fbc"
     },
     {
       "path": "docs/dev/RESEARCH_TESTS.md",
