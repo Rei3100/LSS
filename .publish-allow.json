@@ -108,6 +108,7 @@
     "scripts/pc_state.py",
     "tests/test_pc_state.py",
     "tests/test_whatsnext_checks.py",
+    "tests/test_whatsnext_storage.py",
     "scripts/dev_launch.py",
     "tests/test_dev_loop_selection.py",
     "docs/dev/CI.md",

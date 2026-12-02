@@ -166,9 +166,14 @@ def check(root: Path = ROOT, environ=None) -> dict:
     folder = gate_home(env)
     checks["gate_home_owner"] = gate_home_owner(folder)
     checks["gate_manifest"] = "UNKNOWN"
-    if folder is not None and (folder / "gates-manifest.json").is_file():
+    manifest_path = folder / "gates-manifest.json" if folder is not None else None
+    try:
+        manifest_available = manifest_path is not None and manifest_path.is_file()
+    except OSError:
+        manifest_available = False
+    if manifest_available:
         try:
-            manifest = json.loads((folder / "gates-manifest.json").read_text(encoding="utf-8-sig"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
             files = manifest["files"]
             if manifest.get("schema_version") not in (1, 2) or not isinstance(files, list) or not files:
                 raise ValueError("Invalid gate manifest")

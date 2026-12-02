@@ -187,5 +187,41 @@
         "path": "scratch"
       }
     ]
+  },
+  "whatsnext_storage": {
+    "about": "whatsnext.py reports free space against free_floor_gb (drive letter to GB; null drops a drive) and measures places in the order configured. A place path can be absolute in the machine overlay, or relative to root_env. A set path_env takes precedence over a relative path. The size kind measures the path, entries measures matching children, scratch_runs reads the machine's scratch_runs.globs for acceptance and post-deploy copies, and merged_worktrees reports branches merged into the local base_ref. Measurements left unfinished by a place limit or the total limit are UNKNOWN. Set a place to null to omit it.",
+    "time_limit_seconds": 1,
+    "total_time_limit_seconds": 6,
+    "free_floor_gb": {
+      "C": 30,
+      "D": 50
+    },
+    "places": {
+      "acceptance_copies": {
+        "kind": "scratch_runs"
+      },
+      "cargo_target": {
+        "kind": "size",
+        "root_env": "WORK_ROOT",
+        "path_env": "CARGO_TARGET_DIR",
+        "path": "cargo-target"
+      },
+      "merged_worktrees": {
+        "kind": "merged_worktrees",
+        "base_ref": "origin/main",
+        "time_limit_seconds": 3
+      },
+      "pytest_temp": {
+        "kind": "entries",
+        "root_env": "WORK_ROOT",
+        "path": "temp",
+        "pattern": "pytest-.*"
+      },
+      "retired_worktrees": {
+        "kind": "entries",
+        "root_env": "WORK_ROOT",
+        "path": "env-build/retired-worktrees"
+      }
+    }
   }
 }
