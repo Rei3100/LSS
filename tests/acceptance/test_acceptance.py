@@ -66,6 +66,42 @@ def test_report_retains_partial_details_and_continues_after_failure(tmp_path):
     assert stages["playback"]["details"] == {"elapsedMs": 100}
 
 
+@pytest.mark.parametrize("opens_after", [1, 2, None], ids=["ready", "delayed", "never-opens"])
+def test_report_keyboard_shortcut_waits_for_dialog(tmp_path, monkeypatch, opens_after):
+    import cdp
+
+    now = 0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(cdp, "time", Mock(monotonic=lambda: now, sleep=sleep))
+    page = Mock()
+    page.eval.side_effect = lambda expression: (
+        expression == "document.querySelector('.report-dialog')?.open"
+        and opens_after is not None and page.key.call_count >= opens_after
+    )
+    folder = tmp_path / "saved-report"
+
+    def save(selector):
+        assert selector == acceptance.testid("save-report")
+        folder.mkdir()
+        (folder / "note.txt").write_text("Acceptance report", encoding="utf-8")
+        (folder / "metadata.json").touch()
+        (folder / "logs.jsonl").touch()
+
+    page.click.side_effect = save
+    if opens_after is None:
+        with pytest.raises(TimeoutError, match="The report keyboard shortcut did not open the dialog"):
+            acceptance.check_tester_report(page, tmp_path, attach_image=False)
+        page.click.assert_not_called()
+    else:
+        assert acceptance.check_tester_report(page, tmp_path, attach_image=False) == folder.name
+        assert page.key.call_count == opens_after
+        page.key.assert_called_with("B", "KeyB", 66, modifiers=10)
+
+
 @pytest.mark.parametrize(("worker", "models", "deployed", "reason"), [
     (None, None, False, "Extraction requires both"),
     ("worker.exe", None, False, "Extraction requires both"),
