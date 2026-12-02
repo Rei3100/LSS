@@ -6,6 +6,7 @@ import { DerivedResults, ExtractDialog } from './Extract'
 import { HEADER_HEIGHT, PAGE_SIZE, pageOffset, trackWindowOptions, windowOffsets } from './trackWindow'
 import { LibraryGroups, SourceGroups } from './LibraryGroups'
 import { ListeningHistory } from './Listening'
+import { Regions } from './Regions'
 
 const columns = ['#', 'タイトル', 'アーティスト', 'アルバム', '長さ', '形式', '版']
 export type ViewSection = 'all' | LibraryView['kind']
@@ -330,6 +331,8 @@ function Inspector({ track, enqueue, visible, openJobs, playDerived, historyRevi
           <div className="muted format">同じ曲の版（録音・盤・ファイルを区別）</div>
           <div className="detail-card"><i className="dot" /><div><strong>原本</strong><div className="muted format">{audioFormat(track)}</div></div></div>
           <span className="muted">別の録音や盤との関係は未確認です。</span>
+          {visible && <Regions key={track.id} trackId={track.id}
+            sampleRate={detail?.sampleRate ?? null} durationSamples={detail?.durationSamples ?? null} />}
         </>}
         {tab === '派生' && visible && <DerivedResults key={track.id} trackId={track.id} play={playDerived} />}
         {tab === 'タグ' && <dl className="metadata">

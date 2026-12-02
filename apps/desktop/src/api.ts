@@ -29,6 +29,15 @@ export interface TrackDetails extends TrackRow {
   archiveEntry: string | null
   size: number
   channels: number | null
+  durationSamples: number | null
+}
+
+export interface SavedRegion {
+  id: number
+  contentId: number
+  sampleRate: number
+  startSample: number
+  endSample: number
 }
 
 export interface TrackPage {
@@ -126,6 +135,10 @@ export const desktop = {
     ? invoke<TrackPage>('search_tracks', { query, offset, limit })
     : invoke<TrackPage>('list_tracks', { offset, limit }),
   details: (trackId: number) => invoke<TrackDetails | null>('get_track_details', { trackId }),
+  listRegions: (trackId: number) => invoke<SavedRegion[]>('list_regions', { trackId }),
+  saveRegion: (trackId: number, startSample: number, endSample: number) =>
+    invoke<SavedRegion>('save_region', { trackId, startSample, endSample }),
+  playRegion: (trackId: number, regionId: number) => invoke<void>('play_region', { trackId, regionId }),
   scan: (paths: string[], scanId: number) => invoke<ImportSource[]>('scan_paths', { paths, scanId }),
   register: (ids: number[]) => invoke<Registration>('register_candidates', { ids }),
   play: (trackId: number, query: string, view: LibraryView | null = null, locationId?: number) =>
