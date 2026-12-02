@@ -15,7 +15,7 @@
    $acceptanceExe = python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --prepare-acceptance $env:AN_ACCEPT_COPY
    ```
 
-   Set `AN_EVIDENCE_DIR` to a directory outside the checkout and `AN_ACCEPT_REAL_INPUT` to an authorized local recording. Run this command from a standard (non-elevated) session:
+   Set `AN_EVIDENCE_DIR` to a directory outside the checkout and the acceptance copy. Set `AN_ACCEPT_REAL_INPUT` to an authorized local recording. Run this command from a standard (non-elevated) session:
 
    ```powershell
    python -B tests/acceptance/run_acceptance.py --exe $acceptanceExe --deployed-worker
@@ -30,8 +30,10 @@
    Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
 
    ```powershell
-   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance
+   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance --discard-acceptance-copy $env:AN_ACCEPT_COPY
    ```
+
+   The command discards the copy after recording the passing receipt. If acceptance fails, keep `result.json` and the logs in `AN_EVIDENCE_DIR` and run the same command with only `--discard-acceptance-copy $env:AN_ACCEPT_COPY` as the action. The discard action requires a matching ownership marker and refuses a copy that fails any validation check.
 
 3. Independently verify the clean integrated build and the acceptance evidence for the same bundle identity. An administrator verifies the main commit through a trusted channel and installs the gate from that commit with PowerShell 7. Supply `-TrustedMain`, `-Repository`, `-DeployRoot`, an administrator-controlled Python 3.11+ via `-Python`, and `-ApprovalFile`. The approval file maps each authorized bundle identity to an object containing the full `source_commit`, the `acceptance_sha256`, and `independent_review: true`. Add an entry only after verifying the build record, receipt and independent review together. Keep the selected and rollback approvals when rotating the installation. Install to a fresh directory under an administrator-controlled parent. To replace an existing installation, have the administrator publish the completed copy at the configured location while the gate is idle. Use a current trusted main commit when authorizing newer builds.
 
