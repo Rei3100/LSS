@@ -21,7 +21,7 @@ import deploy_gated as gate
 
 
 @contextmanager
-def reserve_output(output, repo, exe, worker, models):
+def reserve_output(output, repo, exe, worker, models, executable):
     output = Path(os.path.abspath(output))
     prefix = output
     while prefix != prefix.parent and not os.path.lexists(prefix):
@@ -58,8 +58,11 @@ def reserve_output(output, repo, exe, worker, models):
             raise ValueError(f"Output directory is already reserved: {output}") from error
         try:
             # Each invocation reserves first and checks the others afterwards: a nested output sees the
-            # enclosing reservation, and an enclosing output sees the nested one's directories as content.
-            gate.require(not any((parent / ".assemble.lock").exists() for parent in output.parents),
+            # enclosing reservation, or the enclosing candidate's executable once that run has finished (the
+            # executable is copied before any directory a nested output could use), and an enclosing output
+            # sees the nested one's directories as content.
+            gate.require(not any((parent / ".assemble.lock").exists() or (parent / executable).exists()
+                                 for parent in output.parents),
                          f"Output directory lies inside another reserved output: {output}")
             gate.require(not any(child != reservation for child in output.iterdir()),
                          f"Output directory is not empty: {output}")
@@ -113,7 +116,7 @@ def assemble(repo, commit, exe, worker, models, output):
     models = gate.root_path(models)
     name = worker_name(worker, runtime)
     sources = {relative: gate.file_at(models, relative, shared=True) for relative in required}
-    with reserve_output(output, repo, exe, worker, models) as output:
+    with reserve_output(output, repo, exe, worker, models, layout["executable"]) as output:
         copy_new(exe, output / layout["executable"])
         worker_target = output / runtime["directory"] / name
         for relative, path in gate.tree_files(worker, shared=True):

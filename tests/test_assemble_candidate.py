@@ -172,6 +172,14 @@ def test_nested_assembly_cannot_remove_the_enclosing_candidate(inputs, monkeypat
     assert sorted(path.name for path in output.iterdir()) == ["audio-next.exe", "models", "runtime"]
 
 
+def test_output_inside_a_finished_candidate_is_refused(inputs):
+    output = inputs[4]
+    run(inputs)
+    with pytest.raises(ValueError, match="another reserved output"):
+        run(inputs, output / "models" / "nested")
+    assert not (output / "models" / "nested").exists()
+
+
 def test_repo_subdirectory_still_keeps_candidates_outside_the_checkout(inputs, capsys):
     repo, exe, worker, models, _, commit = inputs
     (repo / "scripts").mkdir()
