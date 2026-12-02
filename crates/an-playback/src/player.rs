@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use an_core::SavedRegion;
+
 use crate::{
     AudioFormat, EqBand, Error, RenderStats, WasapiSink,
     decode::{Source, remap, resample::Sinc},
@@ -111,7 +113,7 @@ pub enum Event {
 
 enum Command {
     Load(Vec<Track>),
-    Start(Vec<Track>, u64),
+    Start(Vec<Track>, u64, Option<SavedRegion>),
     Replace(Vec<Track>, u64, usize),
     Play,
     Pause,
@@ -181,7 +183,16 @@ impl Player {
         tracks
             .iter()
             .try_for_each(|track| validate_gain(track.gain_db))?;
-        self.send(Command::Start(tracks, tag))
+        self.send(Command::Start(tracks, tag, None))
+    }
+
+    /// Audition a saved half-open native sample range as a single-item queue.
+    pub fn start_region(&self, track: Track, region: SavedRegion, tag: u64) -> Result<(), Error> {
+        validate_gain(track.gain_db)?;
+        if region.start_sample >= region.end_sample || region.sample_rate == 0 {
+            return Err(Error::Invalid("invalid saved region"));
+        }
+        self.send(Command::Start(vec![track], tag, Some(region)))
     }
 
     /// Replace the queue while keeping the selected item and its position.
@@ -282,6 +293,8 @@ struct Worker {
     stats: Arc<Counters>,
     reported_underruns: u64,
     queue: Vec<Track>,
+    // A region audition replaces the queue and bounds its first item.
+    region: Option<SavedRegion>,
     index: usize,
     sample: u64,
     source_rate: Option<u32>,
@@ -310,6 +323,7 @@ impl Worker {
             stats,
             reported_underruns: 0,
             queue: Vec::new(),
+            region: None,
             index: 0,
             sample: 0,
             source_rate: None,
@@ -352,21 +366,35 @@ impl Worker {
     fn command(&mut self, command: Command) {
         match command {
             Command::Load(queue) => {
+                self.region = None;
                 self.reset(0, 0);
                 self.queue = queue;
                 self.playing = false;
             }
-            Command::Start(queue, tag) => {
-                self.reset(0, 0);
+            Command::Start(queue, tag, region) => {
+                self.region = region;
+                let sample = self.region_at(0).map_or(0, |region| region.start_sample);
+                self.reset(0, sample);
+                self.source_rate = region.map(|region| region.sample_rate);
                 self.queue = queue;
                 self.playing = true;
                 let _ = self.events.send(Event::QueueLoaded {
                     tag,
                     index: 0,
-                    sample: 0,
+                    sample,
                 });
             }
             Command::Replace(queue, tag, index) => {
+                if !self
+                    .queue
+                    .first()
+                    .zip(queue.first())
+                    .is_some_and(|(old, new)| {
+                        old.path == new.path && old.archive_entry == new.archive_entry
+                    })
+                {
+                    self.region = None;
+                }
                 let (index, sample, rate) = self
                     .queue
                     .get(self.index)
@@ -378,13 +406,18 @@ impl Worker {
                     .map_or((index, 0, None), |index| {
                         (index, self.sample, self.source_rate)
                     });
+                let sample = self.clamp_sample(index, sample);
                 self.reset(index, sample);
                 self.source_rate = rate;
                 self.queue = queue;
                 let _ = self.events.send(Event::QueueLoaded { tag, index, sample });
             }
             Command::Play => {
-                if self.ended {
+                if self.ended
+                    || self
+                        .region_at(self.index)
+                        .is_some_and(|region| self.sample == region.end_sample)
+                {
                     self.select(0, 0, None);
                 }
                 if !self.queue.is_empty() {
@@ -393,7 +426,7 @@ impl Worker {
             }
             Command::Pause => self.set_playing(false),
             Command::Stop => {
-                self.reset(0, 0);
+                self.reset(0, self.clamp_sample(0, 0));
                 self.playing = false;
             }
             Command::Seek(sample) => self.select(self.index, sample, self.source_rate),
@@ -444,9 +477,23 @@ impl Worker {
     }
 
     fn select(&mut self, index: usize, sample: u64, rate: Option<u32>) {
+        let sample = self.clamp_sample(index, sample);
         self.reset(index, sample);
-        self.source_rate = rate;
+        self.source_rate = self
+            .region_at(index)
+            .map(|region| region.sample_rate)
+            .or(rate);
         let _ = self.events.send(Event::Selected { index, sample });
+    }
+
+    fn region_at(&self, index: usize) -> Option<SavedRegion> {
+        self.region.filter(|_| index == 0)
+    }
+
+    fn clamp_sample(&self, index: usize, sample: u64) -> u64 {
+        self.region_at(index).map_or(sample, |region| {
+            sample.clamp(region.start_sample, region.end_sample)
+        })
     }
 
     fn reset(&mut self, index: usize, sample: u64) {
@@ -532,7 +579,20 @@ impl Worker {
         {
             return source;
         }
-        Source::open(&self.queue[index], sample)
+        let region = self.region_at(index);
+        let source = Source::open(
+            &self.queue[index],
+            sample,
+            region.as_ref().map(|region| &region.content_hash),
+        )?;
+        if let Some(region) = region
+            && (source.start != sample || source.format.sample_rate != region.sample_rate)
+        {
+            return Err(Error::Invalid(
+                "audio no longer matches the saved sample range",
+            ));
+        }
+        Ok(source)
     }
 
     fn error(&self, index: usize, error: Error) {
@@ -568,6 +628,10 @@ impl Worker {
                 let next = pipeline.next;
                 self.report();
                 self.close();
+                if next == 1 && self.region.is_some() {
+                    self.finish();
+                    return true;
+                }
                 self.index = next.min(self.queue.len().saturating_sub(1));
                 self.sample = 0;
                 if next == self.queue.len() {
@@ -582,6 +646,13 @@ impl Worker {
         if self.pipeline.is_none() {
             if Instant::now() < self.open_at {
                 return false;
+            }
+            if self
+                .region_at(self.index)
+                .is_some_and(|region| self.sample == region.end_sample)
+            {
+                self.finish();
+                return true;
             }
             return self.open();
         }
@@ -599,7 +670,7 @@ impl Worker {
             Ok(source) => source,
             Err(error) => {
                 self.error(self.index, error);
-                if self.index + 1 < self.queue.len() {
+                if self.region_at(self.index).is_none() && self.index + 1 < self.queue.len() {
                     self.index += 1;
                     self.sample = 0;
                 } else {
@@ -641,7 +712,11 @@ impl Worker {
                 });
                 pipe.state.playing.store(true, Ordering::Release);
                 let mut pipeline = Pipeline::new(pipe, requested);
-                pipeline.add(source, self.index);
+                pipeline.add(
+                    source,
+                    self.index,
+                    self.region_at(self.index).map(|r| r.end_sample),
+                );
                 self.pipeline = Some(pipeline);
             }
             Err(error) => {
@@ -672,6 +747,7 @@ impl Worker {
     }
 
     fn feed(&mut self) -> bool {
+        let region = self.region;
         let pipeline = self.pipeline.as_mut().expect("pipeline exists");
         if pipeline.pipe.state.eof.load(Ordering::Relaxed) {
             return false;
@@ -680,9 +756,12 @@ impl Worker {
             if pipeline.push() {
                 return true;
             }
-            if self.prepared.is_none() && pipeline.next < self.queue.len() {
+            if self.prepared.is_none()
+                && pipeline.next < self.queue.len()
+                && !(pipeline.next == 1 && region.is_some())
+            {
                 let next = pipeline.next;
-                self.prepared = Some((next, Source::open(&self.queue[next], 0)));
+                self.prepared = Some((next, Source::open(&self.queue[next], 0, None)));
                 return true;
             }
             return false;
@@ -722,7 +801,7 @@ impl Worker {
             return true;
         }
         let next = pipeline.next;
-        if next == self.queue.len() {
+        if next == self.queue.len() || (next == 1 && region.is_some()) {
             pipeline.pipe.state.eof.store(true, Ordering::Release);
             return false;
         }
@@ -735,7 +814,7 @@ impl Worker {
                     self.prepared = Some((next, Ok(source)));
                     pipeline.pipe.state.eof.store(true, Ordering::Release);
                 } else {
-                    pipeline.add(source, next);
+                    pipeline.add(source, next, None);
                 }
             }
             Err(error) => {
@@ -787,7 +866,7 @@ impl Pipeline {
         }
     }
 
-    fn add(&mut self, source: Source, index: usize) {
+    fn add(&mut self, source: Source, index: usize, end_sample: Option<u64>) {
         self.spans.push_back(Span {
             index,
             start: source.start,
@@ -797,7 +876,12 @@ impl Pipeline {
             last_sample: None,
         });
         self.next = index + 1;
-        self.track = Some(PreparedTrack::new(source, index, self.pipe.format));
+        self.track = Some(PreparedTrack::new(
+            source,
+            index,
+            self.pipe.format,
+            end_sample,
+        ));
     }
 
     fn push(&mut self) -> bool {
@@ -824,12 +908,13 @@ struct PreparedTrack {
     resampler: Option<Sinc>,
     source_eof: bool,
     source_frames: u64,
+    end_sample: Option<u64>,
     eq: Eq,
     eq_revision: Option<u64>,
 }
 
 impl PreparedTrack {
-    fn new(source: Source, index: usize, target: AudioFormat) -> Self {
+    fn new(source: Source, index: usize, target: AudioFormat, end_sample: Option<u64>) -> Self {
         let resampler = (source.format.sample_rate != target.sample_rate).then(|| {
             Sinc::new(
                 source.format.sample_rate,
@@ -844,6 +929,7 @@ impl PreparedTrack {
             resampler,
             source_eof: false,
             source_frames: 0,
+            end_sample,
             eq: Eq::new(&[], 1, 1),
             eq_revision: None,
         }
@@ -851,13 +937,24 @@ impl PreparedTrack {
 
     fn read(&mut self, gain: f32, bands: &[EqBand], revision: u64) -> Result<Vec<f32>, Error> {
         let source = self.source.read()?;
-        self.source_eof = source.is_none();
         let source_channels = usize::from(self.source.format.channels);
-        if let Some(samples) = &source {
-            self.source_frames += (samples.len() / source_channels) as u64;
+        self.source_eof = source.is_none();
+        let mut source = source.unwrap_or_default();
+        let mut frames = (source.len() / source_channels) as u64;
+        if let Some(end) = self.end_sample {
+            if self.source_eof {
+                return Err(Error::Invalid("audio ended before the saved range"));
+            }
+            let remaining = end - self.source.start - self.source_frames;
+            if frames >= remaining {
+                frames = remaining;
+                source.truncate(frames as usize * source_channels);
+                self.source_eof = true;
+            }
         }
+        self.source_frames += frames;
         let channels = usize::from(self.target.channels);
-        let input = remap(source.unwrap_or_default(), source_channels, channels);
+        let input = remap(source, source_channels, channels);
         let mut pcm = match &mut self.resampler {
             Some(sinc) => sinc.push(&input, self.source_eof),
             None => input,

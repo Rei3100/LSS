@@ -1041,6 +1041,7 @@
     "apps/desktop/src/LibraryGroups.tsx",
     "apps/desktop/src/Listening.tsx",
     "apps/desktop/src/NowPlaying.tsx",
+    "apps/desktop/src/Regions.tsx",
     "apps/desktop/src/Tags.tsx",
     "apps/desktop/src/Transport.tsx",
     "apps/desktop/src/api.ts",
@@ -1051,6 +1052,7 @@
     "apps/desktop/src/importSelection.ts",
     "apps/desktop/src/listeningDisplay.test.ts",
     "apps/desktop/src/listeningDisplay.ts",
+    "apps/desktop/src/regions.test.ts",
     "apps/desktop/src/main.tsx",
     "apps/desktop/src/sourceGroups.test.ts",
     "apps/desktop/src/sourceText.test.ts",
@@ -1068,8 +1070,10 @@
     "crates/an-core/migrations/004_extraction.sql",
     "crates/an-core/migrations/005_listening.sql",
     "crates/an-core/migrations/006_source_groups.sql",
+    "crates/an-core/migrations/007_extraction_sources.sql",
     "crates/an-core/src/audio.rs",
     "crates/an-core/src/catalogue.rs",
+    "crates/an-core/src/catalogue_regions.rs",
     "crates/an-core/src/catalogue_source_groups.rs",
     "crates/an-core/src/catalogue_tags.rs",
     "crates/an-core/src/catalogue_views.rs",
@@ -1078,6 +1082,7 @@
     "crates/an-core/src/extraction/runner.rs",
     "crates/an-core/src/import.rs",
     "crates/an-core/src/lib.rs",
+    "crates/an-core/src/native_audio.rs",
     "crates/an-core/src/zip_source.rs",
     "crates/an-core/tests/catalogue_import.rs",
     "crates/an-core/tests/extraction.rs",
@@ -1107,6 +1112,7 @@
     "tests/acceptance/hidden_desktop.py",
     "tests/acceptance/requirements.txt",
     "tests/acceptance/run_acceptance.py",
+    "tests/acceptance/run_limited.ps1",
     "tests/acceptance/test_acceptance.py",
     "workers/separation/.gitignore",
     "workers/separation/README.md",
@@ -1598,7 +1604,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "873c99a410811fd8573b481ffe189e46ba3d1664",
+      "blob_oid": "b7b1fe40c8bb3c6ca784523f85b2339d8253945f",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

@@ -13,7 +13,7 @@ VERSION = 1
 log = logging.getLogger(__name__)
 
 
-def serve(reader, writer, run_job):
+def serve(reader, writer, run_job=None):
     pending = Queue()
     state_lock = Lock()
     output_lock = Lock()
@@ -51,11 +51,24 @@ def serve(reader, writer, run_job):
                 op = request.get("op")
                 if op in ("ping", "version"):
                     emit(id_, "result", status="ok", version=__version__, protocol_version=VERSION)
+                elif op == "probe" and run_job is None:
+                    from an_separation.audio_input import InvalidInput, ProbeUnavailable, probe_video
+
+                    try:
+                        facts = probe_video(request.get("input"))
+                    except ProbeUnavailable as exc:
+                        error(id_, "probe_unavailable", str(exc))
+                    except InvalidInput as exc:
+                        error(id_, "invalid_input", str(exc))
+                    except (OSError, ValueError):
+                        error(id_, "invalid_input", "Could not inspect the video file")
+                    else:
+                        emit(id_, "result", status="ok", **facts)
                 elif op == "cancel":
                     with state_lock:
                         if active is not None and active[0] == id_:
                             active[1].cancel()
-                elif op == "extract":
+                elif op == "extract" and run_job is not None:
                     with state_lock:
                         if active is not None:
                             error(id_, "busy", "An extraction is already active")

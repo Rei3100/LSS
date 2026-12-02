@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use an_core::{Candidate, Catalogue, Classification, Registration, Source, TrackDetails};
+use an_core::{
+    Candidate, Catalogue, Classification, Registration, SavedRegion, Source, TrackDetails,
+};
 use serde::Serialize;
 use tauri::{Emitter, Runtime, State, WebviewWindow};
 
@@ -190,6 +192,7 @@ impl Desktop {
 #[serde(rename_all = "camelCase")]
 pub struct TrackRow {
     id: i64,
+    extraction_only: bool,
     title: String,
     artist: Option<String>,
     album: Option<String>,
@@ -203,6 +206,7 @@ impl From<&TrackDetails> for TrackRow {
     fn from(track: &TrackDetails) -> Self {
         Self {
             id: track.hit.track_id,
+            extraction_only: track.extraction_only,
             title: track.hit.title.clone(),
             artist: track.hit.artist.clone(),
             album: track.hit.album.clone(),
@@ -232,6 +236,7 @@ pub struct Details {
     archive_entry: Option<String>,
     size: u64,
     channels: Option<u32>,
+    duration_samples: Option<u64>,
 }
 
 impl From<&TrackDetails> for Details {
@@ -249,6 +254,7 @@ impl From<&TrackDetails> for Details {
             },
             size: track.size,
             channels: track.channels,
+            duration_samples: track.duration_samples,
         }
     }
 }
@@ -447,6 +453,52 @@ fn playable(catalogue: &Catalogue, track_id: i64) -> CommandResult<TrackDetails>
 }
 
 #[tauri::command]
+pub async fn save_region(
+    state: State<'_, Arc<Desktop>>,
+    track_id: i64,
+    start_sample: u64,
+    end_sample: u64,
+) -> CommandResult<SavedRegion> {
+    blocking(state, move |desktop| {
+        desktop
+            .catalogue()?
+            .save_region(track_id, start_sample, end_sample)
+            .map_err(message)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_regions(
+    state: State<'_, Arc<Desktop>>,
+    track_id: i64,
+) -> CommandResult<Vec<SavedRegion>> {
+    blocking(state, move |desktop| {
+        desktop.catalogue()?.list_regions(track_id).map_err(message)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn play_region(
+    state: State<'_, Arc<Desktop>>,
+    track_id: i64,
+    region_id: i64,
+) -> CommandResult<()> {
+    blocking(state, move |desktop| {
+        let catalogue = desktop.catalogue()?;
+        let region = catalogue
+            .saved_region(track_id, region_id)
+            .map_err(message)?
+            .ok_or_else(|| format!("Region {region_id} is unavailable for track {track_id}"))?;
+        desktop
+            .player
+            .play_region(&playable(&catalogue, track_id)?, region)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn play_track(state: State<'_, Arc<Desktop>>, track_id: i64) -> CommandResult<()> {
     blocking(state, move |desktop| {
         desktop
@@ -574,6 +626,9 @@ pub fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R
         get_track_details,
         scan_paths,
         register_candidates,
+        save_region,
+        list_regions,
+        play_region,
         play_track,
         pause_player,
         seek_player,

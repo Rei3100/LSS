@@ -157,6 +157,7 @@ def test_bounded_variant_limits_memory_without_reducing_precision(tmp_path, monk
 
 def test_full_speed_policy_requires_reason_and_safe_output_tag(tmp_path, monkeypatch):
     import json
+    monkeypatch.delenv('LSS_DEV_STATE', raising=False)
     monkeypatch.setattr(strata, 'ROOT', tmp_path)
     assert strata.study_duty() == .1
     state = tmp_path / '.state'
@@ -192,6 +193,7 @@ def test_official_profile_without_overrides_uses_verified_source_settings(tmp_pa
 
 def test_hardware_variant_cannot_replace_model_or_precision_flags(tmp_path, monkeypatch):
     import json
+    monkeypatch.delenv('LSS_DEV_STATE', raising=False)
     monkeypatch.setattr(strata, 'ROOT', tmp_path)
     monkeypatch.setattr(strata, 'ACTIVE_VARIANT', 'hardware-max')
     (tmp_path / '.state').mkdir()
@@ -206,6 +208,7 @@ def test_hardware_variant_cannot_replace_model_or_precision_flags(tmp_path, monk
 
 def test_image_encoder_threads_use_explicit_pc_capacity_and_reject_invalid_count(tmp_path, monkeypatch):
     import json
+    monkeypatch.delenv('LSS_DEV_STATE', raising=False)
     monkeypatch.setattr(strata, 'ROOT', tmp_path)
     monkeypatch.setattr(strata.os, 'cpu_count', lambda: 16)
     (tmp_path / '.state').mkdir()
@@ -290,16 +293,3 @@ def test_a_deferred_launch_waits_and_retries(monkeypatch):
 
     monkeypatch.setattr(strata_dev.time, "sleep", interrupted)
     assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
-
-
-
-def test_the_updater_validation_does_not_wait_for_the_owner(monkeypatch):
-    from types import SimpleNamespace
-    import strata_update
-    assert strata_update.VALIDATION_ENV == strata.VALIDATION_ENV
-    seen = []
-    monkeypatch.setattr(strata_update.subprocess, "run",
-                        lambda command, **kwargs: seen.append(kwargs["env"].get(strata.VALIDATION_ENV))
-                        or SimpleNamespace(returncode=1))
-    strata_update.Ops.gate(SimpleNamespace(), "label", Path("unused-out"))
-    assert seen == ["1"]

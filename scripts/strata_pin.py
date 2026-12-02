@@ -35,16 +35,27 @@ DEFAULT_PIN = {
     'bench_baseline': None,
     'previous': None,
 }
-REQUIRED = ('release_tag', 'control', 'engine', 'engine_archive', 'engine_sha256', 'install_sha256')
+REQUIRED = ('release_tag', 'control', 'engine', 'install_sha256')
 
 
 def validate(pin: dict) -> dict:
     for key in REQUIRED:
         if not isinstance(pin.get(key), str) or not pin[key]:
             raise ValueError(f'Strata pin needs a non-empty {key}')
-    if len(pin['engine_sha256']) != 64 or len(pin['install_sha256']) != 64:
-        raise ValueError('Strata pin SHA256 values must be 64 hex digits')
-    int(pin['engine_sha256'], 16)
+    archive, sha = pin.get('engine_archive'), pin.get('engine_sha256')
+    if archive is None and sha is None and 'engine_archive' in pin and 'engine_sha256' in pin:
+        engine = (pin.get('active') or {}).get('engine') or {}
+        manifest = engine.get('manifest_sha256')
+        if (engine.get('signed') is not True or not engine.get('folder') or engine.get('version') != pin['engine']
+                or not isinstance(manifest, str) or len(manifest) != 64):
+            raise ValueError('Strata pin without an archive needs an identified signed engine')
+        int(manifest, 16)
+    else:
+        if not isinstance(archive, str) or not archive or not isinstance(sha, str) or len(sha) != 64:
+            raise ValueError('Strata pin needs an engine archive and its 64-digit SHA256')
+        int(sha, 16)
+    if len(pin['install_sha256']) != 64:
+        raise ValueError('Strata pin installer SHA256 must be 64 hex digits')
     int(pin['install_sha256'], 16)
     return pin
 

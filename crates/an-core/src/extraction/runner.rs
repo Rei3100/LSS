@@ -217,20 +217,203 @@ struct Input {
     destination: PathBuf,
 }
 
+/// Check existing directory targets (including junctions) before creating anything under them.
+fn prepare_cache_dir(path: &Path, state: &Path, protected: &[PathBuf]) -> Result<()> {
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().expect("cache has a parent").canonicalize()?;
+            parent.join(path.file_name().expect("cache has a name"))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if protected
+        .iter()
+        .any(|directory| resolved.starts_with(directory))
+    {
+        return Err(format!(
+            "Worker cache cannot be inside the release or worker runtime: {}",
+            path.display()
+        )
+        .into());
+    }
+    if !resolved.starts_with(state) {
+        return Err(format!(
+            "Worker cache must stay inside the state directory: {}",
+            path.display()
+        )
+        .into());
+    }
+    fs::create_dir_all(path).map_err(|error| {
+        format!(
+            "Could not create the worker cache ({}): {error}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn worker_runtime(python: &Path, exe: Option<&Path>) -> Option<PathBuf> {
+    let search_path = env::var_os("PATH").unwrap_or_default();
+    let interpreter = if python
+        .parent()
+        .is_some_and(|path| !path.as_os_str().is_empty())
+    {
+        python.to_path_buf()
+    } else {
+        // Match the executable locations searched by Command for a bare interpreter name.
+        let mut locations = Vec::new();
+        if cfg!(windows) {
+            locations.extend(exe.and_then(Path::parent).map(Path::to_path_buf));
+            if let Some(windows) = env::var_os("SystemRoot").map(PathBuf::from) {
+                locations.extend([windows.join("System32"), windows]);
+            }
+        }
+        locations.extend(env::split_paths(&search_path));
+        locations.into_iter().find_map(|directory| {
+            let mut candidate = directory.join(python);
+            if cfg!(windows) && candidate.extension().is_none() {
+                candidate.set_extension("exe");
+            }
+            candidate.is_file().then_some(candidate)
+        })?
+    };
+    let directory = std::path::absolute(interpreter)
+        .ok()?
+        .parent()?
+        .to_path_buf();
+    // A virtual environment can have its interpreter in Scripts/ or bin/.
+    if let Some(parent) = directory
+        .parent()
+        .filter(|parent| parent.join("pyvenv.cfg").is_file())
+    {
+        return Some(parent.to_path_buf());
+    }
+    Some(directory)
+}
+
+fn worker_command(
+    python: &Path,
+    models: Option<&Path>,
+    deployed: bool,
+    state: &Path,
+    exe: Option<&Path>,
+) -> Result<Command> {
+    let state = std::path::absolute(state)?;
+    let resolved_state = state.canonicalize()?;
+    let runtime = worker_runtime(python, exe);
+    let protected = [installed_release(exe), runtime.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(Path::canonicalize)
+        .collect::<io::Result<Vec<_>>>()?;
+    let cache = state.join("worker-cache");
+    prepare_cache_dir(&cache, &resolved_state, &protected)?;
+
+    let mut command = Command::new(python);
+    if deployed {
+        command.args(["-I", "-X", "utf8"]);
+    }
+    command.args(["-B", "-m", "an_separation"]);
+    if let Some(models) = models {
+        command.arg("--models-dir").arg(models);
+    } else {
+        command.arg("--probe-only");
+    }
+    command
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        // A denied Numba cache subdirectory must fail inside Numba as well, with no in-tree fallback.
+        .env("NUMBA_CACHE_LOCATOR_CLASSES", "UserProvidedCacheLocator");
+    for (variable, directory) in [
+        ("NUMBA_CACHE_DIR", "numba"),
+        ("MPLCONFIGDIR", "matplotlib"),
+        ("CUDA_CACHE_PATH", "cuda"),
+        ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
+        ("TORCH_EXTENSIONS_DIR", "torch-extensions"),
+        ("PYTORCH_KERNEL_CACHE_PATH", "torch-kernels"),
+        ("TRITON_CACHE_DIR", "triton"),
+        ("LIBROSA_CACHE_DIR", "librosa"),
+    ] {
+        // Librosa's optional joblib cache stays opt-in.
+        if variable == "LIBROSA_CACHE_DIR" && env::var_os(variable).is_none() {
+            continue;
+        }
+        let path = cache.join(directory);
+        prepare_cache_dir(&path, &resolved_state, &protected)?;
+        // An existing directory can allow traversal but deny creating files or subdirectories.
+        let probe = || -> io::Result<()> {
+            tempfile::NamedTempFile::new_in(&path)?.close()?;
+            tempfile::tempdir_in(&path)?.close()
+        };
+        probe().map_err(|error| {
+            format!(
+                "{variable} cache is not writable ({}): {error}",
+                path.display()
+            )
+        })?;
+        command.env(variable, path);
+    }
+    Ok(command)
+}
+
 struct Worker {
     child: Child,
     messages: mpsc::Receiver<io::Result<String>>,
 }
 
+#[derive(Default, Deserialize)]
+struct ProbedAudio {
+    codec: Option<String>,
+    sample_rate: Option<u32>,
+    channels: Option<u32>,
+    bit_depth: Option<u32>,
+    duration_samples: Option<u64>,
+}
+
+pub(crate) fn video_probe(
+    catalogue: &Catalogue,
+) -> impl FnMut(&Path) -> std::result::Result<AudioInfo, String> + '_ {
+    let mut worker = None;
+    move |path| {
+        let result = worker
+            .get_or_insert_with(|| {
+                let database = catalogue
+                    .conn
+                    .path()
+                    .filter(|path| !path.is_empty())
+                    .ok_or("The catalogue has no database path")?;
+                let database = std::path::absolute(database)?;
+                // The desktop opens catalogue.sqlite3 beside extraction-staging.
+                let state = database
+                    .parent()
+                    .ok_or("The catalogue database has no parent folder")?;
+                Worker::start(catalogue, state, true)
+            })
+            .as_mut()
+            .map_err(|_| "動画を確認するプログラムを起動できませんでした。".to_owned())?
+            .probe_video(path);
+        if result.is_err() {
+            // A late response must not be used for the next file.
+            worker = None;
+        }
+        result.map_err(|error| error.to_string())
+    }
+}
+
 impl Worker {
-    fn start(catalogue: &Catalogue) -> Result<Self> {
+    fn start(catalogue: &Catalogue, state: &Path, probe_only: bool) -> Result<Self> {
         let exe = env::current_exe().ok();
         let (configured_python, configured_models) = if bundled_release(exe.as_deref()).is_some() {
             (None, None)
         } else {
             (
                 setting(catalogue, "AN_WORKER_PYTHON")?,
-                setting(catalogue, "AN_MODELS_DIR")?,
+                if probe_only {
+                    None
+                } else {
+                    setting(catalogue, "AN_MODELS_DIR")?
+                },
             )
         };
         let deployed_python = configured_python.is_none();
@@ -238,16 +421,17 @@ impl Worker {
             configured_python,
             configured_models,
             exe.as_deref(),
+            probe_only,
         )?;
-        let mut command = Command::new(&python);
-        if deployed_python {
-            command.args(["-I", "-B", "-X", "utf8"]);
-        }
+        let mut command = worker_command(
+            &python,
+            models.as_deref(),
+            deployed_python,
+            state,
+            exe.as_deref(),
+        )?;
         // GUI builds can have no inherited stderr handle. Python redirects diagnostics here.
         command
-            .args(["-m", "an_separation", "--models-dir"])
-            .arg(models)
-            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -284,6 +468,44 @@ impl Worker {
         stdin.flush()?;
         Ok(())
     }
+
+    fn probe_video(&mut self, path: &Path) -> Result<AudioInfo> {
+        let failed = "動画の音声情報を取得できませんでした。";
+        let input = path
+            .to_str()
+            .ok_or("動画のパスを文字列として読み取れませんでした。")?;
+        self.send(json!({"v": 1, "id": "import-probe", "op": "probe", "input": input}))
+            .map_err(|_| failed)?;
+        let line = self
+            .messages
+            .recv_timeout(Duration::from_secs(35))
+            .map_err(|_| failed)?
+            .map_err(|_| failed)?;
+        let response: Value = serde_json::from_str(&line).map_err(|_| failed)?;
+        if response["v"] != 1 || response["id"] != "import-probe" || response["type"] != "result" {
+            return Err(failed.into());
+        }
+        if response["status"] != "ok" {
+            return Err(match response["code"].as_str() {
+                Some("invalid_input") => "動画を読み取れないか、映像と音声の両方が入っていません。",
+                Some("probe_unavailable") => "動画を確認するには FFprobe が必要です。",
+                _ => failed,
+            }
+            .into());
+        }
+        let facts: Option<ProbedAudio> =
+            serde_json::from_value(response.get("audio").ok_or(failed)?.clone())
+                .map_err(|_| failed)?;
+        let facts = facts.unwrap_or_default();
+        Ok(AudioInfo {
+            codec: facts.codec.unwrap_or_default(),
+            sample_rate: facts.sample_rate,
+            channels: facts.channels,
+            bit_depth: facts.bit_depth,
+            duration_samples: facts.duration_samples,
+            tags: Vec::new(),
+        })
+    }
 }
 
 impl Drop for Worker {
@@ -310,20 +532,23 @@ fn setting(catalogue: &Catalogue, name: &str) -> Result<Option<PathBuf>> {
         .map(PathBuf::from))
 }
 
-fn bundled_release(exe: Option<&Path>) -> Option<&Path> {
+fn installed_release(exe: Option<&Path>) -> Option<&Path> {
     let release = exe?.parent()?;
+    (release.parent()?.file_name()? == "releases").then_some(release)
+}
+
+fn bundled_release(exe: Option<&Path>) -> Option<&Path> {
+    let release = installed_release(exe)?;
     let name = release.file_name()?.to_str()?;
-    (release.parent()?.file_name()? == "releases"
-        && name.len() == 64
-        && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    .then_some(release)
+    (name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(release)
 }
 
 fn worker_paths(
     python: Option<PathBuf>,
     models: Option<PathBuf>,
     exe: Option<&Path>,
-) -> Result<(PathBuf, PathBuf)> {
+    probe_only: bool,
+) -> Result<(PathBuf, Option<PathBuf>)> {
     if let Some(release) = bundled_release(exe) {
         let marker: Value = serde_json::from_slice(&fs::read(release.join("bundle.json"))?)?;
         let name = marker["worker"]["name"]
@@ -336,15 +561,13 @@ fn worker_paths(
             .ok_or("Invalid bundled worker name")?;
         let python = release.join("runtime").join(name).join("python.exe");
         let models = release.join("models");
-        if !python.is_file() || !models.is_dir() {
+        if !python.is_file() || (!probe_only && !models.is_dir()) {
             return Err("The bundled worker or models are missing".into());
         }
-        return Ok((python, models));
+        return Ok((python, (!probe_only).then_some(models)));
     }
-    let root = exe
+    let root = installed_release(exe)
         .and_then(Path::parent)
-        .and_then(Path::parent)
-        .filter(|path| path.file_name().is_some_and(|name| name == "releases"))
         .and_then(Path::parent);
     let python = match python {
         Some(path) => path,
@@ -377,6 +600,9 @@ fn worker_paths(
             path
         }
     };
+    if probe_only {
+        return Ok((python, None));
+    }
     let (models, source) = match models {
         Some(path) => (path, "AN_MODELS_DIR"),
         None => (
@@ -390,12 +616,46 @@ fn worker_paths(
     if !models.is_dir() {
         return Err(format!("{source} is not a directory: {}", models.display()).into());
     }
-    Ok((python, models))
+    Ok((python, Some(models)))
 }
 
 #[cfg(test)]
 mod worker_path_tests {
     use super::*;
+
+    #[test]
+    fn probe_and_extraction_commands_share_the_state_cache() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let release = temp.path().join("releases/v1");
+        let exe = release.join("audio-next.exe");
+        let python = release.join("runtime/python.exe");
+        let models = release.join("models");
+        let state = temp.path().join("state");
+        fs::create_dir_all(python.parent().unwrap())?;
+        fs::create_dir(&state)?;
+        let cache = state.join("worker-cache/numba");
+
+        for (models, mode) in [
+            (None, "--probe-only"),
+            (Some(models.as_path()), "--models-dir"),
+        ] {
+            let command = worker_command(&python, models, true, &state, Some(&exe))?;
+            let mut args = command.get_args();
+            for expected in ["-I", "-X", "utf8", "-B", "-m", "an_separation"] {
+                assert_eq!(args.next(), Some(std::ffi::OsStr::new(expected)));
+            }
+            assert_eq!(args.next(), Some(std::ffi::OsStr::new(mode)));
+            assert_eq!(args.next(), models.map(Path::as_os_str));
+            assert_eq!(args.next(), None);
+            assert!(command.get_envs().any(|(key, value)| {
+                key == "NUMBA_CACHE_DIR" && value.map(Path::new) == Some(cache.as_path())
+            }));
+        }
+        assert!(cache.is_absolute() && cache.is_dir());
+        assert!(worker_command(&python, None, true, &release, Some(&exe)).is_err());
+        assert!(!release.join("worker-cache").exists());
+        Ok(())
+    }
 
     #[test]
     fn bundled_release_uses_its_own_worker_and_models() -> Result<()> {
@@ -417,9 +677,10 @@ mod worker_path_tests {
                 worker_paths(
                     configured.clone(),
                     configured,
-                    Some(&release.join("audio-next.exe"))
+                    Some(&release.join("audio-next.exe")),
+                    false
                 )?,
-                (python, models)
+                (python, Some(models))
             );
         }
         Ok(())
@@ -437,30 +698,35 @@ mod worker_path_tests {
         fs::write(root.join("runtime/current.txt"), "\u{feff}worker-abcd\r\n")?;
         fs::write(&python, [])?;
         assert_eq!(
-            worker_paths(None, None, Some(&exe))?,
-            (python.clone(), models.clone())
+            worker_paths(None, None, Some(&exe), false)?,
+            (python.clone(), Some(models.clone()))
         );
 
         let configured_python = PathBuf::from("python-on-path");
         let configured_models = root.join("custom-models");
         fs::create_dir(&configured_models)?;
         assert_eq!(
-            worker_paths(Some(configured_python.clone()), None, Some(&exe))?,
-            (configured_python, models)
+            worker_paths(Some(configured_python.clone()), None, Some(&exe), false)?,
+            (configured_python.clone(), Some(models))
         );
         assert_eq!(
-            worker_paths(None, Some(configured_models.clone()), Some(&exe))?,
-            (python, configured_models)
+            worker_paths(Some(configured_python.clone()), None, None, true)?,
+            (configured_python, None)
+        );
+        assert_eq!(
+            worker_paths(None, Some(configured_models.clone()), Some(&exe), false)?,
+            (python, Some(configured_models))
         );
         assert_eq!(
             worker_paths(
                 None,
                 None,
-                Some(&root.join("releases/older/audio-next.exe"))
+                Some(&root.join("releases/older/audio-next.exe")),
+                false
             )?,
             (
                 root.join("runtime/worker-abcd/python.exe"),
-                root.join("models")
+                Some(root.join("models"))
             )
         );
         Ok(())
@@ -472,7 +738,7 @@ mod worker_path_tests {
         let root = temp.path();
         let exe = root.join("releases/v1/audio-next.exe");
         let pointer = root.join("runtime/current.txt");
-        let error = worker_paths(None, None, Some(&exe))
+        let error = worker_paths(None, None, Some(&exe), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("AN_WORKER_PYTHON") && error.contains("current.txt"));
@@ -480,7 +746,7 @@ mod worker_path_tests {
         fs::create_dir(root.join("runtime"))?;
         fs::write(&pointer, "worker-foo/../bar")?;
         assert!(
-            worker_paths(None, None, Some(&exe))
+            worker_paths(None, None, Some(&exe), false)
                 .unwrap_err()
                 .to_string()
                 .contains("Invalid worker runtime name")
@@ -488,13 +754,13 @@ mod worker_path_tests {
 
         fs::write(pointer, "worker-foo")?;
         assert!(
-            worker_paths(None, None, Some(&exe))
+            worker_paths(None, None, Some(&exe), false)
                 .unwrap_err()
                 .to_string()
                 .contains("python.exe")
         );
         assert!(
-            worker_paths(Some("python".into()), None, Some(&exe))
+            worker_paths(Some("python".into()), None, Some(&exe), false)
                 .unwrap_err()
                 .to_string()
                 .contains("AN_MODELS_DIR")
@@ -546,7 +812,10 @@ fn run_job(
     }
 
     let output = attempt.path().join("output");
-    let mut worker = Worker::start(catalogue)?;
+    let state = staging
+        .parent()
+        .ok_or("The extraction staging folder has no parent")?;
+    let mut worker = Worker::start(catalogue, state, false)?;
     let request_id = id.to_string();
     worker.send(
         json!({"v":1,"op":"extract","id":request_id,"input":unicode_path(&path)?,
