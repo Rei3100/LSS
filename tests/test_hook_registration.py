@@ -1,5 +1,5 @@
-"""LSS registers one project hook, the cookie privacy guard, for Claude and Codex; every other hook entry point under
-scripts/hooks would be dead code."""
+"""The cookie privacy guard is registered for Claude and Codex, and the allocation guard (Claude usage pace, a Claude
+Stop hook and statusLine) for Claude only; every other hook entry point under scripts/hooks would be dead code."""
 from __future__ import annotations
 
 import json
@@ -20,6 +20,6 @@ def _names(path: Path) -> set[str]:
 
 def test_every_hook_entry_point_is_registered_for_claude_and_codex():
     entry_points = {p.name for p in HOOKS.glob("*.py") if p.name not in LIBRARY and "def main(" in p.read_text(encoding="utf-8")}
-    assert entry_points == {"cookie_privacy_guard.py"}
+    assert entry_points == {"cookie_privacy_guard.py", "allocation_guard.py"}
     assert _names(ROOT / ".claude" / "settings.json") == entry_points
-    assert _names(ROOT / ".codex" / "hooks.json") == entry_points
+    assert _names(ROOT / ".codex" / "hooks.json") == entry_points - {"allocation_guard.py"}
