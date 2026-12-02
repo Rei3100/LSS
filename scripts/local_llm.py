@@ -588,9 +588,9 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
         if cpu:
             for key in ('LLAMA_ARG_RPC', 'GGML_RPC', 'RPC_SERVERS'):
                 cpu_env.pop(key, None)
-        if not cpu:
-            require_gpu_allowed()  # Last check before the server starts: quiet mode may have begun while waiting.
         with open(log_path, "wb") as out:
+            if not cpu:
+                require_gpu_allowed()  # Last check right before the server starts: quiet mode may have begun.
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                        creationflags=flags, **({"env": cpu_env} if cpu else {}))
         try:
