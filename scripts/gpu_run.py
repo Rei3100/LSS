@@ -336,6 +336,8 @@ def main(argv=None) -> int:
     parser.add_argument("--needs", type=pc_state.parse_needs, default=(),
                         help="additional heavy resources, comma-separated")
     parser.add_argument("--defer-marker", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--defer-if-busy", action="store_true",
+                        help="return exit 3 if the GPU lease or memory is unavailable")
     parser.add_argument("--ignore-owner-load", action="store_true",
                         help="start despite the owner's load (only quiet mode defers), for a validation that cannot wait")
     parser.add_argument("--stop-request", type=Path, help=argparse.SUPPRESS)
@@ -401,6 +403,7 @@ def _run_reserved(args, command, environment) -> int:
 
     needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *getattr(args, "needs", ()))))
     reported_wait = False
+    defer_if_busy = getattr(args, "defer_if_busy", False)
     stop_request = getattr(args, "stop_request", None)
     request = json.loads(stop_request.read_text(encoding="utf-8")) if stop_request is not None else {}
     stop_details = {}
@@ -409,8 +412,13 @@ def _run_reserved(args, command, environment) -> int:
     if request.get("stopped"):
         stop_details["stopped"] = request["stopped"]
 
+    class LeaseBusy(Exception):
+        pass
+
     def on_wait():
         nonlocal reported_wait
+        if defer_if_busy:
+            raise LeaseBusy
         if not reported_wait:
             print(f"[gpu_run] waiting for the GPU: held by {_holder()}", flush=True)
             reported_wait = True
@@ -431,13 +439,20 @@ def _run_reserved(args, command, environment) -> int:
                 stop_details["stopped"] = stopped
                 pc_state.write_state(stop_request, stop_details)
         # The stopped predecessor's memory counts as free from here on.
-        wait_for_memory(args.purpose, log=report)
+        if not defer_if_busy:
+            wait_for_memory(args.purpose, log=report)
         command, environment_for_child = dev_launch.prepare(command, environment)
-        with WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None):
+        try:
+            lease = WindowsMutexLease().acquire(0, on_wait=on_wait, checkpoint=lambda: None)
+        except LeaseBusy:
+            return _deferred(args, "GPU lease held")
+        with lease:
             commit, ram = memory_headroom()
             if (deferred := _check_quiet_mode(args, **stop_details)) is not None:
                 return deferred
             if commit < MIN_COMMIT_GB or ram < MIN_RAM_GB:
+                if defer_if_busy:
+                    return _deferred(args, "not enough free RAM or commit headroom")
                 continue
             # Once the predecessor is stopped, its replacement has admission. Otherwise one sample,
             # read with the shared load history, confirms the admission: only sustained load defers,
