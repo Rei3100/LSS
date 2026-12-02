@@ -1006,6 +1006,7 @@
     "scripts/product_checks.py",
     "tests/test_product_checks.py",
     ".github/product-checks.json",
+    "scripts/gpu_lease.py",
     "Cargo.lock",
     "Cargo.toml",
     "apps/desktop/index.html",

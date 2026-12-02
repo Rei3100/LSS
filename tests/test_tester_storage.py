@@ -264,3 +264,20 @@ def test_whatsnext_prints_space_warnings_first_and_marks_with_the_cli(tmp_path, 
     whatsnext.main()
     assert json.loads(capsys.readouterr().out) == {"marked_read": str(folder)}
     assert (folder / "read.marker").is_file()
+
+
+def test_reports_location_comes_from_the_product_file(tmp_path):
+    product = tmp_path / "product.json"
+    product.write_text('{"testerReports": {"environment": "X_REPORTS", "localAppData": "x/reports"}}', encoding="utf-8")
+    assert whatsnext.reports_root({"X_REPORTS": str(tmp_path)}, product) == tmp_path
+    assert whatsnext.reports_root({"LOCALAPPDATA": str(tmp_path)}, product) == tmp_path / "x" / "reports"
+    product.write_text('{"displayName": "other"}', encoding="utf-8")
+    assert whatsnext.reports_root({"LOCALAPPDATA": str(tmp_path)}, product) is None
+
+
+def test_product_file_matches_where_the_application_saves_reports():
+    root = Path(__file__).resolve().parents[1]
+    reports = json.loads((root / "product.json").read_text(encoding="utf-8"))["testerReports"]
+    source = (root / "apps/desktop/src-tauri/src/diagnostics.rs").read_text(encoding="utf-8")
+    assert f'env::var_os("{reports["environment"]}")' in source
+    assert f'.join("{reports["localAppData"]}")' in source

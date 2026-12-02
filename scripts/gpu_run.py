@@ -397,7 +397,7 @@ def _deferred(args, reason, **details):
 
 def _run_reserved(args, command, environment) -> int:
     from scripts import dev_launch, pc_state
-    from workers.separation.an_separation.gpu_lease import WindowsMutexLease
+    from scripts.gpu_lease import WindowsMutexLease
 
     needs = tuple(dict.fromkeys((*pc_state.GPU_NEEDS, *getattr(args, "needs", ()))))
     reported_wait = False

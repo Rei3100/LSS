@@ -1,1 +1,4 @@
-{"displayName": "audio-next"}
+{
+  "displayName": "audio-next",
+  "testerReports": {"environment": "AN_REPORTS_DIR", "localAppData": "audio-next/reports"}
+}
