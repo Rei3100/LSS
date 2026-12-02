@@ -1678,19 +1678,19 @@
       "reason": "Third-party file published verbatim under its upstream licence; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/__init__.py": {
-      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
+      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "reason": "Third-party file published verbatim under its upstream licence; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/__init__.py": {
-      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
+      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "reason": "Third-party MIT source published verbatim (upstream package name `models`); restored 2026-11-15 after migration dropped it; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/e2e/__init__.py": {
-      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
+      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "reason": "Third-party MIT source published verbatim (upstream package name `models`); restored 2026-11-15 after migration dropped it; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/e2e/bandit/__init__.py": {
-      "blob_oid": "697f3cfce672505528cccb61b81e8aad21bf924a",
+      "blob_oid": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "reason": "Third-party MIT source published verbatim (upstream package name `models`); restored 2026-11-15 after migration dropped it; see THIRD_PARTY_NOTICES.md"
     },
     "vendor/facing_the_music/core/models/e2e/bandit/bandsplit.py": {
