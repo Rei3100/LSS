@@ -1,9 +1,14 @@
 """Boundary checks in whatsnext: unexplained cloud drafts and stale scheduled tasks."""
+import json
 from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from scripts import whatsnext
 
 NOW = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+def OPEN(kind):
+    return {"state": "open"}
 
 
 def test_delegation_check_lists_open_kind_without_local_reason():
@@ -26,17 +31,41 @@ def test_delegation_check_closed_kind_and_empty_ledger():
     assert result == {"last_local_draft": None, "open_kinds": ["code"], "unexplained_cloud_drafts": []}
 
 
-def test_local_drafting_unknown_without_record(tmp_path):
+@pytest.mark.parametrize("row", [{"job": "a", "kind": []}, {"kind": "code", "local": ""}, {"job": "a"}])
+def test_delegation_check_rejects_rows_without_job_or_kind(row):
+    with pytest.raises(ValueError):
+        whatsnext.delegation_check([row], [], {"code"})
+
+
+def _record(tmp_path, text):
+    (tmp_path / "run").mkdir(exist_ok=True)
+    (tmp_path / "run" / "delegations.jsonl").write_bytes(text)
+
+
+def test_local_drafting_reads_record_and_ledger(tmp_path):
     ledger = tmp_path / "ledger.jsonl"
     ledger.write_text('{"at": "2026-11-16T00:00:36Z", "kind": "test"}\n', encoding="utf-8")
-    verdict = lambda kind: {"state": "open"}
-    assert whatsnext.local_drafting(tmp_path, ledger, verdict) == {"status": "UNKNOWN"}
-    (tmp_path / "run").mkdir()
-    (tmp_path / "run" / "delegations.jsonl").write_text(
-        '{"job": "d", "kind": "test", "local": ""}\nnot json\n', encoding="utf-8")
-    result = whatsnext.local_drafting(tmp_path, ledger, verdict)
+    assert whatsnext.local_drafting(tmp_path, ledger, OPEN)["status"] == "UNKNOWN"
+    _record(tmp_path, b'\xef\xbb\xbf{"job": "d", "kind": "test", "local": ""}\n\n')
+    result = whatsnext.local_drafting(tmp_path, ledger, OPEN)
     assert result["status"] == "PASS" and result["unexplained_cloud_drafts"] == ["d"]
     assert result["last_local_draft"] == "2026-11-16T00:00:36Z"
+    assert whatsnext.local_drafting(tmp_path, tmp_path / "absent.jsonl", OPEN)["last_local_draft"] is None
+
+
+@pytest.mark.parametrize("text", [b"not-json\n", b'{"job": "d", "kind": "test"}\n\xff\n', b"[1]\n"])
+def test_unreadable_record_is_unknown_not_empty(tmp_path, text):
+    _record(tmp_path, text)
+    result = whatsnext.guarded(lambda: whatsnext.local_drafting(tmp_path, tmp_path / "ledger.jsonl", OPEN))
+    assert result["status"] == "UNKNOWN"
+
+
+def test_broken_ledger_row_is_unknown(tmp_path):
+    _record(tmp_path, b'{"job": "d", "kind": "code", "local": ""}\n')
+    def verdict(kind):
+        raise KeyError("paying")
+    result = whatsnext.guarded(lambda: whatsnext.local_drafting(tmp_path, tmp_path / "ledger.jsonl", verdict))
+    assert result["status"] == "UNKNOWN" and "paying" in result["reason"]
 
 
 def test_task_health_marks_stale_failed_missing_and_never_run():
@@ -57,5 +86,47 @@ def test_task_health_marks_stale_failed_missing_and_never_run():
     assert health["gone"]["warning"] is True
 
 
+def _config(tmp_path, value):
+    (tmp_path / "watched-tasks.json").write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_watched_tasks_passes_names_by_environment_and_parses_answer(tmp_path):
+    _config(tmp_path, {"tasks": [{"name": "\\Maintenance\\Clean'up", "max_age_hours": 48}]})
+    seen = {}
+    def runner(script, env):
+        seen["names"] = json.loads(env["WHATSNEXT_TASKS"])
+        seen["script"] = script
+        last = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
+        return json.dumps([{"name": "\\Maintenance\\Clean'up", "state": "Ready", "last_result": 0, "last_run": last}])
+    result = whatsnext.watched_tasks(tmp_path, runner)
+    assert seen["names"] == ["\\Maintenance\\Clean'up"] and "Clean'up" not in seen["script"]
+    assert result["status"] == "PASS" and result["tasks"][0]["warning"] is False
+
+
+@pytest.mark.parametrize("answer", ["", '{"name": "\\\\A", "state": "Ready"}', "[null]", "[]",
+                                    '[{"name": "\\\\Other\\\\A", "state": "Ready"}]'])
+def test_watched_tasks_unexpected_answer_is_unknown(tmp_path, answer):
+    _config(tmp_path, {"tasks": [{"name": "\\A"}]})
+    result = whatsnext.guarded(lambda: whatsnext.watched_tasks(tmp_path, lambda script, env: answer))
+    assert result["status"] == "UNKNOWN"
+
+
+def test_watched_tasks_query_failure_is_unknown(tmp_path):
+    _config(tmp_path, {"tasks": [{"name": "\\A"}]})
+    def runner(script, env):
+        raise ValueError("Task Scheduler query failed")
+    assert whatsnext.guarded(lambda: whatsnext.watched_tasks(tmp_path, runner))["status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("config", [[], {"tasks": [None]}, {"tasks": [{}]}, {"tasks": []},
+                                    {"tasks": [{"name": "Cleanup"}]},
+                                    {"tasks": [{"name": "\\Cleanup", "max_age_hours": None}]},
+                                    {"tasks": [{"name": "\\Cleanup", "max_age_hours": True}]}])
+def test_watched_tasks_invalid_config_is_unknown(tmp_path, config):
+    _config(tmp_path, config)
+    result = whatsnext.guarded(lambda: whatsnext.watched_tasks(tmp_path, lambda script, env: "[]"))
+    assert result["status"] == "UNKNOWN"
+
+
 def test_watched_tasks_unknown_without_config(tmp_path):
-    assert whatsnext.watched_tasks(tmp_path) == {"status": "UNKNOWN"}
+    assert whatsnext.watched_tasks(tmp_path)["status"] == "UNKNOWN"
