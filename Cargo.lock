@@ -58,7 +58,6 @@ dependencies = [
  "an-core",
  "flacenc",
  "rtrb",
- "symphonia",
  "tempfile",
  "thiserror 2.0.21",
  "wasapi",

@@ -335,6 +335,36 @@ fn untagged_multidisc_zip_keeps_source_groups() {
 }
 
 #[test]
+fn saved_region_rejects_the_first_frame_past_decoded_eof() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("catalogue.sqlite");
+    let path = temp.path().join("source.wav");
+    fs::write(&path, wav(440.0)).unwrap();
+    let mut catalogue = Catalogue::open(&db).unwrap();
+    let candidates = catalogue.scan([path]).unwrap();
+    let Registration::Registered { track_id, .. } = catalogue.register(&candidates).unwrap()[0]
+    else {
+        panic!("source was not registered");
+    };
+
+    // Container metadata can count frames which the playback decoder trims.
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE content SET duration_samples = duration_samples + 1",
+            [],
+        )
+        .unwrap();
+    let end = u64::from(SAMPLES);
+    let valid = catalogue.save_region(track_id, end - 1, end).unwrap();
+    assert!(matches!(
+        catalogue.save_region(track_id, end - 1, end + 1),
+        Err(CatalogueError::InvalidRegion)
+    ));
+    assert_eq!(catalogue.list_regions(track_id).unwrap(), [valid]);
+}
+
+#[test]
 fn scans_folders_and_zip_entries_and_preserves_original_bytes() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("input");

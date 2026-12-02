@@ -18,6 +18,9 @@ pub use tags::{TAG_FIELDS, TagChange, TagSnapshot};
 #[path = "catalogue_source_groups.rs"]
 mod source_groups;
 pub use source_groups::*;
+#[path = "catalogue_regions.rs"]
+mod regions;
+pub use regions::SavedRegion;
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_catalogue.sql"),
@@ -34,6 +37,12 @@ pub enum CatalogueError {
     InvalidTagField(String),
     #[error("the tag corrections changed since this preview")]
     TagConflict,
+    #[error("the sample range must be nonempty and within a track with known audio bounds")]
+    InvalidRegion,
+    #[error("no readable audio location for track {0}")]
+    RegionSourceUnavailable(i64),
+    #[error(transparent)]
+    RegionDecode(#[from] crate::NativeAudioError),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error("catalogue migration would leave invalid foreign keys")]
