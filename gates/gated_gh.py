@@ -312,20 +312,19 @@ def main(argv=None, *, runner=run):
                                  "comments": comments,
                                  "more_comments": node["comments"]["pageInfo"]["hasNextPage"]})
                 if not threads["pageInfo"]["hasNextPage"]:
+                    def shown(value):
+                        # A printed value carries no backslash, so its JSON line decodes to exactly the text that
+                        # was checked: no escape (of any kind or depth) can turn into something else when read.
+                        return value.replace("\\", "\u2216") if isinstance(value, str) else None
+
                     def clean(value):
-                        # The exact printed value is checked as raw text, as content (escapes resolved) and in
-                        # its JSON form, so neither shortening nor JSON escaping can produce a private literal.
+                        # Both the original value (as text and with escapes resolved) and the printed form pass.
                         if not isinstance(value, str):
                             return False
                         check = guard.Reporter(reporter.literals)
                         check.text("<incoming>", value)
                         check.content("<incoming>", value.encode("utf-8"))
-                        check.content("<incoming>", json.dumps(value, ensure_ascii=False).encode("utf-8"))
-                        # Any written escape (JSON allows \\/ for /) is also read with its backslashes removed.
-                        if "\\" in value:
-                            resolved = guard.ESCAPED_CHAR.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)), value)
-                            for variant in (value, resolved):
-                                check.text("<incoming>", variant.replace("\\", ""))
+                        check.text("<incoming>", shown(value))
                         return not check.findings
                     lines = []
                     for row in rows:
@@ -339,15 +338,19 @@ def main(argv=None, *, runner=run):
                             raise ValueError("Unexpected review thread data")
                         # A value that fails the publication checks is withheld, not printed. The thread id,
                         # state and line still print, so the thread can be found, answered and resolved.
-                        if not clean(row["path"]):
+                        if clean(row["path"]):
+                            row["path"] = shown(row["path"])
+                        else:
                             row["path"], row["path_withheld"] = None, True
                         for comment in row["comments"]:
-                            if not clean(comment["author"]):
+                            if clean(comment["author"]):
+                                comment["author"] = shown(comment["author"])
+                            else:
                                 comment["author"], comment["author_withheld"] = None, True
                             text = comment["body"]
-                            shown = text[:4000] if isinstance(text, str) else None
-                            if clean(text) and clean(shown):
-                                comment["body"] = shown
+                            printed = shown(text)[:4000] if isinstance(text, str) else None
+                            if clean(text) and clean(printed):
+                                comment["body"] = printed
                             else:
                                 # Nothing derived from withheld text (not even its length) is printed.
                                 del comment["truncated"]

@@ -281,8 +281,6 @@ PRIVATE = "synthetic-" + "private-phrase"
     "x" * 3990 + PRIVATE,                       # passes only if the check reads past the printed 4,000
     "x" * 3995 + PRIVATE,                       # straddles the cut
     "see \\u0073ynthetic-private-phrase",      # a written escape that resolves to the literal
-    "see synthetic\\-private-phrase",           # a written escape is also read without the backslash
-    "see \\u0073ynthetic\\-private-phrase",     # both kinds of escape in one value
 ])
 def test_thread_list_withholds_only_the_text_that_fails_the_checks(publication, capsys, body):
     runner, calls, _ = publication
@@ -334,6 +332,21 @@ def test_rejected_numbers_are_not_echoed(publication, capsys):
             gh.main(argv, runner=runner)
         captured = capsys.readouterr()
         assert "private-phrase" not in captured.out + captured.err
+
+
+def test_thread_list_prints_no_backslash_so_nothing_decodes_further(publication, capsys):
+    runner, calls, _ = publication
+    body = "regex a\\s+b and \\x5cu0073 and \\\\n"
+    pages = [thread_page([thread("PRRT_a", body)])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    out = capsys.readouterr().out
+    printed = json.loads(out)["comments"][0]["body"]
+    assert "\\" not in printed and printed == body.replace("\\", "\u2216")
+    # A backslash inside a private literal prints as U+2216 and no longer forms it.
+    pages = [thread_page([thread("PRRT_b", "see synthetic\\-private-phrase")])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    printed = json.loads(capsys.readouterr().out)["comments"][0]["body"]
+    assert printed == "see synthetic\u2216-private-phrase"
 
 
 def test_thread_list_keeps_other_threads_when_one_value_is_withheld(publication, capsys):
