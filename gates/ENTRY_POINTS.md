@@ -17,9 +17,12 @@ Use PowerShell 7. Preview without elevation or mutation:
 
 An administrator supplies the independently verified main commit with `-TrustedMain`,
 the repository with `-Repository`, and the release inputs `-DeployRoot` and
-`-ApprovalFile`. The default target is `LSS_DEPLOY_GATE_HOME`, with
-`$env:LSS_PRIVATE_ROOT/bin` as the fallback. Use a fresh
-target under an administrator-controlled parent. Pass the ordinary user's SID
+`-ApprovalFile`. The default target is `LSS_DEPLOY_GATE_HOME`. Use a fresh
+target for each installed commit under an administrator-owned parent, for example
+`C:\ProgramData\DevEnv\gates-<commit>` with the parent restricted to Administrators and SYSTEM
+(users read and execute), and point `LSS_DEPLOY_GATE_HOME` at it; the agent permissions run the
+entry points from there. The private root is owned by the ordinary user, so the installer refuses it.
+The `-Python` interpreter must be administrator-owned as well; the gates use only the standard library. Pass the ordinary user's SID
 via `-NormalUserSid` when using a separate administrator account. The installer
 never elevates itself.
 

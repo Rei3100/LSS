@@ -24,7 +24,7 @@
 
 3. Independently verify the clean integrated build and the acceptance evidence for the same bundle identity. An administrator verifies the main commit through a trusted channel and installs the gate from that commit with PowerShell 7. Supply `-TrustedMain`, `-Repository`, `-DeployRoot`, an administrator-controlled Python 3.11+ via `-Python`, and `-ApprovalFile`. The approval file maps each authorized bundle identity to an object containing the full `source_commit`, the `acceptance_sha256`, and `independent_review: true`. Add an entry only after verifying the build record, receipt and independent review together. Keep the selected and rollback approvals when rotating the installation. Install to a fresh directory under an administrator-controlled parent. To replace an existing installation, have the administrator publish the completed copy at the configured location while the gate is idle. Use a current trusted main commit when authorizing newer builds.
 
-4. Set `LSS_DEPLOY_GATE_HOME` to the installed gate directory when it differs from `$env:LSS_PRIVATE_ROOT/bin`. Check and apply from the candidate's repository. The same protected gate authorizes both deployment and rollback. The deploy root is fixed by the administrator's installation.
+4. Set `LSS_DEPLOY_GATE_HOME` to the installed gate directory (an administrator-owned location, see `gates/ENTRY_POINTS.md`). Check and apply from the candidate's repository. The same protected gate authorizes both deployment and rollback. The deploy root is fixed by the administrator's installation.
 
    ```powershell
    pwsh -NoProfile -File scripts/deploy_local.ps1 -Candidate $env:AN_RELEASE_CANDIDATE -CheckOnly
