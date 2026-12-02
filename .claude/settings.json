@@ -111,6 +111,21 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PROJECT_DIR}/scripts/hooks/allocation_guard.py\" stop",
+            "timeout": 10
+          }
+        ]
+      }
     ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "py -3 -I \"${CLAUDE_PROJECT_DIR}/scripts/hooks/allocation_guard.py\" statusline"
   }
 }

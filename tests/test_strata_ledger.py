@@ -89,3 +89,13 @@ def test_ledger_lives_in_the_main_checkout_of_a_worktree(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, 'run', raise_os_error)
     assert subject._shared_root(tmp_path / 'worktree') == tmp_path / 'worktree'
+
+
+def test_ingest_kind_suffix_keeps_another_models_window(tmp_path):
+    ledger = tmp_path / 'l.jsonl'
+    subject.ingest(summary(tmp_path, [('code', 'PASS', 1)] * 6), ledger=ledger)
+    subject.ingest(summary(tmp_path, [('code', 'FAIL', 3)] * 6, name='other.json'), ledger=ledger, note='local model m', kind_suffix='@m')
+    assert subject.verdict('code', ledger=ledger)['state'] == 'open' and subject.verdict('code', ledger=ledger)['paying'] == 6
+    assert subject.verdict('code@m', ledger=ledger)['state'] == 'closed' and subject.verdict('code@m', ledger=ledger)['failed'] == 6
+    lines = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert lines[-1]['kind'] == 'code@m' and lines[-1]['note'] == 'local model m'

@@ -157,3 +157,140 @@ def test_preflight_accepts_running_judges_and_skips_code_tasks(tmp_path):
     passing = {'id': 'ok', 'writes_test': True, 'test': f'"{PY}" -c "import sys; sys.exit(5)"', 'test_timeout': 30}
     code_task = {'id': 'code', 'writes_test': False, 'test': f'"{PY}" -c "import sys; sys.exit(1)"', 'test_timeout': 30}
     subject.preflight_judges([passing, code_task], tmp_path)
+
+
+def test_local_model_runs_registry_chat_model_with_ledger_suffix(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'm.py').write_bytes(SOURCE.encode())
+    test = (f'"{PY}" -c "import sys; sys.path.insert(0, \'.\'); import m; '
+            f'sys.exit(0 if m.add(2, 3) == 5 else 1)"')
+    task = {'id': 't1', 'file': 'm.py', 'function': 'add', 'spec': 'add two numbers', 'test': test,
+            'context_files': [], 'max_tokens': 256, 'test_timeout': 60, 'writes_test': False}
+    served, extras, ingested = [], [], []
+
+    @contextlib.contextmanager
+    def serving(name, ctx=None, purpose=None):
+        served.append((name, ctx))
+        yield 'url'
+
+    def complete(url, messages, schema, *, max_tokens, extra):
+        extras.append(extra)
+        return reply(GOOD)
+
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='chat', ctx=4096, request={'k': 1}, sha256='abc'),
+                           serving=serving, complete=complete)
+    status = subject.run_local_model('m', [task], repo, tmp_path / 'out', attempts=2, ledger=True, llm=fake,
+                                     ingest=lambda path, note=None, kind_suffix='': ingested.append((path.name, note, kind_suffix)),
+                                     quiet_gate=lambda: (Deferred, lambda: None), output_directory=lambda out: out)
+    assert status == 0 and served == [('m', 4096)] and extras == [{'k': 1}]
+    assert [(name.startswith('summary-'), note, suffix) for name, note, suffix in ingested] == [(True, 'local model m', '@m')]
+    assert json.loads((tmp_path / 'out/summary.json').read_text())['identity']['engine'] == 'llama.cpp:m'
+
+
+def test_local_model_refuses_a_non_chat_model(tmp_path):
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='embedding', ctx=512, request={}, sha256=None))
+    with pytest.raises(ValueError, match='not a chat model'):
+        subject.run_local_model('e', [], tmp_path, tmp_path / 'out', attempts=1, ledger=False, llm=fake,
+                                quiet_gate=lambda: (Deferred, lambda: None), output_directory=lambda out: out)
+
+
+class Deferred(Exception):
+    pass
+
+
+def test_local_model_defers_with_exit_3_when_quiet_mode_starts_while_serving(tmp_path, capsys):
+    @contextlib.contextmanager
+    def serving(name, ctx=None, purpose=None):
+        raise Deferred('GPU work is deferred')
+        yield 'url'
+
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='chat', ctx=4096, request={}, sha256=None),
+                           serving=serving, complete=None)
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    task = {'id': 't1', 'file': 'm.py', 'function': 'add', 'spec': 's', 'test': 'x', 'context_files': [],
+            'max_tokens': 256, 'test_timeout': 60, 'writes_test': False}
+    ingested = []
+    status = subject.run_local_model('m', [task], repo, tmp_path / 'out', attempts=1, ledger=True, llm=fake,
+                                     ingest=lambda *a, **k: ingested.append(a),
+                                     quiet_gate=lambda: (Deferred, lambda: None), output_directory=lambda out: out)
+    assert status == 3 and ingested == [] and 'deferred' in capsys.readouterr().err
+
+
+def test_local_model_output_must_pass_the_trial_output_check(tmp_path):
+    fake = SimpleNamespace(get_model=lambda name: SimpleNamespace(kind='chat', ctx=4096, request={}, sha256=None))
+
+    def refuse(out):
+        raise ValueError('trial output must be inside .cache/local-ai or release-evidence')
+    with pytest.raises(ValueError, match='trial output'):
+        subject.run_local_model('m', [], tmp_path, tmp_path / 'elsewhere', attempts=1, ledger=False, llm=fake,
+                                quiet_gate=lambda: (Deferred, lambda: None), output_directory=refuse)
+
+
+def test_own_summary_is_ingested_from_a_snapshot_read_once(tmp_path):
+    path = tmp_path / 'summary.json'
+    seen = []
+
+    def ingest(snapshot, **kwargs):
+        path.write_text(json.dumps({'identity': {'engine': '0.2.10'}}), encoding='utf-8')   # replaced meanwhile
+        seen.append((json.loads(snapshot.read_text(encoding='utf-8'))['identity']['engine'], kwargs))
+    assert not subject.ingest_own_summary(path, lambda engine: True, ingest)
+    path.write_text(json.dumps({'identity': {'engine': 'llama.cpp:m'}}), encoding='utf-8')
+    assert not subject.ingest_own_summary(path, lambda engine: not engine.startswith('llama.cpp:'), ingest)
+    assert subject.ingest_own_summary(path, lambda engine: engine == 'llama.cpp:m', ingest, kind_suffix='@m')
+    assert seen == [('llama.cpp:m', {'kind_suffix': '@m'})]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['summary.json']
+
+
+def test_main_checks_the_output_location_before_removing_an_old_summary(tmp_path, monkeypatch):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'm.py').write_text(SOURCE, encoding='utf-8')
+    tasks = tmp_path / 'tasks.jsonl'
+    tasks.write_text(json.dumps({'id': 't', 'file': 'm.py', 'function': 'add', 'spec': 's', 'test': 'x'}) + '\n',
+                     encoding='utf-8')
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (elsewhere / 'summary.json').write_text('{}', encoding='utf-8')
+
+    def refuse(out):
+        raise ValueError('trial output must be inside .cache/local-ai or release-evidence')
+    monkeypatch.setattr(subject, '_trial_output', refuse)
+    monkeypatch.setattr(subject, 'preflight_judges', lambda tasks, repo: None)
+    monkeypatch.setattr(subject, 'local_chat_model', lambda name, llm=None: None)
+    assert subject.main([str(tasks), '--repo', str(repo), '--out', str(elsewhere), '--local-model', 'm']) == 2
+    assert (elsewhere / 'summary.json').read_text(encoding='utf-8') == '{}'
+
+
+def test_main_checks_the_local_model_before_removing_an_old_summary(tmp_path, monkeypatch):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'm.py').write_text(SOURCE, encoding='utf-8')
+    tasks = tmp_path / 'tasks.jsonl'
+    tasks.write_text(json.dumps({'id': 't', 'file': 'm.py', 'function': 'add', 'spec': 's', 'test': 'x'}) + '\n',
+                     encoding='utf-8')
+    out = tmp_path / 'out'
+    out.mkdir()
+    (out / 'summary.json').write_text('{}', encoding='utf-8')
+
+    def unknown(name, llm=None):
+        raise ValueError(f'unknown model {name!r}')
+    monkeypatch.setattr(subject, '_trial_output', lambda out: out)
+    monkeypatch.setattr(subject, 'preflight_judges', lambda tasks, repo: None)
+    monkeypatch.setattr(subject, 'local_chat_model', unknown)
+    assert subject.main([str(tasks), '--repo', str(repo), '--out', str(out), '--local-model', 'nope']) == 2
+    assert (out / 'summary.json').read_text(encoding='utf-8') == '{}'
+
+
+def test_a_leftover_ledger_copy_does_not_fail_an_ingested_run(tmp_path, monkeypatch):
+    path = tmp_path / 'summary.json'
+    path.write_text(json.dumps({'identity': {'engine': 'llama.cpp:m'}}), encoding='utf-8')
+    original = Path.unlink
+
+    def refuse(self, missing_ok=False):
+        if self.name != 'summary.json':
+            raise PermissionError('in use')
+        return original(self, missing_ok=missing_ok)
+    monkeypatch.setattr(Path, 'unlink', refuse)
+    assert subject.ingest_own_summary(path, lambda engine: True, lambda snapshot, **kwargs: None)

@@ -589,6 +589,8 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
             for key in ('LLAMA_ARG_RPC', 'GGML_RPC', 'RPC_SERVERS'):
                 cpu_env.pop(key, None)
         with open(log_path, "wb") as out:
+            if not cpu:
+                require_gpu_allowed()  # Last check right before the server starts: quiet mode may have begun.
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                        creationflags=flags, **({"env": cpu_env} if cpu else {}))
         try:
@@ -634,10 +636,14 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
             if not cpu:
                 row["vram_release_s"], row["vram_after_mib"] = _vram_release(row["vram_before_mib"])
         if lease is not None:
-            holder.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # another process may hold the holder file open; still release
+                holder.unlink(missing_ok=True)
             lease.close()
         row["wall_s"] = round(time.time() - started, 2)
-        _append_row(row)
+        try:
+            _append_row(row)
+        except OSError as exc:  # The run log is a measurement; failing to append it must not fail finished work.
+            log(f"could not append the run row: {exc}")
         if process is not None:
             log(f"{name} stopped: status {row['status']}, load {row['load_s']} s, RAM peak {row['ram_peak_gb']} GB, "
                 f"VRAM {row['vram_before_mib']} -> peak {row['vram_peak_mib']} -> {row['vram_after_mib']} MiB "
