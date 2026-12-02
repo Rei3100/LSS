@@ -57,10 +57,16 @@ try {
     } until ($started -and $state -notin @('Running', 'Queued'))
     $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
 } finally {
-    try { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
-    finally {
-        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Encoding UTF8 }
+    try {
+        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    } catch {
+        Write-Warning "Could not unregister task ${name}: $_" -WarningAction Continue
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $log)) { throw "Task produced no log: $log" }
+        Get-Content -LiteralPath $log -Encoding UTF8
+    } catch {
+        Write-Warning "Could not read task log ${log}: $_" -WarningAction Continue
     }
 }
-if (-not (Test-Path -LiteralPath $log)) { throw "Task produced no log (Task Scheduler result $result)" }
 exit $result

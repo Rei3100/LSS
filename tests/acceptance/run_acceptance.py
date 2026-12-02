@@ -671,8 +671,12 @@ def deployed_bundle_identity(executable):
 
 
 def run(executable, evidence, worker_python=None, models_dir=None, real_input=None, *, deployed_worker=False):
+    from hidden_desktop import ELEVATED_REFUSAL, HiddenDesktop, elevated
+
+    if elevated():
+        raise RuntimeError(ELEVATED_REFUSAL)
+
     from cdp import connect, free_port, wait_for
-    from hidden_desktop import HiddenDesktop
 
     report = Report(executable_sha256(executable))
     if deployed_worker:
@@ -948,6 +952,7 @@ def parse_args(argv=None):
 def main():
     from hidden_desktop import ELEVATED_REFUSAL, elevated
 
+    # Refuse before preparing the CLI's evidence directory.
     if elevated():
         print(ELEVATED_REFUSAL, file=sys.stderr)
         return 2

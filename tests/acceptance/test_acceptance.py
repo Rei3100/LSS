@@ -301,8 +301,22 @@ def test_entry_refuses_elevation_before_preparing_evidence_or_running_tools(monk
     assert "elevated session" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_limited_task_bootstraps_from_another_directory_and_prints_the_log(tmp_path, exit_code):
+@pytest.mark.parametrize("deployed", [False, True])
+def test_run_refuses_elevation_before_starting_subprocesses(monkeypatch, tmp_path, deployed):
+    import hidden_desktop
+
+    monkeypatch.setattr(hidden_desktop, "elevated", lambda: True)
+    launch = Mock(side_effect=AssertionError("started a process while elevated"))
+    monkeypatch.setattr(subprocess, "Popen", launch)
+
+    with pytest.raises(RuntimeError, match="elevated session"):
+        run(tmp_path / "audio-next.exe", tmp_path, deployed_worker=deployed)
+
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(("exit_code", "failure"), [(0, "none"), (7, "none"), (7, "unregister"), (7, "read")])
+def test_limited_task_bootstraps_from_another_directory_and_prints_the_log(tmp_path, exit_code, failure):
     repo = tmp_path / "mock repo"
     acceptance_dir = repo / "tests" / "acceptance"
     acceptance_dir.mkdir(parents=True)
@@ -319,7 +333,7 @@ def test_limited_task_bootstraps_from_another_directory_and_prints_the_log(tmp_p
     recording.touch()
     driver = tmp_path / "test_limited.ps1"
     driver.write_text(r"""
-param($Python)
+param($Python, $Failure)
 $ErrorActionPreference = 'Stop'
 $script:polls = 0
 function New-ScheduledTaskAction($Execute, $Argument, $WorkingDirectory) {
@@ -358,7 +372,11 @@ function Get-ScheduledTaskInfo($TaskName) {
 }
 function Unregister-ScheduledTask($TaskName, [switch]$Confirm) {
     if ($TaskName -ne $script:registered -or $Confirm) { throw 'Wrong task cleanup' }
+    if ($Failure -eq 'unregister') { throw 'fixture unregister failure' }
     Write-Output 'task unregistered'
+}
+if ($Failure -eq 'read') {
+    function Get-Content { throw 'fixture log read failure' }
 }
 & '.\mock repo\tests\acceptance\run_limited.ps1' -Python $Python -Exe "candidate's app.exe" `
     -EvidenceDir 'acceptance evidence\' -RealInput 'real input.flac'
@@ -366,13 +384,22 @@ exit $LASTEXITCODE
 """, encoding="ascii")
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
-         "-File", str(driver), sys.executable],
+         "-File", str(driver), sys.executable, failure],
         cwd=tmp_path, capture_output=True, encoding=locale.getencoding(), errors="replace", timeout=30,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     assert result.returncode == exit_code, (result.stdout, result.stderr)
-    removed, arguments, stderr = result.stdout.splitlines()
-    assert removed == "task unregistered"
+    lines = result.stdout.splitlines()
+    output = " ".join(result.stdout.split())
+    if failure == "unregister":
+        assert "fixture unregister failure" in output
+        lines = lines[-2:]
+    else:
+        assert lines.pop(0) == "task unregistered"
+    if failure == "read":
+        assert "fixture log read failure" in output
+        return
+    arguments, stderr = lines
     cwd, exe_flag, candidate, worker_flag, evidence_flag, evidence, input_flag, real_input = json.loads(arguments)
     assert (exe_flag, worker_flag, evidence_flag, input_flag) == (
         "--exe", "--deployed-worker", "--evidence-dir", "--real-input",
