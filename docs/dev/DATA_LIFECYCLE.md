@@ -8,10 +8,10 @@
 ## Prepare a local release
 
 1. Build from a clean checkout of the exact integrated commit with `npm run tauri -- build` from the desktop package. Set `CARGO_TARGET_DIR` outside the checkout. Build the worker with `scripts/build_worker_runtime.ps1 -OutputDirectory <temporary-directory>`. Keep the build record with the full commit and the bundle identity produced below. Place copies of `audio-next.exe`, `runtime/worker-<12-hex>/` and `models/` in a private candidate directory outside the checkout and deployment root. Copy every model asset pinned by that commit, including file-backed configs and auxiliary files.
-2. Freeze the candidate and prepare a separate, empty temporary directory for acceptance. This example works for a first deployment. For an update, add `--rollback $env:AN_RELEASE_ROLLBACK` to the freeze command and set the variable to the full bundle identity from the deployment root's `current.txt`.
+2. Freeze the candidate and prepare a separate, empty temporary directory for acceptance. Set `AN_DEPLOY_ROOT` to the existing deployment directory. This example works for a first deployment. For an update, add `--rollback $env:AN_RELEASE_ROLLBACK` to the freeze command and set the variable to the full bundle identity from the deployment root's `current.txt`. The freeze stops if `--rollback` does not match the deployment root's `current.txt`.
 
    ```powershell
-   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --commit $env:AN_RELEASE_COMMIT --worker $env:AN_RELEASE_WORKER
+   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --commit $env:AN_RELEASE_COMMIT --worker $env:AN_RELEASE_WORKER --deploy-root $env:AN_DEPLOY_ROOT
    $acceptanceExe = python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --prepare-acceptance $env:AN_ACCEPT_COPY
    ```
 
