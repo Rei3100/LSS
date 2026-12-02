@@ -281,6 +281,7 @@ PRIVATE = "synthetic-" + "private-phrase"
     "x" * 3990 + PRIVATE,                       # passes only if the check reads past the printed 4,000
     "x" * 3995 + PRIVATE,                       # straddles the cut
     "see \\u0073ynthetic-private-phrase",      # a written escape that resolves to the literal
+    "see synthetic\\-private-phrase",           # a written escape is also read without the backslash
 ])
 def test_thread_list_withholds_only_the_text_that_fails_the_checks(publication, capsys, body):
     runner, calls, _ = publication
@@ -309,7 +310,7 @@ def test_thread_list_withholds_a_failing_path_and_author(publication, capsys):
     assert row["comments"][0] == {"author": None, "author_withheld": True, "body": "fine", "truncated": False}
 
 
-@pytest.mark.parametrize("field", ["thread", "more_comments", "isResolved", "line"])
+@pytest.mark.parametrize("field", ["thread", "more_comments", "isResolved", "isOutdated", "line"])
 def test_thread_list_prints_nothing_when_structure_is_unexpected(publication, capsys, field):
     runner, calls, _ = publication
     node = thread("PRRT_a", "fine")
@@ -327,9 +328,20 @@ def test_thread_list_prints_nothing_when_structure_is_unexpected(publication, ca
 
 def test_rejected_numbers_are_not_echoed(publication, capsys):
     runner, _, _ = publication
-    with pytest.raises(SystemExit):
-        gh.main(["thread-list", "--pr", PRIVATE], runner=runner)
-    assert "private-phrase" not in capsys.readouterr().err
+    for argv in (["thread-list", "--pr", PRIVATE], ["thread-list", "--pr=" + PRIVATE]):
+        with pytest.raises(SystemExit):
+            gh.main(argv, runner=runner)
+        captured = capsys.readouterr()
+        assert "private-phrase" not in captured.out + captured.err
+
+
+def test_thread_list_keeps_other_threads_when_one_value_is_withheld(publication, capsys):
+    runner, calls, _ = publication
+    pages = [thread_page([thread("PRRT_a", "Cook" + "ie: ok"), thread("PRRT_b", "fine")])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["thread"] for row in rows] == ["PRRT_a", "PRRT_b"]
+    assert rows[1]["comments"][0]["body"] == "fine"
 
 
 @pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor"])

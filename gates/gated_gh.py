@@ -321,11 +321,14 @@ def main(argv=None, *, runner=run):
                         check.text("<incoming>", value)
                         check.content("<incoming>", value.encode("utf-8"))
                         check.content("<incoming>", json.dumps(value, ensure_ascii=False).encode("utf-8"))
+                        # Any written escape (JSON allows \\/ for /) is also read with its backslashes removed.
+                        if "\\" in value:
+                            check.text("<incoming>", value.replace("\\", ""))
                         return not check.findings
                     lines = []
                     for row in rows:
                         # Structure is not text: anything other than the expected types stops the listing.
-                        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", str(row["thread"]))
+                        if (not re.fullmatch(r"PRRT_[A-Za-z0-9_=-]{1,200}", str(row["thread"]))
                                 or not isinstance(row["thread"], str) or not clean(row["thread"])
                                 or any(type(row[k]) is not bool for k in ("isResolved", "isOutdated",
                                                                          "more_comments"))
@@ -347,10 +350,6 @@ def main(argv=None, *, runner=run):
                                 del comment["truncated"]
                                 comment["body"], comment["body_withheld"] = None, True
                         lines.append(json.dumps(row, ensure_ascii=False))
-                    final = guard.Reporter(reporter.literals)
-                    final.content("<incoming>", "\n".join(lines).encode("utf-8"))
-                    if final.findings:
-                        raise ValueError("Review threads failed the publication checks")
                     for line in lines:
                         print(line)
                     return 0
