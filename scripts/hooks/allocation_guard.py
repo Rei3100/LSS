@@ -97,6 +97,16 @@ def recorded_near_limit(usage, now):
     return False
 
 
+def valid_record(usage):
+    if not isinstance(usage, dict):
+        return False
+    try:
+        recorded = datetime.fromisoformat(usage['recorded_at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return recorded.tzinfo is not None and isinstance(usage.get('rate_limits'), dict)
+
+
 def long_run_active(state, now):
     try:
         data = json.loads((Path(state) / LONG_RUN_FILE).read_text(encoding='utf-8-sig'))
@@ -121,6 +131,9 @@ def stop_decision(event, state, now):
         usage = None   # the statusLine has not reported: decide by background work alone
     except (OSError, ValueError):
         return None    # an unreadable record is an error, and errors allow the stop
+    else:
+        if not valid_record(usage):
+            return None    # so is a record that cannot be interpreted
     if recorded_near_limit(usage, now):
         return None
     found = pace(usage, now)
@@ -152,8 +165,17 @@ def record_usage(event, state, now):
             used, resets = item.get('used_percentage'), item.get('resets_at')
             if type(used) in (int, float) and 0 <= used <= 100 and type(resets) in (int, float):
                 kept[window] = {'used_percentage': used, 'resets_at': resets}
-    doc = {'recorded_at': now.isoformat(), 'rate_limits': kept}
     path = Path(state) / USAGE_FILE
+    # The statusLine may send only one window; keep the other's earlier reading until it resets.
+    try:
+        previous = json.loads(path.read_text(encoding='utf-8')).get('rate_limits') or {}
+    except (OSError, ValueError, AttributeError):
+        previous = {}
+    for window in WINDOWS:
+        item = previous.get(window) if isinstance(previous, dict) else None
+        if window not in kept and isinstance(item, dict) and type(item.get('resets_at')) in (int, float)                 and item['resets_at'] > now.timestamp() and type(item.get('used_percentage')) in (int, float):
+            kept[window] = {'used_percentage': item['used_percentage'], 'resets_at': item['resets_at']}
+    doc = {'recorded_at': now.isoformat(), 'rate_limits': kept}
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + f'.{os.getpid()}.tmp')
     temp.write_text(json.dumps(doc), encoding='utf-8')

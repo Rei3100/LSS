@@ -130,3 +130,21 @@ def test_statusline_drops_invalid_values(tmp_path):
                              'seven_day': {'used_percentage': 30, 'resets_at': (NOW + timedelta(days=1)).timestamp()}}}
     doc = subject.record_usage(event, tmp_path, NOW)
     assert list(doc['rate_limits']) == ['seven_day']
+
+
+def test_statusline_keeps_the_other_window_until_it_resets(tmp_path):
+    soon = (NOW + timedelta(hours=1)).timestamp()
+    subject.record_usage({'rate_limits': {'five_hour': {'used_percentage': 98, 'resets_at': soon}}}, tmp_path, NOW)
+    week = {'used_percentage': 40, 'resets_at': (NOW + timedelta(days=2)).timestamp()}
+    doc = subject.record_usage({'rate_limits': {'seven_day': week}}, tmp_path, NOW)
+    assert doc['rate_limits']['five_hour'] == {'used_percentage': 98, 'resets_at': soon}
+    later = NOW + timedelta(hours=2)
+    doc = subject.record_usage({'rate_limits': {'seven_day': week}}, tmp_path, later)
+    assert list(doc['rate_limits']) == ['seven_day']
+
+
+def test_uninterpretable_usage_record_allows_the_stop(tmp_path):
+    for content in ('null', '{}', '{"recorded_at": "x", "rate_limits": {}}'):
+        root = state(tmp_path)
+        (root / subject.USAGE_FILE).write_text(content, encoding='utf-8')
+        assert subject.stop_decision({'background_tasks': []}, root, NOW) is None
