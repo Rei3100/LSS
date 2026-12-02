@@ -32,6 +32,7 @@ FRESH = timedelta(minutes=15)
 JST = timezone(timedelta(hours=9))
 USAGE_FILE = 'claude-usage.json'
 LONG_RUN_FILE = 'long-run.json'
+STOP_EVENT_FILE = 'claude-stop-event.json'
 
 
 def state_dir():
@@ -135,6 +136,18 @@ def record_usage(event, state, now):
     return doc
 
 
+def record_stop_event(event, state, now):
+    """Keep the field names (never the values) of the last Stop input, so the idle rule's reliance on
+    ``background_tasks`` can be checked against what the harness really sends."""
+    tasks = event.get('background_tasks')
+    doc = {'recorded_at': now.isoformat(), 'keys': sorted(event),
+           'background_tasks': len(tasks) if isinstance(tasks, list) else None}
+    path = Path(state) / STOP_EVENT_FILE
+    temp = path.with_name(path.name + f'.{os.getpid()}.tmp')
+    temp.write_text(json.dumps(doc), encoding='utf-8')
+    os.replace(temp, path)
+
+
 def status_line(doc, now):
     found = pace(doc, now) if doc else None
     if not found:
@@ -153,6 +166,7 @@ def main(argv=None):
             print(status_line(record_usage(event, state, now), now))
             return 0
         if mode == 'stop':
+            record_stop_event(event, state, now)
             reason = stop_decision(event, state, now)
             if reason:
                 print(json.dumps({'decision': 'block', 'reason': reason}))

@@ -54,7 +54,7 @@ The application rotates four 256 KiB JSONL files under `logs` in the state direc
 
 ## Claude allocation state
 
-The development state directory holds two small files for the allocation hook (`scripts/hooks/allocation_guard.py`). `claude-usage.json` is rewritten by the statusLine command with the latest 5-hour and weekly rate limits; it is regenerable and holds no account data beyond percentages and reset times. `long-run.json` (`{"until": "<UTC ISO 8601>", "reason": "..."}`) is written by the agent when the owner starts a long run; after `until` it has no effect and may be deleted.
+The development state directory holds three small files for the allocation hook (`scripts/hooks/allocation_guard.py`). `claude-usage.json` is rewritten by the statusLine command with the latest 5-hour and weekly rate limits; it is regenerable and holds no account data beyond percentages and reset times. `claude-stop-event.json` keeps only the field names of the last Stop hook input and the number of background tasks, to check what the harness sends. `long-run.json` (`{"until": "<UTC ISO 8601>", "reason": "..."}`) is written by the agent when the owner starts a long run; after `until` it has no effect and may be deleted.
 
 ## Schedule development storage cleanup
 

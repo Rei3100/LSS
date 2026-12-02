@@ -97,5 +97,7 @@ def test_main_never_fails_and_prints_a_block_decision(tmp_path, monkeypatch, cap
     monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'{"background_tasks": []}')))
     assert subject.main(['stop']) == 0
     assert json.loads(capsys.readouterr().out)['decision'] == 'block'
+    seen = json.loads((root / subject.STOP_EVENT_FILE).read_text(encoding='utf-8'))
+    assert seen['keys'] == ['background_tasks'] and seen['background_tasks'] == 0
     monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'not json')))
     assert subject.main(['stop']) == 0 and capsys.readouterr().out == ''
