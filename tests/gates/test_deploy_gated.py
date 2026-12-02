@@ -198,6 +198,24 @@ def next_candidate(candidate, tmp_path, name):
     return (repo, root, deployed, commands), identity
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process image lookup")
+def test_running_executables_uses_windows_process_images(monkeypatch, tmp_path):
+    def unexpected_subprocess(*args, **kwargs):
+        pytest.fail("Process image lookup must not start a subprocess")
+
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setattr(gate.subprocess, "Popen", unexpected_subprocess)
+    monkeypatch.setattr(gate.subprocess, "run", unexpected_subprocess)
+    monkeypatch.setattr(gate.subprocess, "check_output", unexpected_subprocess)
+
+    # A virtual environment's Python launcher runs the base interpreter.
+    expected = Path(sys._base_executable).resolve()
+    images = gate.running_executables(os.getpid())
+    assert [path.resolve() for path in images] == [expected]
+    assert images[0] in gate.running_executables()
+    assert gate.running_executables(0) == []
+
+
 def test_launch_does_not_read_models(candidate, monkeypatch):
     assert run(candidate) == 0
     original = Path.open
