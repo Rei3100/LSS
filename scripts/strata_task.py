@@ -384,7 +384,10 @@ def ingest_own_summary(path, accept, ingest, **kwargs):
     try:
         ingest(snapshot, **kwargs)
     finally:
-        snapshot.unlink(missing_ok=True)
+        try:
+            snapshot.unlink(missing_ok=True)
+        except OSError as exc:   # the rows are already in the ledger; a leftover temporary copy is not a failure
+            print(f'temporary ledger copy not removed: {exc}', file=sys.stderr)
     return True
 
 
@@ -398,6 +401,16 @@ def _trial_output(out):
     return strata_trials.output_directory(out)
 
 
+def local_chat_model(name, llm=None):
+    """The registry chat model named by --local-model; raises ValueError for any other name."""
+    if llm is None:
+        import local_llm as llm
+    model = llm.get_model(name)   # an unknown or missing model raises RegistryError, a ValueError
+    if model.kind != 'chat':
+        raise ValueError(f'--local-model {name} is a {model.kind} model, not a chat model')
+    return model
+
+
 def run_local_model(name, tasks, repo, out, *, attempts, ledger, llm=None, ingest=None,
                     quiet_gate=_quiet_gate, output_directory=_trial_output):
     """Run the tasks with a registry chat model behind llama-server (local_llm owns the GPU lease and admission).
@@ -409,9 +422,7 @@ def run_local_model(name, tasks, repo, out, *, attempts, ledger, llm=None, inges
     if llm is None:
         import local_llm as llm
     deferred, require_gpu_allowed = quiet_gate()
-    model = llm.get_model(name)
-    if model.kind != 'chat':
-        raise ValueError(f'--local-model {name} is a {model.kind} model, not a chat model')
+    model = local_chat_model(name, llm)
     ctx = model.ctx   # the registry context is the one its admission estimate covers
     out = output_directory(out)
     try:
@@ -463,6 +474,8 @@ def main(argv=None):
         out = Path(args.out).resolve()
         if out == repo:
             raise ValueError('--out must not be the repository root')
+        if args.local_model:
+            local_chat_model(args.local_model)   # before anything under --out is touched
         if not args.worker:
             preflight_judges(tasks, repo)
             # Check the location first, then drop a summary left by an earlier run (of either model), so it can

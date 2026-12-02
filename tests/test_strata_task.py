@@ -258,5 +258,39 @@ def test_main_checks_the_output_location_before_removing_an_old_summary(tmp_path
         raise ValueError('trial output must be inside .cache/local-ai or release-evidence')
     monkeypatch.setattr(subject, '_trial_output', refuse)
     monkeypatch.setattr(subject, 'preflight_judges', lambda tasks, repo: None)
+    monkeypatch.setattr(subject, 'local_chat_model', lambda name, llm=None: None)
     assert subject.main([str(tasks), '--repo', str(repo), '--out', str(elsewhere), '--local-model', 'm']) == 2
     assert (elsewhere / 'summary.json').read_text(encoding='utf-8') == '{}'
+
+
+def test_main_checks_the_local_model_before_removing_an_old_summary(tmp_path, monkeypatch):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'm.py').write_text(SOURCE, encoding='utf-8')
+    tasks = tmp_path / 'tasks.jsonl'
+    tasks.write_text(json.dumps({'id': 't', 'file': 'm.py', 'function': 'add', 'spec': 's', 'test': 'x'}) + '\n',
+                     encoding='utf-8')
+    out = tmp_path / 'out'
+    out.mkdir()
+    (out / 'summary.json').write_text('{}', encoding='utf-8')
+
+    def unknown(name, llm=None):
+        raise ValueError(f'unknown model {name!r}')
+    monkeypatch.setattr(subject, '_trial_output', lambda out: out)
+    monkeypatch.setattr(subject, 'preflight_judges', lambda tasks, repo: None)
+    monkeypatch.setattr(subject, 'local_chat_model', unknown)
+    assert subject.main([str(tasks), '--repo', str(repo), '--out', str(out), '--local-model', 'nope']) == 2
+    assert (out / 'summary.json').read_text(encoding='utf-8') == '{}'
+
+
+def test_a_leftover_ledger_copy_does_not_fail_an_ingested_run(tmp_path, monkeypatch):
+    path = tmp_path / 'summary.json'
+    path.write_text(json.dumps({'identity': {'engine': 'llama.cpp:m'}}), encoding='utf-8')
+    original = Path.unlink
+
+    def refuse(self, missing_ok=False):
+        if self.name != 'summary.json':
+            raise PermissionError('in use')
+        return original(self, missing_ok=missing_ok)
+    monkeypatch.setattr(Path, 'unlink', refuse)
+    assert subject.ingest_own_summary(path, lambda engine: True, lambda snapshot, **kwargs: None)
