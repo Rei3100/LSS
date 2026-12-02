@@ -305,16 +305,23 @@ def main(argv=None, *, runner=run):
                                  "comments": comments,
                                  "more_comments": node["comments"]["pageInfo"]["hasNextPage"]})
                 if not threads["pageInfo"]["hasNextPage"]:
+                    def clean(value):
+                        # Raw strings: JSON escaping must not hide private literals. Each value is checked whole.
+                        check = guard.Reporter(reporter.literals)
+                        check.text("<incoming>", value or "")
+                        return not check.findings
                     for row in rows:
-                        # Raw strings: JSON escaping must not hide private literals.
-                        for value in [row["path"] or ""] + [part for c in row["comments"]
-                                                            for part in (c["author"] or "", c["body"])]:
-                            reporter.text("<incoming>", value)
-                    if reporter.findings:
-                        raise ValueError("Incoming text rejected")
-                    for row in rows:
+                        # A value that fails the publication checks is withheld, not printed. The thread id,
+                        # state and line still print, so the thread can be found, answered and resolved.
+                        if not clean(row["path"]):
+                            row["path"], row["path_withheld"] = None, True
                         for comment in row["comments"]:
-                            comment["body"] = comment["body"][:4000]   # shortened only after the full text passed
+                            if not clean(comment["author"]):
+                                comment["author"], comment["author_withheld"] = None, True
+                            if clean(comment["body"]):
+                                comment["body"] = comment["body"][:4000]   # shortened only after the full text passed
+                            else:
+                                comment["body"], comment["body_withheld"] = None, True
                         print(json.dumps(row, ensure_ascii=False))
                     return 0
                 cursor = threads["pageInfo"]["endCursor"]

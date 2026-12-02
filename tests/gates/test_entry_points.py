@@ -273,8 +273,23 @@ def test_thread_list_reads_only_the_assigned_branch_threads(publication, capsys)
     assert not any("mutation" in " ".join(argv) for argv, _ in calls)
 
 
-@pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor", "private_text",
-                                  "private_text_at_cut"])
+@pytest.mark.parametrize("cut", [False, True])
+def test_thread_list_withholds_only_the_text_that_fails_the_checks(publication, capsys, cut):
+    runner, calls, _ = publication
+    private = ("x" * 3990 if cut else "") + "synthetic-" + "private-phrase"
+    pages = [thread_page([thread("PRRT_a", "fine"), thread("PRRT_b", private)])]
+    assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 0
+    out = capsys.readouterr().out
+    assert "private-phrase" not in out
+    rows = [json.loads(line) for line in out.splitlines()]
+    assert [row["thread"] for row in rows] == ["PRRT_a", "PRRT_b"]
+    assert rows[0]["comments"][0]["body"] == "fine"
+    assert rows[1]["comments"][0] == {"author": "bot", "body": None, "truncated": len(private) > 4000,
+                                      "body_withheld": True}
+    assert rows[1]["path"] == "x.py" and rows[1]["line"] == 3
+
+
+@pytest.mark.parametrize("case", ["other_branch", "page_branch", "repeated_cursor"])
 def test_thread_list_prints_nothing_unless_complete_and_clean(publication, capsys, case):
     runner, calls, replies = publication
     pages = [thread_page([thread("PRRT_a", "fine")], "c1"), thread_page([thread("PRRT_b", "fine")])]
@@ -282,12 +297,8 @@ def test_thread_list_prints_nothing_unless_complete_and_clean(publication, capsy
         replies["pr_branch"] = "codex/other"
     elif case == "page_branch":
         pages[1] = thread_page([thread("PRRT_b", "fine")], branch="codex/other")
-    elif case == "repeated_cursor":
-        pages = [thread_page([], "c1"), thread_page([], "c1"), thread_page([])]
-    elif case == "private_text":
-        pages[1] = thread_page([thread("PRRT_b", "synthetic-" + "private-phrase")])
     else:
-        pages[1] = thread_page([thread("PRRT_b", "x" * 3990 + "synthetic-" + "private-phrase")])
+        pages = [thread_page([], "c1"), thread_page([], "c1"), thread_page([])]
     assert gh.main(["thread-list", "--pr", "48"], runner=listing_runner(runner, calls, pages)) == 1
     captured = capsys.readouterr()
     assert captured.out == "" and "BLOCK" in captured.err
