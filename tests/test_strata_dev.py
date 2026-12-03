@@ -18,7 +18,7 @@ spec.loader.exec_module(strata)
 
 
 @pytest.fixture(autouse=True)
-def strata_state(tmp_path, monkeypatch):
+def strata_state(tmp_path, monkeypatch, former_state_names_only):
     state = tmp_path / '.state'
     state.mkdir()
     monkeypatch.setenv('LSS_DEV_STATE', str(state))

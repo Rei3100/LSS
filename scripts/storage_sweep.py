@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -17,10 +19,15 @@ from uuid import uuid4
 
 try:
     from . import devenv_vars
+    from .dev_state import dev_state_root
 except ImportError:
     import devenv_vars
+    from dev_state import dev_state_root
 
 POLICY = json.loads(Path(__file__).with_name("storage_policy.json").read_text(encoding="utf-8"))["development_sweep"]
+RUN_RECORD_DIR = "storage-sweep-runs"
+RUN_RECORD_LIMIT = 30
+RUN_RECORD_NAME = re.compile(r"\d{8}T\d{6}\.\d{6}Z-(apply|check)-[0-9a-f]{32}\.jsonl", re.ASCII)
 
 
 def linked(info):
@@ -308,6 +315,64 @@ def space():
     return rows, warnings
 
 
+def sweep_run_records(state_root, *, mode=None):
+    """List sweep records newest first without following links in the record directory."""
+    directory = Path(state_root).resolve() / RUN_RECORD_DIR
+    if not real_directory(directory):
+        return []
+    records = []
+    for path in directory.iterdir():
+        match = RUN_RECORD_NAME.fullmatch(path.name)
+        if not match or (mode is not None and mode != match[1]):
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not linked(info):
+            records.append(path)
+    return sorted(records, reverse=True)
+
+
+def run_sweep(*, apply):
+    mode = "apply" if apply else "check"
+    state_root = dev_state_root().resolve()
+    directory = state_root / RUN_RECORD_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    started = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    path = directory / f"{started}-{mode}-{uuid4().hex}.jsonl"
+    counts = Counter()
+    with pinned_directory(directory), path.open("x", encoding="utf-8", buffering=1, newline="\n") as record:
+        def save(row):
+            line = json.dumps(row)
+            record.write(line + "\n")
+            counts[row["status"]] += 1
+            return line
+
+        try:
+            for row in inventory(apply=apply):
+                line = save(row)
+                if sys.stdout is not None:
+                    print(line)
+        except Exception as error:
+            message = f"{type(error).__name__}: {error}"
+            save({"status": "error", "error": message})
+            if sys.stderr is not None:
+                print(message, file=sys.stderr)
+
+        try:
+            for expired in sweep_run_records(state_root)[RUN_RECORD_LIMIT:]:
+                if expired != path:
+                    expired.unlink(missing_ok=True)
+        except OSError as error:
+            save({"path": str(directory), "status": "error", "error": f"Could not prune sweep records: {error}"})
+
+        exit_code = int(counts["error"] > 0)
+        record.write(json.dumps({"type": "summary", "mode": mode, "counts": dict(counts),
+                                 "exit_code": exit_code}) + "\n")
+    return exit_code
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -323,11 +388,7 @@ def main(argv=None):
             return run_pytest(root, args.run_pytest)
         except (OSError, ValueError) as error:
             parser.error(error.strerror if isinstance(error, OSError) else str(error))
-    failed = False
-    for row in inventory(apply=args.apply):
-        print(json.dumps(row))
-        failed |= row["status"] == "error"
-    return int(failed)
+    return run_sweep(apply=args.apply)
 
 
 if __name__ == "__main__":

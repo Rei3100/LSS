@@ -36,6 +36,74 @@ def sweep_rows(root, *, apply=False):
         root=root, now=2_000_000_000, apply=apply)}
 
 
+@pytest.mark.parametrize(("apply", "headless"), [(False, False), (True, False), (True, True)])
+def test_sweep_cli_records_rows_and_summary(tmp_path, monkeypatch, capsys, apply, headless):
+    monkeypatch.setenv("DEVENV_DEV_STATE", str(tmp_path))
+    monkeypatch.delenv("LSS_DEV_STATE", raising=False)
+    status = "error" if apply else "would_delete"
+    rows = [{"path": "first", "status": "kept"}, {"path": "second", "status": status}]
+
+    def inventory(*, apply):
+        assert apply == (status == "error")
+        yield from rows
+
+    monkeypatch.setattr(storage_sweep, "inventory", inventory)
+    with monkeypatch.context() as streams:
+        if headless:
+            streams.setattr(sys, "stdout", None)
+            streams.setattr(sys, "stderr", None)
+        assert storage_sweep.main(["--apply"] if apply else []) == int(apply)
+
+    mode = "apply" if apply else "check"
+    record, = (tmp_path / storage_sweep.RUN_RECORD_DIR).iterdir()
+    assert storage_sweep.RUN_RECORD_NAME.fullmatch(record.name)[1] == mode
+    assert [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()] == [
+        *rows, {"type": "summary", "mode": mode, "counts": {"kept": 1, status: 1}, "exit_code": int(apply)},
+    ]
+    stdout = capsys.readouterr().out.splitlines()
+    assert stdout == ([] if headless else [json.dumps(row) for row in rows])
+
+
+def test_sweep_cli_records_exception_after_inventory_row(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEVENV_DEV_STATE", str(tmp_path))
+    monkeypatch.delenv("LSS_DEV_STATE", raising=False)
+
+    def inventory(*, apply):
+        yield {"path": "first", "status": "kept"}
+        raise ValueError("Expected an absolute storage root")
+
+    monkeypatch.setattr(storage_sweep, "inventory", inventory)
+    assert storage_sweep.main(["--apply"]) == 1
+    record, = storage_sweep.sweep_run_records(tmp_path)
+    assert [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()] == [
+        {"path": "first", "status": "kept"},
+        {"status": "error", "error": "ValueError: Expected an absolute storage root"},
+        {"type": "summary", "mode": "apply", "counts": {"kept": 1, "error": 1}, "exit_code": 1},
+    ]
+
+
+def test_sweep_cli_retains_newest_30_run_records_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEVENV_DEV_STATE", str(tmp_path))
+    monkeypatch.delenv("LSS_DEV_STATE", raising=False)
+    monkeypatch.setattr(storage_sweep, "inventory", lambda **kwargs: iter(()))
+    directory = tmp_path / storage_sweep.RUN_RECORD_DIR
+    directory.mkdir()
+    old_records = [directory / f"20200101T0000{second:02}.000000Z-apply-{'a' * 32}.jsonl" for second in range(31)]
+    for record in old_records:
+        record.touch()
+    unrelated = directory / "storage-report.jsonl"
+    unrelated.write_text("keep this", encoding="utf-8")
+    matching_directory = directory / f"20190101T000000.000000Z-check-{'b' * 32}.jsonl"
+    matching_directory.mkdir()
+
+    assert storage_sweep.main([]) == 0
+    current, *remaining = storage_sweep.sweep_run_records(tmp_path)
+    assert current in storage_sweep.sweep_run_records(tmp_path, mode="check")
+    assert remaining == list(reversed(old_records[2:]))
+    assert unrelated.read_text(encoding="utf-8") == "keep this"
+    assert matching_directory.is_dir()
+
+
 def make_output(root, relative, *, owned=False):
     output = root / relative
     output.mkdir(parents=True)
@@ -250,8 +318,8 @@ def test_whatsnext_prints_space_warnings_first_and_marks_with_the_cli(tmp_path, 
     folder.mkdir()
     (folder / "note.txt").write_text("do not print this", encoding="utf-8")
     monkeypatch.setenv("AN_REPORTS_DIR", str(tmp_path))
-    monkeypatch.setattr(whatsnext, "inventory", lambda: iter(()))
-    monkeypatch.setattr(whatsnext, "space", lambda: ({"C": {"free_bytes": 1}}, ["C: low"]))
+    monkeypatch.setattr(whatsnext, "storage_report", lambda *args, **kwargs: {
+        "storage_warnings": ["C: low"], "volumes": {"C": {"free_bytes": 1}}, "storage_leftovers": []})
     monkeypatch.setattr(whatsnext, "snapshot", lambda repo, github: {})
     monkeypatch.setattr(sys, "argv", ["whatsnext.py"])
     whatsnext.main()

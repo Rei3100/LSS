@@ -1,10 +1,13 @@
 """Read an input in place or decode the selected mix in job scratch."""
+import hashlib
 import json
+import os
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 import unicodedata
 
@@ -31,11 +34,36 @@ ALTERNATE_TITLE = re.compile(
 )
 
 
+def _ffmpeg_binary(name: str) -> str:
+    if os.environ.get("AN_WORKER_FFMPEG_FROM_PATH") == "1":
+        executable = shutil.which(name)
+        if executable is None:
+            raise InvalidInput(f"Development override could not find {name} on PATH")
+        return executable
+
+    relative = f"bin/{name}.exe"
+    path = Path(sys.executable).parent / relative
+    try:
+        pins = json.loads(Path(__file__).with_name("runtime_pins.json").read_text(encoding="utf-8"))
+        pin = pins["ffmpeg"]
+        with path.open("rb") as executable:
+            actual = hashlib.file_digest(executable, "sha256").hexdigest()
+    except OSError as exc:
+        raise InvalidInput(f"Cannot read pinned {name} at {path}; use the packaged worker runtime") from exc
+    expected = pin["executables"][relative]
+    if actual != expected:
+        raise InvalidInput(
+            f"Refusing {name}: SHA-256 mismatch at {path}; expected {pin['version']} ({expected}), got {actual}"
+        )
+    return str(path)
+
+
 def _probe_streams(source: Path, checkpoint) -> list[dict]:
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe is None:
-        raise ProbeUnavailable("Input requires FFprobe on PATH")
     checkpoint()
+    try:
+        ffprobe = _ffmpeg_binary("ffprobe")
+    except InvalidInput as exc:
+        raise ProbeUnavailable(str(exc)) from exc
     try:
         probe = subprocess.run(
             [ffprobe, "-v", "error", "-show_streams", "-of", "json",
@@ -151,9 +179,7 @@ def prepare_input(source: Path, scratch: Path, checkpoint) -> tuple[Path, str, i
     stream = _select_audio_stream(streams)
     if info is not None and len(streams) == 1:
         return source, "libsndfile", stream
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise InvalidInput("Input requires FFmpeg on PATH")
+    ffmpeg = _ffmpeg_binary("ffmpeg")
     decoded = scratch / "decoded.wav"
     with (scratch / "ffmpeg.log").open("w+b") as log:
         command = [ffmpeg, "-nostdin", "-v", "error", "-i", str(source), "-map", f"0:a:{stream}",
