@@ -15,7 +15,7 @@ directory. The latest 200 attempts are saved in idle-local-ai-records.json
 next to the queue, including failed patches for diagnosis.
 The console runner restores away apps before processing its queue at startup.
 Its development state holds idle-local-ai-away-apps-policy.json, with protected
-executable names or path patterns and read_bytes_per_minute (default 1 MiB).
+executable names or path patterns and read_bytes_per_minute (default 256 KiB per 60 s).
 Windows read and write I/O counters include disk and device I/O as well as network I/O.
 """
 from __future__ import annotations
@@ -394,7 +394,7 @@ class Runner:
 
     def restore_apps(self, reason, reading=None):
         if self.apps is None:
-            return
+            return True
         self.restore_reason = reason
         self.next_restore = time.monotonic() + RETRY_SECONDS
         try:
@@ -402,8 +402,10 @@ class Runner:
             self.last_input = (reading if reading is not None else self.read_input()).tick
             if self.apps.restore(reason):
                 self.restore_reason = None
+                return True
         except (OSError, ValueError) as exc:
             self.log("restore_failed", reason=f"{reason} ({type(exc).__name__})")
+        return False
 
     def poll_owner(self):
         try:
@@ -431,6 +433,13 @@ class Runner:
             checkpoint()
             self.admit()
 
+        def before_post():
+            try:
+                checkpoint(AWAY_APPS_IDLE_SECONDS)
+            except OwnerReturned:
+                return False
+            return True
+
         refusal = work / "admission.json"
         for attempt in range(2):
             checkpoint()
@@ -450,13 +459,20 @@ class Runner:
                 log("skipped", reason="owner idle too briefly to close apps")
                 return code
             try:
-                retry = self.apps.reclaim(result["need_ram"], result["min_commit"], reclaim_checkpoint, log)
+                retry = self.apps.reclaim(result["need_ram"], result["min_commit"], reclaim_checkpoint, log,
+                                          before_post=before_post)
+            except away_apps.CloseInterrupted as exc:
+                raise OwnerReturned from exc
             except (OSError, ValueError) as exc:
                 log("skipped", reason=f"app reclaim unavailable ({type(exc).__name__})")
                 return code
             if not retry:
                 return code
-            refusal.unlink()
+            try:
+                refusal.unlink(missing_ok=True)
+            except OSError:
+                log("skipped", reason="could not remove the admission receipt before retry")
+                return code
             reclaim_checkpoint()
         return code
 
@@ -467,8 +483,8 @@ class Runner:
         if started.seconds < self.idle_seconds:
             return "active"
 
-        def checkpoint():
-            keep_idle(self.read_input, started, self.idle_seconds)
+        def checkpoint(minimum=self.idle_seconds):
+            keep_idle(self.read_input, started, max(self.idle_seconds, minimum))
 
         trial = job["trial"]
         previous = next((row for row in strata_ledger._rows(self.ledger)
@@ -774,7 +790,8 @@ def main(argv=None):
     actions.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     actions.add_argument("--schema-worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--idle-seconds", type=float, default=300)
-    parser.add_argument("--once", action="store_true", help="try each currently queued job once, then exit")
+    parser.add_argument("--once", action="store_true",
+                        help="try each currently queued job once, then exit with an error if apps remain pending")
     args = parser.parse_args(argv)
     if not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0:
         parser.error("--idle-seconds must be positive and finite")
@@ -819,12 +836,16 @@ def main(argv=None):
                             if result != "deferred":
                                 print(f"{job['id']} {job['trial']}: {result}", flush=True)
                         if args.once:
-                            return 0
+                            break
                         for _ in range(RETRY_SECONDS):
                             time.sleep(POLL_SECONDS)
                             runner.poll_owner()
                 finally:
-                    runner.restore_apps("runner stopped")
+                    restored = runner.restore_apps("runner stopped")
+                if ((runner.apps is None or not restored)
+                        and away_apps.read_json(ledger.parent / away_apps.RESTORE_FILE, []) != []):
+                    print("idle_local_ai: app restore entries are still pending", file=sys.stderr)
+                    return 2
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"idle_local_ai: {exc}", file=sys.stderr)
         return 2

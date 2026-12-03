@@ -21,6 +21,18 @@ POLICY_FILE = "idle-local-ai-away-apps-policy.json"
 RESTORE_FILE = "idle-local-ai-away-apps-restore.json"
 IO_SECONDS = 60
 CLOSE_SECONDS = 20
+RESTORE_SECONDS = 10 * 60
+DEFAULT_IO_BYTES_PER_MINUTE = 256 * 1024
+GAME_LAUNCHERS = frozenset({
+    "steam.exe", "epicgameslauncher.exe",
+    "galaxyclient.exe", "galaxyclientservice.exe", "galaxyclient helper.exe",
+    "ubisoftconnect.exe", "upc.exe", "uplay.exe", "uplaywebcore.exe",
+    "ubisoftgamelauncher.exe", "ubisoftgamelauncher64.exe",
+    "eadesktop.exe", "ealauncher.exe", "eabackgroundservice.exe", "origin.exe",
+    "battle.net.exe", "battle.net launcher.exe",
+    "xboxpcapp.exe", "xboxapp.exe", "gamingservices.exe", "gamingservicesnet.exe",
+    "gamelaunchhelper.exe",
+})
 REQUIRED_PROTECTION = (
     "claude*.exe", "codex*.exe", "*\\openai.codex_*\\*", "pggb*.exe", "fancontrol*.exe",
     "legionspace*.exe", "legion space*.exe", "legionzone*.exe", "lztray.exe",
@@ -42,6 +54,13 @@ SENSITIVE_ARG = re.compile(
 
 class CloseNotSent(OSError):
     """No close message was posted."""
+
+
+class CloseInterrupted(Exception):
+    """Owner input interrupted a close, possibly after a window received WM_CLOSE."""
+
+    def __init__(self, posted):
+        self.posted = posted
 
 
 def read_json(path, missing):
@@ -108,7 +127,8 @@ class AwayApps:
     def policy_settings(self):
         policy = read_json(self.policy, None)
         if policy is None and not self.policy.exists():
-            policy = {"protected": list(REQUIRED_PROTECTION), "read_bytes_per_minute": 1024**2}
+            policy = {"protected": list(REQUIRED_PROTECTION),
+                      "read_bytes_per_minute": DEFAULT_IO_BYTES_PER_MINUTE}
             pc_state.write_state(self.policy, policy)
         if (not isinstance(policy, dict) or not isinstance(policy.get("protected"), list)
                 or not all(isinstance(name, str) and name.strip() for name in policy["protected"])
@@ -142,7 +162,7 @@ class AwayApps:
             try:
                 already_launched = key in self.launched
                 still_running = not already_launched and self.desktop.running(record)
-                if still_running and 0 <= self.clock() - record.requested_at < CLOSE_SECONDS:
+                if still_running and 0 <= self.clock() - record.requested_at < RESTORE_SECONDS:
                     continue  # A restarted runner may find a recent WM_CLOSE in flight.
                 if not still_running and not already_launched:
                     self.desktop.launch(record)
@@ -161,7 +181,7 @@ class AwayApps:
             self.launched.discard(key)
         return not any(record.owner == self.desktop.owner for record in records)
 
-    def reclaim(self, need_ram, min_commit, checkpoint, log):
+    def reclaim(self, need_ram, min_commit, checkpoint, log, *, before_post=lambda: True):
         """Try each eligible app once and measure available RAM after every close."""
         def memory_status():
             checkpoint()
@@ -264,16 +284,33 @@ class AwayApps:
             self.save([*records, record])
             records.append(record)
 
+            def discard_unposted():
+                records.pop()
+                try:
+                    self.save(records)
+                except OSError:
+                    self.log("restore_failed", app=app.name, reason="could not update app restore journal")
+
             def confirm():
                 nonlocal reason
-                if memory_status() != "shortfall":
-                    return False
-                reason = io_skip_reason(app)
-                checkpoint()
-                return reason is None
+                try:
+                    if memory_status() != "shortfall":
+                        return False
+                    reason = io_skip_reason(app)
+                    checkpoint()
+                    return reason is None
+                except Exception:
+                    # Confirmation runs before any WM_CLOSE, including when input interrupts it.
+                    discard_unposted()
+                    raise
 
             try:
-                closed = self.desktop.close(app, observe_close, timeout=CLOSE_SECONDS, confirm=confirm)
+                closed = self.desktop.close(app, observe_close, timeout=CLOSE_SECONDS, confirm=confirm,
+                                            before_post=before_post)
+            except CloseInterrupted as exc:
+                if not exc.posted:
+                    discard_unposted()
+                raise
             except CloseNotSent as exc:
                 records.pop()
                 self.save(records)
@@ -335,6 +372,10 @@ class UnicodeString(C.Structure):
     _fields_ = [("length", W.USHORT), ("capacity", W.USHORT), ("buffer", C.c_void_p)]
 
 
+class MonitorInfo(C.Structure):
+    _fields_ = [("size", W.DWORD), ("monitor", W.RECT), ("work", W.RECT), ("flags", W.DWORD)]
+
+
 class WindowsDesktop:
     memory = staticmethod(gpu_run.memory_headroom)
     audio_active = staticmethod(audio_active)
@@ -383,6 +424,10 @@ class WindowsDesktop:
         self.enum_callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
         self.enum_windows = api(user, "EnumWindows", W.BOOL, self.enum_callback, W.LPARAM)
         self.style = api(user, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
+        self.iconic = api(user, "IsIconic", W.BOOL, W.HWND)
+        self.window_rect = api(user, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+        self.monitor = api(user, "MonitorFromWindow", W.HMONITOR, W.HWND, W.DWORD)
+        self.monitor_info = api(user, "GetMonitorInfoW", W.BOOL, W.HMONITOR, C.POINTER(MonitorInfo))
         self.post = api(user, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
         self.cloak = api(C.WinDLL("dwmapi"), "DwmGetWindowAttribute", C.c_long,
                          W.HWND, W.DWORD, C.c_void_p, W.DWORD)
@@ -449,7 +494,11 @@ class WindowsDesktop:
         return windows
 
     def apps(self):
-        for pid, windows in self.windows().items():
+        from .local_llm import process_table
+
+        windows_by_pid = self.windows()
+        processes = process_table()
+        for pid, windows in windows_by_pid.items():
             if pid == os.getpid() or not any(window[3] for window in windows):
                 continue
             exe = f"PID {pid}"
@@ -466,6 +515,12 @@ class WindowsDesktop:
                     if PureWindowsPath(exe).is_relative_to(self.system):
                         yield App(pid, 0, exe, 0, protected="Windows system executable")
                         continue
+                    if PureWindowsPath(exe).name.casefold() in GAME_LAUNCHERS or self.has_game_launcher(pid, processes):
+                        yield App(pid, 0, exe, 0, protected="game launcher or descendant")
+                        continue
+                    if any(main and self.fullscreen(hwnd) for hwnd, _, _, main in windows):
+                        yield App(pid, 0, exe, 0, protected="fullscreen window")
+                        continue
                     if any(name.casefold() in {"consolewindowclass", "cascadia_hosting_window_class",
                                                "virtualconsoleclass", "mintty"}
                            for _, _, name, _ in windows):
@@ -478,6 +533,32 @@ class WindowsDesktop:
                               tuple(title for _, title, _, _ in windows))
             except OSError:
                 yield App(pid, 0, exe, 0, protected="process information unavailable")
+
+    @staticmethod
+    def has_game_launcher(pid, processes):
+        seen = set()
+        while pid in processes and pid not in seen:
+            seen.add(pid)
+            pid, name = processes[pid]
+            if name.casefold() in GAME_LAUNCHERS:
+                return True
+        return False
+
+    def fullscreen(self, hwnd):
+        if self.iconic(hwnd):
+            return False
+        monitor = self.monitor(hwnd, 0)  # MONITOR_DEFAULTTONULL
+        info = MonitorInfo(size=C.sizeof(MonitorInfo))
+        if not monitor or not self.monitor_info(monitor, C.byref(info)):
+            return False
+        bounds = W.RECT()
+        # DWM frame bounds omit the invisible resize borders of a maximized window.
+        if (self.cloak(hwnd, 9, C.byref(bounds), C.sizeof(bounds)) != 0
+                and not self.window_rect(hwnd, C.byref(bounds))):
+            return False
+        screen = info.monitor
+        return (bounds.left <= screen.left and bounds.top <= screen.top
+                and bounds.right >= screen.right and bounds.bottom >= screen.bottom)
 
     def io_snapshot(self, apps):
         from .local_llm import process_table
@@ -575,7 +656,7 @@ class WindowsDesktop:
                for path in (record.exe, record.cwd)):
             raise OSError("App cannot be restarted from local drives")
 
-    def close(self, app, observe, *, timeout, confirm):
+    def close(self, app, observe, *, timeout, confirm, before_post):
         with self.process(app.pid, self.QUERY | self.SYNCHRONIZE) as handle:
             if self.created(handle) != app.created or self.sid(handle) != self.owner:
                 raise CloseNotSent("process identity changed")
@@ -584,12 +665,16 @@ class WindowsDesktop:
             windows = self.windows().get(app.pid, [])
             if unsaved(title for _, title, _, _ in windows):
                 raise CloseNotSent("unsaved window title")
+            if any(main and self.fullscreen(hwnd) for hwnd, _, _, main in windows):
+                raise CloseNotSent("fullscreen window")
             posted = False
             for hwnd, _, _, main in windows:
                 pid = W.DWORD()
                 if main and self.window_pid(hwnd, C.byref(pid)) and pid.value == app.pid:
                     if self.wait(handle, 0) != 258:  # WAIT_TIMEOUT
                         break
+                    if not before_post():
+                        raise CloseInterrupted(posted)
                     posted |= bool(self.post(hwnd, 0x0010, 0, 0))  # WM_CLOSE
             if not posted:
                 raise CloseNotSent("no WM_CLOSE delivered")
