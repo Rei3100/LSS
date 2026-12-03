@@ -883,6 +883,7 @@
     "tests/test_strata_contract_trial.py",
     "tests/test_strata_dev.py",
     "tests/test_strata_evidence.py",
+    "tests/strata_evidence_import.py",
     "tests/test_strata_hardware_confirm.py",
     "tests/test_strata_hardware_tune.py",
     "tests/test_strata_ledger.py",
