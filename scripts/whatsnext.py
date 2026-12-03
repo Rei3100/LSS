@@ -3,21 +3,27 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from fnmatch import fnmatch
+import glob
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Queue, SimpleQueue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from threading import Thread
+import time
 
 try:
     from . import devenv_vars, pc_state, process_state
     from .env_check import check, gate_home, ROOT
-    from .storage_sweep import inventory, real_directory, space, sweep_run_records
+    from .machine_config import load_config
+    from .storage_sweep import inventory, linked, real_directory, space, sweep_run_records
 except ImportError:
     # Run as a script (also under -I, which leaves the script folder off sys.path).
     script_dir = Path(__file__).resolve().parent
@@ -26,18 +32,21 @@ except ImportError:
     import pc_state
     import process_state
     from env_check import check, gate_home, ROOT
-    from storage_sweep import inventory, real_directory, space, sweep_run_records
+    from machine_config import load_config
+    from storage_sweep import inventory, linked, real_directory, space, sweep_run_records
 
 from gates import deploy_gated
 
 
 DRAFT_KINDS = ("code", "test", "harness")
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 LOOKUP_TIMEOUT = 0.8
 
 
 def command(root, args):
     try:
-        proc = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15,
+                              creationflags=NO_WINDOW, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
         return proc.stdout if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -431,6 +440,327 @@ def guarded(check):
         return {"status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"[:200]}
 
 
+STORAGE_POLICY = Path(__file__).resolve().with_name("storage_policy.json")
+TIME_LIMIT_REASON = "time limit exceeded"
+
+
+def tree_size(path, deadline, clock=time.monotonic):
+    """Bytes below ``path`` without following links or junctions; None when ``deadline`` passes first."""
+    if clock() >= deadline:
+        return None
+    info = path.lstat()
+    if linked(info):
+        return 0
+    if not stat.S_ISDIR(info.st_mode):
+        return info.st_size if clock() < deadline else None
+    total, pending = 0, [path]
+    while pending:
+        if clock() >= deadline:
+            return None
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if clock() >= deadline:
+                    return None
+                child = entry.stat(follow_symlinks=False)
+                if linked(child):
+                    continue
+                if stat.S_ISDIR(child.st_mode):
+                    pending.append(entry.path)
+                else:
+                    total += child.st_size
+    return total if clock() < deadline else None
+
+
+def _sized(path, deadline, clock):
+    try:
+        size = tree_size(path, deadline, clock)
+    except OSError as exc:
+        return {"path": str(path), "bytes": "UNKNOWN", "reason": type(exc).__name__}
+    if size is None:
+        return {"path": str(path), "bytes": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+    return {"path": str(path), "bytes": size}
+
+
+def free_space(floors, usage=shutil.disk_usage):
+    """Free bytes per configured drive and a warning for each drive below its floor (GB)."""
+    volumes, warnings = {}, []
+    for drive, floor in sorted(floors.items()):
+        if floor is None:
+            continue
+        if not re.fullmatch(r"[A-Za-z]", drive) or type(floor) not in (int, float) or not 0 <= floor < math.inf:
+            raise ValueError(f"free_floor_gb needs drive letters and finite nonnegative numbers: {drive!r}")
+        try:
+            free = usage(f"{drive}:/").free
+        except OSError:
+            free = None
+        volumes[drive] = {"free_bytes": "UNKNOWN" if free is None else free, "free_floor_gb": floor}
+        if free is not None and free < floor * 10**9:
+            warnings.append(f"{drive}: free space {free / 10**9:.1f} GB is below {floor} GB")
+    return volumes, warnings
+
+
+def place_path(place, env):
+    """Absolute path of a place and None, or None and the reason it cannot be resolved."""
+    relative = Path(place["path"])
+    if relative.is_absolute():
+        return relative, None
+    if relative.anchor or ".." in relative.parts:
+        raise ValueError(f"A place must stay under its root: {relative}")
+    variable = place.get("path_env")
+    if variable and env.get(variable):
+        path = Path(env[variable])
+        if not path.is_absolute():
+            return None, f"{variable} is not set to an absolute path"
+        return path, None
+    name = place.get("root_env")
+    if not name:
+        return None, "a relative place needs root_env"
+    root = devenv_vars.get(name, env)
+    if not root or not Path(root).is_absolute():
+        return None, f"{devenv_vars.label(name)} is not set to an absolute path"
+    return Path(root) / relative, None
+
+
+def _git(root, args, deadline, clock, stdin=None):
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise TimeoutError(TIME_LIMIT_REASON)
+    try:
+        proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=remaining,
+                              input=stdin, creationflags=NO_WINDOW,
+                              env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"})
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(TIME_LIMIT_REASON) from None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _merge_bases(git, base, heads):
+    """Find each tip's unique merge base in a single child-before-parent walk."""
+    bits = {head: 1 << index for index, head in enumerate(sorted(heads), 1)}
+    reachable = dict(bits)
+    reachable[base] = reachable.get(base, 0) | 1
+    covered, best = {}, {}
+    revisions = git(["rev-list", "--topo-order", "--parents", "--stdin"], b"\n".join(reachable) + b"\n")
+    for line in revisions.splitlines():
+        commit, *parents = line.split()
+        tips = reachable.pop(commit, 0)
+        seen = covered.pop(commit, 0)
+        if tips & 1:
+            # Bit 0 marks base history. Skip common ancestors of a better merge base.
+            common = tips & ~1
+            new = common & ~seen
+            while new:
+                bit = new & -new
+                best[bit] = None if bit in best else commit
+                new ^= bit
+            seen = common
+        for parent in parents:
+            reachable[parent] = reachable.get(parent, 0) | tips
+            covered[parent] = covered.get(parent, 0) | seen
+    return {head: best.get(bit) for head, bit in bits.items()}
+
+
+def _raw_diffs(git, revisions):
+    """Read exact changes together, including paths, modes and both full object IDs."""
+    raw = git(["diff-tree", "--stdin", "--always", "--root", "--raw", "--no-abbrev", "-r", "-z",
+               "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"],
+              b"\n".join(revisions) + b"\n")
+    fields = iter(raw.rstrip(b"\0").split(b"\0"))
+    diffs = {}
+    for field in fields:
+        if field.startswith(b":"):
+            changes.append((field, next(fields)))
+        elif field:
+            changes = diffs[field] = []
+    return {commit: tuple(changes) for commit, changes in diffs.items()}
+
+
+def merged_worktrees(repo, base, deadline, clock=time.monotonic, search=300):
+    """Registered worktrees (not the primary one, not ``repo``) whose branch is already in ``base``.
+
+    ``merged`` is "ancestor" when the branch head is in ``base`` or "squash" when one of its
+    last ``search`` commits has the same exact file changes as the whole branch. Reserve time for measuring
+    sizes and report how many worktrees the squash checks could not finish."""
+    base_id = _git(repo, ["rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], deadline, clock)
+    if base_id is None:
+        raise ValueError(f"could not resolve base ref {base}")
+    base_id = base_id.strip()
+    listing = _git(repo, ["worktree", "list", "--porcelain", "-z"], deadline, clock)
+    if listing is None:
+        raise ValueError("git could not list worktrees")
+    base_names = {base, base.split("/", 1)[-1]}
+    current = Path(repo).resolve()
+    candidates, worktrees = [], []
+    for block in listing.rstrip(b"\0").split(b"\0\0")[1:]:
+        rows = dict(field.partition(b" ")[::2] for field in block.split(b"\0"))
+        branch = rows.get(b"branch")
+        if not branch or b"prunable" in rows:
+            continue
+        path = Path(os.fsdecode(rows[b"worktree"]))
+        name = os.fsdecode(branch.removeprefix(b"refs/heads/"))
+        if name in base_names or path == current:
+            continue
+        worktrees.append((path, name, rows[b"HEAD"]))
+
+    unchecked = len(worktrees)
+    now = clock()
+    classify_until = deadline - min(1.0, (deadline - now) / 2)
+
+    def classify_git(args, stdin=None):
+        result = _git(repo, args, classify_until, clock, stdin)
+        if result is None:
+            raise ValueError("git could not compare squash patches")
+        return result
+
+    if worktrees:
+        try:
+            bases = _merge_bases(classify_git, base_id, {head for _, _, head in worktrees})
+            open_heads = {head for head, common in bases.items() if common is not None and common != head}
+            for path, name, head in worktrees:
+                if bases[head] == head:
+                    candidates.append((path, name, "ancestor"))
+                    unchecked -= 1
+            if open_heads:
+                history = classify_git(["rev-list", f"--max-count={search}", "--parents", base_id.decode("ascii")])
+                # Match single-parent and root commits, as in git log -p's default merge diff mode.
+                landed = [row for row in history.splitlines() if len(row.split()) <= 2]
+                revisions = landed + [head + b" " + bases[head] for head in sorted(open_heads)]
+                diffs = _raw_diffs(classify_git, revisions)
+                history_diffs = (diffs[row.split()[0]] for row in landed)
+                landed_diffs = {diff for diff in history_diffs if diff}
+                for path, name, head in worktrees:
+                    if head in open_heads:
+                        if diffs[head] in landed_diffs:
+                            candidates.append((path, name, "squash"))
+                        unchecked -= 1
+        except (OSError, ValueError):
+            pass
+    found = [{**_sized(path, deadline, clock), "branch": name, "merged": state}
+             for path, name, state in sorted(candidates, key=lambda row: str(row[0]))]
+    return found, unchecked
+
+
+def _entry_sizes(children, deadline, clock):
+    paths = set()
+    for path in children:
+        if clock() >= deadline:
+            return {"status": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+        paths.add(path)
+    if clock() >= deadline:
+        return {"status": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+    return {"status": "PRESENT", "entries": [_sized(path, deadline, clock) for path in sorted(paths)]}
+
+
+def _scratch_matches(parent, parts, deadline, clock, directories_only):
+    """Expand an absolute glob without hiding errors from unreadable directories."""
+    if clock() >= deadline:
+        raise TimeoutError(TIME_LIMIT_REASON)
+    try:
+        if not parts:
+            info = parent.stat() if directories_only else parent.lstat()
+            if not directories_only or stat.S_ISDIR(info.st_mode):
+                yield parent
+            return
+        pattern, *rest = parts
+        if not glob.has_magic(pattern):
+            yield from _scratch_matches(parent / pattern, rest, deadline, clock, directories_only)
+            return
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if clock() >= deadline:
+                    raise TimeoutError(TIME_LIMIT_REASON)
+                if (pattern.startswith(".") or not entry.name.startswith(".")) and fnmatch(entry.name, pattern):
+                    yield from _scratch_matches(Path(entry.path), rest, deadline, clock, directories_only)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+
+
+def leftover_place(name, place, env, repo, scratch_globs, deadline, clock):
+    kind = place.get("kind") if isinstance(place, dict) else None
+    row = {"name": name, "kind": kind}
+    if kind == "merged_worktrees":
+        entries, unchecked = merged_worktrees(repo, place.get("base_ref", "origin/main"), deadline, clock)
+        return {**row, "status": "PRESENT", "entries": entries, "unchecked_worktrees": unchecked}
+    if kind == "scratch_runs":
+        if not scratch_globs:
+            return {**row, "status": "UNKNOWN", "reason": "scratch_runs.globs is not configured"}
+        patterns = [Path(pattern) for pattern in scratch_globs]
+        if not all(pattern.is_absolute() for pattern in patterns):
+            raise ValueError("scratch_runs.globs requires absolute patterns")
+        separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+        paths = (path for raw, pattern in zip(scratch_globs, patterns)
+                 for path in _scratch_matches(Path(pattern.anchor), pattern.parts[1:], deadline, clock,
+                                              raw.endswith(separators)))
+        return {**row, **_entry_sizes(paths, deadline, clock)}
+    if kind not in ("size", "entries") or not isinstance(place.get("path"), str):
+        raise ValueError(f"place {name} needs kind size with a path, entries with a path, scratch_runs or merged_worktrees")
+    path, reason = place_path(place, env)
+    if path is None:
+        return {**row, "status": "UNKNOWN", "reason": reason}
+    row["path"] = str(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {**row, "status": "ABSENT"}
+    if kind == "size":
+        if linked(info):
+            return {**row, "status": "LINK", "bytes": "UNKNOWN"}
+        return {**row, "status": "PRESENT", **_sized(path, deadline, clock)}
+    if linked(info) or not stat.S_ISDIR(info.st_mode):
+        return {**row, "status": "UNKNOWN", "reason": "expected a directory without links"}
+    pattern = place.get("pattern")
+    # Path.iterdir() on Python 3.11 reads all names before yielding the first one.
+    with os.scandir(path) as entries:
+        children = (Path(entry.path) for entry in entries if pattern is None or re.fullmatch(pattern, entry.name))
+        return {**row, **_entry_sizes(children, deadline, clock)}
+
+
+def _time_limit(value):
+    if type(value) not in (int, float) or not 0 <= value < math.inf:
+        raise ValueError("storage time limits must be finite nonnegative numbers")
+    return value
+
+
+def _bounded_place(name, place, env, repo, scratch_globs, deadline, wait, clock):
+    # A read of a disconnected volume can block in the OS. The caller must still be able to return.
+    if wait > 0:
+        result = SimpleQueue()
+        worker = Thread(target=lambda: result.put(guarded(
+            lambda: leftover_place(name, place, env, repo, scratch_globs, deadline, clock))), daemon=True)
+        worker.start()
+        try:
+            return result.get(timeout=wait)
+        except Empty:
+            pass
+    row = {"status": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+    if isinstance(place, dict) and place.get("kind") == "size":
+        row["bytes"] = "UNKNOWN"
+    return row
+
+
+def storage_report(config, env=None, repo=ROOT, usage=shutil.disk_usage, clock=time.monotonic):
+    """Free space and leftovers from the ``whatsnext_storage`` policy section. Reads only; deletes nothing.
+
+    Each place has ``time_limit_seconds`` (its own or the section's) and all places share ``total_time_limit_seconds``;
+    a size not measured in time is UNKNOWN. A place that cannot be read is UNKNOWN, not an error."""
+    env = os.environ if env is None else env
+    section = config["whatsnext_storage"]
+    volumes, warnings = free_space(section.get("free_floor_gb") or {}, usage)
+    limit = _time_limit(section.get("time_limit_seconds", 2))
+    total = clock() + _time_limit(section.get("total_time_limit_seconds", 8))
+    scratch_globs = (config.get("scratch_runs") or {}).get("globs", [])
+    leftovers = []
+    for name, place in (section.get("places") or {}).items():
+        if place is None:
+            continue
+        own_limit = _time_limit(place.get("time_limit_seconds", limit)) if isinstance(place, dict) else limit
+        started = clock()
+        deadline = min(started + own_limit, total)
+        row = _bounded_place(name, place, env, repo, scratch_globs, deadline, deadline - started, clock)
+        leftovers.append({"name": name, **row})
+    return {"storage_warnings": warnings, "volumes": volumes, "storage_leftovers": leftovers}
+
+
 def claude_usage(state_root=None, now=None):
     """Claude 5-hour and weekly use against the straight line to the owner's 99% (scripts/hooks/allocation_guard.py).
 
@@ -477,14 +807,15 @@ def main():
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         return
-    volumes, warnings = space()
-    result = {"storage_warnings": warnings, "volumes": volumes}
+    result = guarded(lambda: storage_report(load_config(STORAGE_POLICY), repo=args.repo))
+    if "status" in result:
+        result = {"storage_warnings": [f"storage report UNKNOWN: {result['reason']}"], "volumes": "UNKNOWN",
+                  "storage_leftovers": []}
     result["reports"] = unread_reports(root)
     result.update(snapshot(args.repo, github=args.github))
     result["owner_load"] = pc_state.format_load(pc_state.observe_load())
     result["disk_load_scope"] = "physical-disks-minus-attributed-development-storage"
     result["deferred_batches"] = deferred_batches()
-    result["storage_leftovers"] = list(inventory())
     result["local_drafting"] = guarded(lambda: local_drafting(
         devenv_vars.get("PRIVATE_ROOT"), _strata_ledger().LEDGER, _strata_ledger().verdict))
     result["scheduled_tasks"] = guarded(lambda: watched_tasks(_strata_ledger().LEDGER.parent))

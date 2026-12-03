@@ -282,9 +282,8 @@ def test_gpu_launcher_checks_declared_needs_before_acquiring_lease(monkeypatch, 
 
 
 def test_whatsnext_includes_load_in_one_line(monkeypatch, capsys):
-    monkeypatch.setattr(whatsnext, "space", lambda: ({}, []))
+    monkeypatch.setattr(whatsnext, "storage_report", lambda *args, **kwargs: {})
     monkeypatch.setattr(whatsnext, "snapshot", lambda *args, **kwargs: {})
-    monkeypatch.setattr(whatsnext, "inventory", lambda: [])
     monkeypatch.setattr(whatsnext.pc_state, "sample_load", lambda *args: {"gpu": 10})
     monkeypatch.setattr("sys.argv", ["whatsnext.py"])
     whatsnext.main()

@@ -315,8 +315,8 @@ def test_whatsnext_prints_space_warnings_first_and_marks_with_the_cli(tmp_path, 
     folder.mkdir()
     (folder / "note.txt").write_text("do not print this", encoding="utf-8")
     monkeypatch.setenv("AN_REPORTS_DIR", str(tmp_path))
-    monkeypatch.setattr(whatsnext, "inventory", lambda: iter(()))
-    monkeypatch.setattr(whatsnext, "space", lambda: ({"C": {"free_bytes": 1}}, ["C: low"]))
+    monkeypatch.setattr(whatsnext, "storage_report", lambda *args, **kwargs: {
+        "storage_warnings": ["C: low"], "volumes": {"C": {"free_bytes": 1}}, "storage_leftovers": []})
     monkeypatch.setattr(whatsnext, "snapshot", lambda repo, github: {})
     monkeypatch.setattr(sys, "argv", ["whatsnext.py"])
     whatsnext.main()
