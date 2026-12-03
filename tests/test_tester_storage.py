@@ -415,6 +415,44 @@ def test_retire_only_removes_regenerable_ignored_content(retirement_repo, relati
         assert ignored.read_text(encoding="utf-8") == "ignored"
 
 
+def test_retire_keeps_bare_repository_in_ignored_output(retirement_repo):
+    repo, worktree = retirement_repo
+    backup = worktree / "target" / "backup.git"
+    backup.mkdir(parents=True)
+    git_in(backup, "init", "--bare")
+
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+
+    assert (result["status"], result.get("reason")) == ("kept", "contains_nested_git")
+    assert git_in(backup, "rev-parse", "--is-bare-repository").strip() == b"true"
+
+
+def test_retire_keeps_ignored_file_created_after_first_checks(retirement_repo, monkeypatch):
+    repo, worktree = retirement_repo
+    original_listing = git_in(repo, "worktree", "list", "--porcelain")
+    late_file = worktree / "private.log"
+    probes = []
+
+    def write_after_first_checks(path, *, env):
+        probes.append(path)
+        if path == worktree:
+            late_file.write_text("keep this", encoding="utf-8")
+        else:
+            assert path.parent == worktree.parent and not worktree.exists()
+            assert (path / late_file.name).read_text(encoding="utf-8") == "keep this"
+        return False
+
+    monkeypatch.setattr(storage_sweep, "worktree_paths_in_use", write_after_first_checks)
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+
+    assert (result["status"], result.get("reason")) == ("kept", "ignored_content")
+    assert len(probes) == 2 and probes[0] == worktree and probes[1] != worktree
+    assert result["items"] == ["private.log"]
+    assert late_file.read_text(encoding="utf-8") == "keep this"
+    assert git_in(repo, "worktree", "list", "--porcelain") == original_listing
+    assert git_in(worktree, "status", "--porcelain") == b""
+
+
 def test_retire_keeps_worktree_with_link(retirement_repo):
     repo, worktree = retirement_repo
     outside = repo.parent / "outside"
@@ -488,14 +526,18 @@ def test_retire_check_keeps_checkout_and_ignores_own_command_line(retirement_rep
 @pytest.mark.parametrize("fail", [False, True])
 def test_retire_cli_reports_each_path_and_git_error(retirement_repo, monkeypatch, capsys, fail):
     repo, worktree = retirement_repo
+    original_listing = git_in(repo, "worktree", "list", "--porcelain")
     monkeypatch.setattr(storage_sweep, "__file__", str(repo / "scripts/storage_sweep.py"))
     command = storage_sweep.retirement_command
 
     def run(args, **kwargs):
         if args[:2] == ["git", "-c"]:
             assert fail
-            assert args == ["git", "-c", "core.longpaths=true", "-C", str(repo),
-                            "worktree", "remove", str(worktree)]
+            assert args[:-1] == ["git", "-c", "core.longpaths=true", "-C", str(repo),
+                                 "worktree", "remove"]
+            quarantine = Path(args[-1])
+            assert quarantine.parent == worktree.parent and quarantine != worktree
+            assert quarantine.is_dir() and not worktree.exists()
             raise subprocess.CalledProcessError(1, args, stderr=b"fatal: removal refused\nDetails\n")
         return command(args, **kwargs)
 
@@ -509,6 +551,7 @@ def test_retire_cli_reports_each_path_and_git_error(retirement_repo, monkeypatch
         assert first["status"] == "would_remove"
     assert second["reason"] == "not_registered"
     assert worktree.is_dir()
+    assert git_in(repo, "worktree", "list", "--porcelain") == original_listing
 
 
 @pytest.mark.parametrize("args", [
