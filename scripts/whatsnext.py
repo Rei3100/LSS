@@ -328,7 +328,7 @@ def guarded(check):
 def claude_usage(state_root=None, now=None):
     """Claude 5-hour and weekly use against the straight line to the owner's 99% (scripts/hooks/allocation_guard.py).
 
-    UNKNOWN until the statusLine has recorded rate limits in the last 15 minutes."""
+    Each window is UNKNOWN without a fresh statusLine reading."""
     import datetime as dt
     sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
     import allocation_guard
@@ -340,10 +340,13 @@ def claude_usage(state_root=None, now=None):
         doc = None
     found = allocation_guard.pace(doc, now)
     long_run = allocation_guard.long_run_active(root, now)
+    known = found["windows"] if found else {}
+    windows = {window: known.get(window, {"status": "UNKNOWN"}) for window in allocation_guard.WINDOWS}
     if found is None:
-        return {"status": "UNKNOWN", "reason": "no fresh statusLine usage record", "long_run": long_run}
+        return {"status": "UNKNOWN", "reason": "no fresh statusLine usage record", "long_run": long_run,
+                "windows": windows}
     return {"status": "MORE_WANTED" if found["more_wanted"] else ("NEAR_LIMIT" if found["near_limit"] else "ON_PACE"),
-            "long_run": long_run, "windows": found["windows"]}
+            "long_run": long_run, "windows": windows}
 
 
 def _strata_ledger():
