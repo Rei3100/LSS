@@ -1,10 +1,55 @@
 # audio-next separation worker
 
-`an_separation` is a local Python 3.11 worker for wanted-sound extraction. It runs one job at a time and leaves file registration to the audio-next core. It reads supported non-Ogg files in place through libsndfile. It uses `ffprobe` on PATH to inspect Ogg files and inputs that libsndfile cannot open. When selecting among probed streams, the worker excludes streams flagged or named as alternate mixes. Video and inputs with multiple audio streams require stereo. For audio-only input with one audio stream, mono is also eligible. When exactly one stream qualifies, the worker uses it. With several candidates, it selects a stream only if exactly one has a title or handler name that identifies it as the finished mix. The worker ignores the default playback flag during selection. It holds the request if no stream qualifies or the choice remains ambiguous. A libsndfile-readable Ogg with one stream can be read in place after selection. When decoding is needed, `ffmpeg` on PATH decodes the selected stream to float WAV at the original rate and channel count.
+`an_separation` is a local Python 3.11 worker for wanted-sound extraction. It runs one job at a time and leaves file registration to the audio-next core. It reads supported non-Ogg files in place through libsndfile. It uses FFprobe to inspect Ogg files and inputs that libsndfile cannot open. When selecting among probed streams, the worker excludes streams flagged or named as alternate mixes. Video and inputs with multiple audio streams require stereo. For audio-only input with one audio stream, mono is also eligible. When exactly one stream qualifies, the worker uses it. With several candidates, it selects a stream only if exactly one has a title or handler name that identifies it as the finished mix. The worker ignores the default playback flag during selection. It holds the request if no stream qualifies or the choice remains ambiguous. A libsndfile-readable Ogg with one stream can be read in place after selection. When decoding is needed, FFmpeg decodes the selected stream to float WAV at the original rate and channel count.
+
+The packaged worker uses `bin/ffmpeg.exe` and `bin/ffprobe.exe` beside `python.exe`. [runtime_pins.json](an_separation/runtime_pins.json) records the Gyan full build of FFmpeg 9.1 and the SHA-256 of each executable. Before starting either executable, the worker checks its SHA-256 and reports a missing file or a mismatch. To use another local build or a PATH shim in development, set `$env:AN_WORKER_FFMPEG_FROM_PATH = '1'` before launching the worker. This uses PATH and skips the executable hash check. Clear the override with `Remove-Item Env:AN_WORKER_FFMPEG_FROM_PATH` before release verification. The worker's video tests use the override with the FFmpeg package installed by CI, currently Chocolatey `9.1.0`.
+
+## Build the release runtime
+
+Run from the repository root in PowerShell 7. The build reads worker sources from the exact Git commit and uses the checked-in Windows x64 dependency lock. To fetch missing Python and FFmpeg archives, set the two archive paths and an empty extraction directory outside the checkout. The URLs and archive hashes come from [runtime_pins.json](an_separation/runtime_pins.json).
+
+```powershell
+$pins = Get-Content -Raw workers/separation/an_separation/runtime_pins.json | ConvertFrom-Json
+Invoke-WebRequest $pins.python.source -OutFile $env:AN_PYTHON_ARCHIVE
+Invoke-WebRequest $pins.ffmpeg.source -OutFile $env:AN_FFMPEG_ARCHIVE
+if ((Get-FileHash $env:AN_PYTHON_ARCHIVE).Hash -ne $pins.python.sha256 -or
+    (Get-FileHash $env:AN_FFMPEG_ARCHIVE).Hash -ne $pins.ffmpeg.archive_sha256) {
+    throw 'A downloaded runtime archive differs from its SHA-256 pin.'
+}
+7z x $env:AN_FFMPEG_ARCHIVE "-o$env:AN_FFMPEG_EXTRACT"
+if ($LASTEXITCODE -ne 0) { throw 'Cannot extract the pinned FFmpeg archive.' }
+$env:AN_FFMPEG_BIN = Join-Path $env:AN_FFMPEG_EXTRACT 'ffmpeg-9.1-full_build/bin'
+```
+
+Pass the original Python archive and the FFmpeg `bin` directory containing both executables. When the six pinned MSST model definitions already exist in the checkout, the build verifies them and can reuse them. Supply the upstream source ZIP with `-MSSTArchive` if you have it. Without either local source, the build fetches the ZIP for the pinned MSST commit.
+
+```powershell
+pwsh -NoProfile -File scripts/build_worker_runtime.ps1 -CandidateSha $env:AN_RELEASE_COMMIT `
+    -OutputDirectory $env:AN_RELEASE_WORKER_OUTPUT -PythonArchive $env:AN_PYTHON_ARCHIVE `
+    -FFmpegDirectory $env:AN_FFMPEG_BIN
+```
+
+The build puts the dependency lock and both verified media executables into the local worker runtime. Its `manifest.json` records the candidate Git SHA, Python distribution, dependency lock SHA-256, FFmpeg and FFprobe identities, and the MSST commit and verified blob IDs under `verification`.
+
+The Windows resolution was taken from the existing S4 worker's saved requirements and checked against the installed distribution metadata. The two CUDA URLs came from the installed distributions' `direct_url.json` files. The resolution includes the installed setuptools version for the local package build. Wheel SHA-256 values present in the offline uv index metadata were exported with `uv pip compile --generate-hashes --format pylock.toml`. Installed Python packages alone do not retain the SHA-256 of their original wheel archives.
+
+To complete or regenerate the wheel hashes for this exact resolution, run the following commands with the selected uv executable. Add `--offline` after `--no-config` when the cache has all the needed metadata and hashes. An empty cache needs access to PyPI and the PyTorch CUDA wheel server.
+
+```powershell
+$lock = 'workers/separation/requirements-win-x64.lock'
+uv --no-config pip compile --no-deps --generate-hashes --only-binary ':all:' `
+    --default-index https://pypi.org/simple --python-version 3.11.18 `
+    --python-platform x86_64-pc-windows-msvc --no-python-downloads --no-header --no-annotate `
+    $lock --output-file "$lock.next"
+if ($LASTEXITCODE -ne 0) { throw 'Could not generate the Windows wheel hashes.' }
+Move-Item -LiteralPath "$lock.next" -Destination $lock -Force
+```
+
+Check that each package version and the two CUDA URLs are unchanged. Update the lock's approved blob ID in `.publish-allow.json` with the new contents before committing. The release builder rejects missing wheel hashes.
 
 ## Create the environment on Windows
 
-Run from `workers/separation` with Python 3.11 available to uv.
+For an editable development environment, run from `workers/separation` with Python 3.11 available to uv.
 
 ```powershell
 uv venv --python 3.11 .venv

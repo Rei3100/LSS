@@ -1610,7 +1610,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "499b60bbb86ce6e0694e047937ece94b395618d3",
+      "blob_oid": "9e084c5b71f5e90d0e899692a7950c9f2b3e0709",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
@@ -2148,6 +2148,22 @@
     "apps/desktop/src-tauri/icons/icon.ico": {
       "blob_oid": "4c34ca6ab940b6ab6b6636a88c97fa83760b0130",
       "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    "workers/separation/an_separation/runtime_pins.json": {
+      "blob_oid": "0f3d4eb5e7b2f95f4bb5d65f30fd51cb406c7ed0",
+      "reason": "Public Windows tool distribution URLs and hashes; no binaries or private paths."
+    },
+    "workers/separation/requirements-win-x64.lock": {
+      "blob_oid": "4bc960c1e9aeffc89991b0d663f4185992a43478",
+      "reason": "Public worker dependency versions, wheel sources and SHA-256 values."
+    },
+    "workers/separation/scripts/verify_build_inputs.py": {
+      "blob_oid": "f0ef168967998e019d7468e5288b52fd3f0bca99",
+      "reason": "Worker build verification source; no private data or bundled third-party binaries."
+    },
+    "workers/separation/tests/test_build_inputs.py": {
+      "blob_oid": "2106e8b12c8aff15c390d56d7751c7c3117ca58e",
+      "reason": "Build tests using synthetic inputs and repository-relative paths."
     },
     "workers/separation/an_separation/audioset.py": {
       "blob_oid": "51df57a8a17d859b8c835aac9b53ab6b85a13c7a",

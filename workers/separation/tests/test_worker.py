@@ -122,7 +122,7 @@ def test_select_finished_stereo_mix(monkeypatch, tmp_path, audio, expected):
     streams.extend({"index": index, "codec_type": "audio", "channels": channels,
                     "tags": {"TITLE": title}, "disposition": disposition}
                    for index, (channels, title, disposition) in enumerate(audio, 1))
-    monkeypatch.setattr(audio_input.shutil, "which", lambda name: name)
+    monkeypatch.setattr(audio_input, "_ffmpeg_binary", lambda name: name)
     monkeypatch.setattr(audio_input.subprocess, "run", lambda *args, **kwargs:
                         subprocess.CompletedProcess(args, 0, json.dumps({"streams": streams}).encode()))
     probed = audio_input._probe_streams(tmp_path / "input.mkv", lambda: None)
@@ -147,9 +147,29 @@ def make_video_fixture(video, ambiguous):
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
+@pytest.fixture
+def ffmpeg_from_path(monkeypatch):
+    monkeypatch.setenv("AN_WORKER_FFMPEG_FROM_PATH", "1")
+
+
+@pytest.mark.parametrize("name", ["ffmpeg", "ffprobe"])
+def test_worker_refuses_unpinned_media_binary(tmp_path, monkeypatch, name):
+    monkeypatch.delenv("AN_WORKER_FFMPEG_FROM_PATH", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / f"{name}.exe").write_bytes(b"unexpected executable")
+
+    with pytest.raises(audio_input.InvalidInput, match=rf"Refusing {name}: SHA-256 mismatch"):
+        if name == "ffprobe":
+            audio_input._probe_streams(tmp_path / "video.mkv", lambda: None)
+        else:
+            audio_input._ffmpeg_binary(name)
+
+
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="Needs FFmpeg and FFprobe")
 @pytest.mark.parametrize("ambiguous", [False, True])
-def test_video_probe_without_models(tmp_path, ambiguous):
+def test_video_probe_without_models(tmp_path, ambiguous, ffmpeg_from_path):
     video = tmp_path / "finished.mkv"
     make_video_fixture(video, ambiguous)
     original = video.read_bytes()
@@ -178,7 +198,7 @@ def test_video_probe_without_models(tmp_path, ambiguous):
 
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="Needs FFmpeg and FFprobe")
 @pytest.mark.parametrize("ambiguous", [False, True])
-def test_video_mix_through_worker(arguments, ambiguous):
+def test_video_mix_through_worker(arguments, ambiguous, ffmpeg_from_path):
     source, output, models = arguments
     video = source.with_suffix(".mkv")
     make_video_fixture(video, ambiguous)

@@ -1,0 +1,17 @@
+{
+  "python": {
+    "version": "3.11.18",
+    "platform": "x86_64-pc-windows-msvc",
+    "source": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+    "sha256": "2d16757ea05436136798e235dd87ba3f92fc8691d77c9898e6746f26379430c3"
+  },
+  "ffmpeg": {
+    "version": "9.1-full_build-www.gyan.dev",
+    "source": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.7z",
+    "archive_sha256": "1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16",
+    "executables": {
+      "bin/ffmpeg.exe": "3ab4a9c404504ebff6662d6a48661db952f88ee7fb7d5949a711cad7a763b2cf",
+      "bin/ffprobe.exe": "ff181a5b52664aae7a9f673c3a718440706b33511e8a3e38064ff4f21f1a7bed"
+    }
+  }
+}
