@@ -37,24 +37,29 @@ def test_input_tick_wraps_and_failure_remains_unknown():
     assert away.available(away.last_input, user, kernel) == away.UNKNOWN
 
 
-def test_display_uses_initial_notification_and_message_only_handle(monkeypatch):
+@pytest.mark.parametrize(("session_end", "power_notification"), [(False, True), (True, True), (True, False)])
+def test_display_uses_initial_notification_and_hidden_handle(monkeypatch, session_end, power_notification):
     if not hasattr(away.C, "WINFUNCTYPE"):
         monkeypatch.setattr(away.C, "WINFUNCTYPE", away.C.CFUNCTYPE, raising=False)
     notifications = []
     calls = []
+    session_ended = []
 
     def register(window_class):
         calls.append(window_class._obj.procedure)
         return 1
 
     def create(*args):
-        assert args[8].value == away.W.HWND(-3).value
+        if session_end:
+            assert args[8] is None
+        else:
+            assert args[8].value == away.W.HWND(-3).value
         assert args[3] == 0
         return 2
 
     def register_power(hwnd, setting, flags):
         assert hwnd == 2 and bytes(setting._obj) == bytes(away.CONSOLE_DISPLAY) and flags == 0
-        return 3
+        return 3 if power_notification else 0
 
     def peek(*_):
         for value in notifications:
@@ -76,14 +81,76 @@ def test_display_uses_initial_notification_and_message_only_handle(monkeypatch):
     }
     monkeypatch.setattr(away, "api", lambda _dll, name, *_: functions[name])
     with ExitStack() as stack:
-        display = away.ConsoleDisplay(stack, None, None)
+        callback = session_ended.append if session_end else None
+        display = away.ConsoleDisplay(stack, None, None, callback)
         assert display.state == away.UNKNOWN
-        assert display.read() is True
-        notifications.append(2)
-        assert display.read() is False
-        notifications.append(3)
-        assert display.read() == away.UNKNOWN
-    assert calls[1:] == ["unregister", "destroy", "unregister_class"]
+        if power_notification:
+            assert display.read() is True
+            notifications.append(2)
+            assert display.read() is False
+            notifications.append(3)
+            assert display.read() == away.UNKNOWN
+        else:
+            assert display.read() == away.UNKNOWN
+        if session_end:
+            assert calls[0](1, 0x0011, 0, 0) == 1
+            calls[0](1, 0x0016, 0, 0)
+            assert session_ended == [None, False]
+            calls[0](1, 0x0016, 1, 0)
+            assert session_ended == [None, False, True]
+    assert calls[1:] == (["unregister"] if power_notification else []) + ["destroy", "unregister_class"]
+
+
+@pytest.mark.parametrize("notify_end_session", [False, True])
+def test_session_switch_preserves_window_only_for_end_session_callback(monkeypatch, notify_end_session):
+    active_session = 1
+    windows, closed, received, audio_closed = [], [], [], []
+
+    def bind_session(source):
+        source.session = 1
+        source.console_session = lambda: active_session
+        source.user = source.kernel = None
+        source.input = lambda: away.InputReading(1, 20)
+
+    class Display:
+        def __init__(self, resources, user, kernel, on_end_session):
+            self.on_end_session = on_end_session
+            windows.append(self)
+            resources.callback(closed.append, self)
+
+        def read(self):
+            return False
+
+        def pump(self):
+            self.on_end_session(True)
+
+    def audio(resources):
+        resources.callback(audio_closed.append, True)
+        return SimpleNamespace(playing=lambda: True, default_bluetooth=lambda: False)
+
+    monkeypatch.setattr(away, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(away.WindowsSignals, "bind_session", bind_session)
+    monkeypatch.setattr(away, "ConsoleDisplay", Display)
+    monkeypatch.setattr(away, "CoreAudio", audio)
+    with ExitStack() as resources:
+        callback = received.append if notify_end_session else None
+        source = away.WindowsSignals(resources, on_end_session=callback, gpu=False)
+        assert source.sample().audio_playing is True
+        first_window, = windows
+
+        active_session = 2
+        inactive = source.sample()
+        assert inactive.input == inactive.display_off == inactive.audio_playing == away.UNKNOWN
+        assert audio_closed == [True]
+        assert (source.display is first_window) == notify_end_session
+        assert closed == ([] if notify_end_session else [first_window])
+        assert received == ([True] if notify_end_session else [])
+
+        active_session = 1
+        assert source.sample().audio_playing is True
+        assert len(windows) == (1 if notify_end_session else 2)
+    assert closed == windows
+    assert audio_closed == [True, True]
 
 
 def test_failed_windows_probes_are_independent(monkeypatch, capsys):
