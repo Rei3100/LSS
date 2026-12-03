@@ -302,7 +302,7 @@ def test_bundled_trials_seed_once_and_cover_all_kinds(tmp_path):
 
 def test_schema_checks_compare_the_actual_trial_output(tmp_path, capsys):
     jobs = subject.Queue(tmp_path).jobs()
-    for trial in (item for item in jobs if "schema" in item["check"]):
+    for trial in (item for item in jobs if "const" in item["check"].get("schema", {})):
         work = tmp_path / trial["trial"]
         work.mkdir()
         subject.json_write(work / "job.json", trial)
@@ -318,11 +318,83 @@ def test_schema_checks_compare_the_actual_trial_output(tmp_path, capsys):
 
 def test_bundled_product_ci_summary_matches_configuration():
     trial = next(job for job in subject.json_read(subject.SEEDS) if job["id"] == "product-ci-summary")
-    configured = subject.json_read(subject.ROOT / ".github/product-checks.json")["jobs"]
-    assert trial["check"]["schema"]["const"] == {
+    config = subject.json_read(subject.ROOT / ".github/product-checks.json")
+    schema = trial["check"]["schema"]
+    assert schema["$defs"]["summaries"]["const"] == {
         name: {"step_count": len(steps), "working_directories": sorted({step.get("cwd", ".") for step in steps})}
-        for name, steps in configured.items()
+        for name, steps in config["jobs"].items()
     }
+    assert schema["then"]["properties"]["schema_version"]["const"] == config["schema_version"]
+
+
+def judge_bundled_json(tmp_path, trial_id, answer):
+    trial = next(job for job in BUNDLED_JOBS if job["id"] == trial_id)
+    subject.json_write(tmp_path / "job.json", trial)
+    reply = json.dumps({"files": {trial["outputs"][0]: json.dumps(answer)}})
+    subject.write_candidate(tmp_path, trial["outputs"], reply)
+    return subject.schema_worker(tmp_path)
+
+
+@pytest.mark.parametrize("file, function, operation, mismatch", [
+    pytest.param("gate_owner.py", "check_gate_owner", "if folder is None or not folder.is_dir(): return 'UNKNOWN'",
+                 "$.file", id="qwen"),
+    pytest.param("src/agent/agent.py", "gate_home_owner", "if folder is None or not folder.is_dir(): return 'UNKNOWN'",
+                 "$.file", id="ornith"),
+    pytest.param("env_check.py", "gate_home_owner", "if folder is None or not folder.is_dir(): return 'UNKNOWN'",
+                 "$.file", id="strata"),
+    pytest.param("scripts/env_check.py", "gate_home_owner", "if folder is None or not folder.is_dir(): return 'UNKNOWN'",
+                 "$.operation", id="whole-statement"),
+    pytest.param("scripts/env_check.py", "gate_home_owner", "folder.is_dir()", None, id="failing-call"),
+])
+def test_gate_owner_probe_requires_the_source_location_and_failing_call(
+    tmp_path, capsys, file, function, operation, mismatch,
+):
+    result = judge_bundled_json(tmp_path, "gate-owner-probe",
+                                {"file": file, "function": function, "operation": operation})
+    assert result == (0 if mismatch is None else 1)
+    if mismatch:
+        assert f" at {mismatch}: " in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("wrapper, worker_steps, expected", [
+    pytest.param(None, 3, 0, id="strata-flat"),
+    pytest.param({}, 3, 0, id="qwen-jobs"),
+    pytest.param({"schema_version": 1, "about": "Product CI summary"}, 3, 0, id="ornith-with-metadata"),
+    pytest.param(None, 4, 1, id="wrong-flat-count"),
+    pytest.param({}, 4, 1, id="wrong-wrapped-count"),
+    pytest.param({"schema_version": 2}, 3, 1, id="wrong-source-schema-version"),
+])
+def test_product_ci_summary_accepts_both_shapes_with_exact_facts(tmp_path, wrapper, worker_steps, expected):
+    summary = {
+        "worker": {"step_count": worker_steps, "working_directories": [".", "workers/separation"]},
+        "windows": {"step_count": 8, "working_directories": [".", "apps/desktop"]},
+    }
+    answer = summary if wrapper is None else {**wrapper, "jobs": summary}
+    assert judge_bundled_json(tmp_path, "product-ci-summary", answer) == expected
+
+
+@pytest.mark.parametrize("reasoning, unresolved_scope, expected", [
+    pytest.param(False, "unresolved", 0, id="strata"),
+    pytest.param(True, "unresolved", 0, id="qwen-with-reasoning"),
+    pytest.param(False, "whole", 1, id="gpt-oss-wrong-scope"),
+    pytest.param(True, "whole", 1, id="wrong-scope-with-reasoning"),
+])
+def test_released_span_evaluation_checks_decisions_with_or_without_reasoning(
+    tmp_path, reasoning, unresolved_scope, expected,
+):
+    answer = {
+        "all_released": {"scope": "whole", "action": "identify"},
+        "program_intro": {"scope": "unmatched", "action": "extract"},
+        "unresolved": {"scope": unresolved_scope, "action": "extract"},
+    }
+    if reasoning:
+        for case, explanation in {
+            "all_released": "All spans come from the verified release.",
+            "program_intro": "The intro is absent from the release.",
+            "unresolved": "An unresolved region keeps its extraction value.",
+        }.items():
+            answer[case]["reasoning"] = explanation
+    assert judge_bundled_json(tmp_path, "released-span-evaluation", answer) == expected
 
 
 @pytest.mark.parametrize("schema, data, location, reason", [
@@ -390,6 +462,29 @@ def worker_model(monkeypatch):
     monkeypatch.setattr(strata_process_job, "job_members", lambda name: [os.getpid()])
     monkeypatch.setattr(local_llm, "_lease_holder_is_ancestor", lambda: True)
     return lambda work, checkpoint: subject.model_worker(work)
+
+
+def test_released_span_evaluation_records_length_stop_before_judging(queue, monkeypatch, worker_model):
+    trial = next(job for job in BUNDLED_JOBS if job["id"] == "released-span-evaluation")
+    trial = dict(trial, engine="llama.cpp", model="ornith-1.0-9b")
+
+    def complete(*args, **kwargs):
+        return SimpleNamespace(text="", raw={"choices": [{"finish_reason": "length"}]}, usage={})
+
+    @contextmanager
+    def session(chosen):
+        yield chosen["engine"], chosen["model"], "unused", complete, {}
+
+    monkeypatch.setattr(subject, "model_session", session)
+    queue.add(trial)
+    run = runner(queue, events=[], model=worker_model,
+                 check=lambda *_: pytest.fail("a length stop reached the judge"))
+
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == "model stopped before completing its output ('length')"
+    assert record["raw_output"] == ""
+    assert record["judge"]["exit_code"] is None
 
 
 @pytest.mark.parametrize("engine", ["strata", "llama.cpp"])
