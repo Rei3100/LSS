@@ -141,6 +141,41 @@ def test_direct_write():
     assert "Protected state changed during the pytest session" in result.stdout
 
 
+def test_session_refuses_marker_in_original_evidence_home(tmp_path, session_probe):
+    env, run = session_probe
+    home = tmp_path / "historical"
+    development = home / ".state"
+    development.mkdir(parents=True)
+    evidence = home / "release-evidence"
+    evidence.mkdir()
+    env["DEVENV_DEV_STATE"] = str(development)
+
+    result = run('''
+from pathlib import Path
+
+import pytest
+
+from scripts.batch import publish_marker
+from tests.conftest import historical_evidence_home
+
+def check_original_evidence():
+    home = Path.cwd() / "historical"
+    assert historical_evidence_home() == home
+    with pytest.raises(PermissionError, match="only read.*Evidence home"):
+        publish_marker(home / "release-evidence" / "attempt" / "done", "complete")
+
+check_original_evidence()
+
+def test_runtime():
+    check_original_evidence()
+    marker = Path.cwd() / "temporary-output" / "done"
+    publish_marker(marker, "complete")
+    assert marker.read_text(encoding="utf-8") == "complete"
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(evidence.iterdir()) == []
+
+
 @pytest.mark.parametrize("marker", ["", "@pytest.mark.real_dev_state"])
 def test_original_development_state_requires_marker(tmp_path, session_probe, marker):
     env, run = session_probe

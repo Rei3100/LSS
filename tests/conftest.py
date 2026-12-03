@@ -110,11 +110,12 @@ def pytest_configure(config):
 
     private = frozenset(path for name in ("DEVENV_PRIVATE_ROOT", "LSS_PRIVATE_ROOT") if os.environ.get(name)
                         for path in _path_spellings(os.environ[name]))
-    roots = _protected_roots()
+    state_roots = _protected_roots()
+    roots = state_roots.union(_path_spellings(historical_evidence_home()))
     temp_base = tempfile.gettempdir()
     if _inside_protected(temp_base, roots):
         raise pytest.UsageError("The pytest state directory must be outside protected state")
-    guard = _ProtectedState(roots, roots - private)
+    guard = _ProtectedState(roots, state_roots - private)
     temporary = tempfile.TemporaryDirectory(prefix="pytest-state-", dir=temp_base)
     config.add_cleanup(temporary.cleanup)
     patch = pytest.MonkeyPatch()
