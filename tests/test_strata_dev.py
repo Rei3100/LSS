@@ -26,6 +26,84 @@ def strata_state(tmp_path, monkeypatch, former_state_names_only):
     return state
 
 
+@pytest.fixture
+def general_weights(tmp_path, strata_state, monkeypatch):
+    runtime = tmp_path / 'runtime'
+    managed_models = tmp_path / 'managed-models'
+    monkeypatch.setattr(strata, 'load_policy', lambda: {
+        'llama_runtime_root': runtime / 'llama', 'local_ai_hot_models': managed_models})
+    directory = tmp_path / 'existing weights'
+    directory.mkdir()
+    (strata_state / 'strata-development.json').write_text(json.dumps({'model_dirs': {'general': str(directory)}}))
+    profile = strata.PROFILES['general']
+    monkeypatch.setitem(profile, 'files', [(name, digest, 3) for name, digest, _ in profile['files']])
+    return runtime / 'strata', managed_models, [directory / name for name, _, _ in profile['files']]
+
+
+def test_configured_general_weights_are_used_for_serving(general_weights, monkeypatch):
+    home, managed_models, weights = general_weights
+    for weight in weights:
+        weight.write_bytes(b'ggf')
+    cli = Mock(return_value=argparse.Namespace(returncode=0))
+    monkeypatch.setattr(strata, 'cli', cli)
+    monkeypatch.setattr(strata, 'ACTIVE_VARIANT', 'standard')
+
+    assert strata.paths('general') == (home, weights[0])
+    assert strata.paths('coder') == (home, managed_models / 'strata/coder' / strata.PROFILES['coder']['files'][0][0])
+    strata.start_ready(*strata.paths('general'), 'general')
+    args = cli.call_args.args
+    assert args[args.index('--model-path') + 1] == str(weights[0])
+
+
+@pytest.mark.parametrize('second_shard', [None, b'partial'])
+def test_unusable_general_second_shard_refuses_to_start(general_weights, monkeypatch, second_shard):
+    _, _, weights = general_weights
+    weights[0].write_bytes(b'ggf')
+    if second_shard is not None:
+        weights[1].write_bytes(second_shard)
+    cli = Mock()
+    monkeypatch.setattr(strata, 'cli', cli)
+
+    with pytest.raises(RuntimeError) as error:
+        strata.start_ready(*strata.paths('general'), 'general')
+
+    assert weights[1].name in str(error.value)
+    assert ('model_dirs.general' if second_shard is None else '3 bytes') in str(error.value)
+    cli.assert_not_called()
+
+
+def test_configured_model_directory_must_be_absolute(strata_state, monkeypatch):
+    monkeypatch.setattr(strata, 'load_policy', lambda: {'llama_runtime_root': 'runtime'})
+    (strata_state / 'strata-development.json').write_text(json.dumps({'model_dirs': {'general': 'weights'}}))
+    with pytest.raises(RuntimeError, match=r'model_dirs\.general.*absolute'):
+        strata.paths('general')
+
+
+def test_install_reuses_configured_weights_without_acquiring_them(general_weights, monkeypatch):
+    import dev_hot_paths
+    home, _, weights = general_weights
+    terminal = home / 'terminal/current/strata.py'
+    terminal.parent.mkdir(parents=True)
+    terminal.touch()
+    for weight in weights:
+        weight.write_bytes(b'ggf')
+    monkeypatch.setattr(dev_hot_paths, 'require_hot', Mock())
+    monkeypatch.setattr(strata, 'ENGINE_NAME', None)
+    monkeypatch.setattr(strata, 'PIN', dict(strata.PIN, active={'engine': {'folder': 'installed'}}))
+    monkeypatch.setattr(strata, 'cli', Mock())
+    download = Mock()
+    monkeypatch.setattr(strata, 'download', download)
+    monkeypatch.setenv('LSS_STORAGE_RESERVATION', 'test')
+    monkeypatch.setattr(sys, 'argv', ['strata_dev.py', 'install', '--profile', 'general'])
+
+    assert strata.main() == 0
+
+    download.assert_not_called()
+    receipt = json.loads((home / 'lss-install-general.json').read_text())
+    assert receipt['model'] == str(weights[0])
+    assert receipt['model_verification'] == 'size'
+
+
 def test_existing_unexpected_model_is_retained_without_download(tmp_path, monkeypatch):
     target = tmp_path / 'model.gguf'
     target.write_bytes(b'user bytes')
@@ -133,6 +211,7 @@ def test_profile_reuse_rejects_a_different_model(tmp_path):
 
 def test_async_start_avoids_synchronous_launch_for_valid_profile(tmp_path, monkeypatch):
     cli = Mock()
+    monkeypatch.setattr(strata, 'require_model_files', Mock())
     monkeypatch.setattr(strata, 'prepared_profile', lambda *args: 'launch-iq1_m-8k')
     monkeypatch.setattr(strata, 'cli', cli)
     monkeypatch.setattr(strata, 'request', lambda route: {'status': 'ok'})
@@ -142,6 +221,7 @@ def test_async_start_avoids_synchronous_launch_for_valid_profile(tmp_path, monke
 
 def test_first_launch_rpc_timeout_recovers_only_with_valid_profile(tmp_path, monkeypatch):
     profiles = iter([None, 'launch-iq1_m-8k'])
+    monkeypatch.setattr(strata, 'require_model_files', Mock())
     monkeypatch.setattr(strata, 'prepared_profile', lambda *args: next(profiles))
     cli = Mock(side_effect=[argparse.Namespace(returncode=6), argparse.Namespace(returncode=0)])
     monkeypatch.setattr(strata, 'cli', cli)

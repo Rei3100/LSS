@@ -405,3 +405,24 @@ def test_rejects_paths_outside_the_temporary_copy(name):
     trial["outputs"] = [name]
     with pytest.raises(ValueError):
         subject.validate(trial)
+
+
+@pytest.mark.parametrize("name", ["CON", "PrN", "AUX", "nul"] + [
+    f"{prefix}{number}" for prefix in ("cOm", "LpT") for number in range(1, 10)
+])
+def test_path_list_rejects_windows_devices_in_any_component(name):
+    with pytest.raises(ValueError):
+        subject.path_list([name])
+    with pytest.raises(ValueError):
+        subject.path_list([f"scripts/{name}.tar.gz/file.py"])
+
+
+@pytest.mark.parametrize("name", ["scripts/NUL .txt", "scripts/name ", "scripts/name."])
+def test_path_list_rejects_devices_with_padded_stems_and_trailing_spaces_or_dots(name):
+    with pytest.raises(ValueError):
+        subject.path_list([name])
+
+
+def test_path_list_accepts_regular_names_similar_to_windows_devices():
+    names = ["scripts/console.py", "scripts/AUXiliary.py", "scripts/COM0.txt", "scripts/LPT10.txt", "scripts/.NUL"]
+    assert subject.path_list(names) == names

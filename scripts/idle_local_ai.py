@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 import json
 import math
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -58,6 +58,7 @@ RECORD_LIMIT = 200
 RAW_OUTPUT_LIMIT = 64 * 1024
 JUDGE_TAIL_LINES = 200
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+WINDOWS_DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
 
 
 class OwnerReturned(Exception):
@@ -134,7 +135,8 @@ def path_list(value):
     for name in value:
         parts = name.split("/")
         if any(not re.fullmatch(r"[A-Za-z0-9_. -]+", part) or part.lower() in (".", "..", ".git", ".state")
-               or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved() for part in parts):
+               or part.endswith((".", " ")) or WINDOWS_DEVICE_NAME.fullmatch(part.partition(".")[0].rstrip(" "))
+               for part in parts):
             raise ValueError("Use regular checkout-relative file paths with forward slashes")
     if len({name.casefold() for name in value}) != len(value):
         raise ValueError("A file list contains duplicate paths")
