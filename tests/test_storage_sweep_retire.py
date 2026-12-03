@@ -14,6 +14,9 @@ def checkout(tmp_path, monkeypatch):
     repo.mkdir()
     worktree.mkdir()
     (worktree / ".git").write_text("gitdir: ../primary/.git/worktrees/topic\n", encoding="utf-8")
+    gitdir = repo / ".git" / "worktrees" / "topic"
+    gitdir.mkdir(parents=True)
+    (gitdir / "gitdir").write_bytes(os.fsencode(worktree / ".git") + b"\n")
     head = b"a" * 40
     listing = (b"worktree " + os.fsencode(repo) + b"\0HEAD " + head + b"\0branch refs/heads/main\0\0"
                b"worktree " + os.fsencode(worktree) + b"\0HEAD " + head + b"\0branch refs/heads/topic\0\0")
@@ -26,8 +29,10 @@ def checkout(tmp_path, monkeypatch):
         if any(action in args for action in ("move", "remove", "repair")):
             mutations.append(args)
             pytest.fail("An ineligible worktree must stay in place")
-        outputs = {"worktree": listing, "status": b"", "merge-base": b"", "ls-files": b"target/\0.cache/\0"}
-        return SimpleNamespace(stdout=outputs[args[3]], returncode=0)
+        outputs = {"worktree": listing, "status": b"", "merge-base": b"", "ls-files": b"target/\0.cache/\0",
+                   "rev-parse": os.fsencode(gitdir) + b"\n"}
+        output = b"" if args[3:5] == ["ls-files", "-v"] else outputs[args[3]]
+        return SimpleNamespace(stdout=output, returncode=0)
 
     monkeypatch.setattr(storage_sweep, "retirement_command", fake_git)
     monkeypatch.setattr(storage_sweep, "running_processes", list)

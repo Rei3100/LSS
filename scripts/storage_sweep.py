@@ -1,10 +1,9 @@
-"""Inspect development storage, archive worktrees and explicitly remove old archives."""
+"""Inspect development storage and archive worktrees."""
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -43,7 +42,7 @@ def real_directory(path):
     return True
 
 
-def measure(path, *, allow_root_gitfile=False, fingerprint=None):
+def measure(path, *, allow_root_gitfile=False):
     def visit(directory, info, allow_gitfile=False):
         has_git = directory.name.casefold() == ".git"
         if linked(info):
@@ -52,16 +51,10 @@ def measure(path, *, allow_root_gitfile=False, fingerprint=None):
             return info.st_size, info.st_mtime, False, has_git
         size, newest, has_link = 0, info.st_mtime, False
         bare_entries = set()
-        children = directory.iterdir()
-        for child in children if fingerprint is None else sorted(children):
+        for child in directory.iterdir():
             child_info = child.lstat()
             name = os.path.normcase(child.name)
             regular = stat.S_ISREG(child_info.st_mode)
-            # Git can rewrite the linked worktree's own .git file during a move.
-            if fingerprint is not None and not (allow_gitfile and name == ".git" and regular):
-                record = (child.relative_to(path).as_posix(), child_info.st_ino, child_info.st_mode,
-                          child_info.st_size, child_info.st_mtime_ns)
-                fingerprint.update(json.dumps(record).encode("ascii") + b"\n")
             if name == os.path.normcase("HEAD") and regular:
                 bare_entries.add("HEAD")
             elif name in ("objects", "refs") and stat.S_ISDIR(child_info.st_mode):
@@ -184,26 +177,28 @@ def worktree_registration(path, listing):
     return None, None
 
 
+def worktree_link_matches(link, target, *, prefix=b""):
+    try:
+        info = link.lstat()
+        if linked(info) or not stat.S_ISREG(info.st_mode):
+            return False
+        content = link.read_bytes().rstrip(b"\r\n")
+        if not content.startswith(prefix) or len(content) == len(prefix):
+            return False
+        destination = link.parent / os.fsdecode(content[len(prefix):])
+        return destination.resolve(strict=True) == target.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def retire_worktree(path, *, repo, github=False, check=False):
     """Move an eligible linked worktree to its archive with Git."""
-    return _manage_worktree(path, repo=repo, github=github, check=check, purge=False)
-
-
-def purge_retired_worktree(path, *, repo, github=False, check=False):
-    """Remove an eligible archive after its retention period."""
-    return _manage_worktree(path, repo=repo, github=github, check=check, purge=True)
-
-
-def _manage_worktree(path, *, repo, github, check, purge):
     path = Path(os.path.abspath(path))
     env = retirement_environment()
     errors = (OSError, subprocess.SubprocessError, ValueError)
 
     def kept(reason, **details):
         return {"path": str(path), "status": "kept", "reason": reason, **details}
-
-    def failed(message, **details):
-        return {"path": str(path), "status": "error", "error": message, **details}
 
     def git(directory, *args, check=True, timeout=30):
         return retirement_command(["git", "-C", str(directory), *args], env=env, check=check, timeout=timeout)
@@ -218,13 +213,19 @@ def _manage_worktree(path, *, repo, github, check, purge):
                 return kept("dirty")
         except errors:
             return kept("dirty", detail="status_unavailable")
+        try:
+            entries = git(path, "ls-files", "-v", "-z").stdout
+        except errors:
+            return kept("dirty", detail="index_flags_unavailable")
+        for entry in entries.split(b"\0"):
+            # Git uses lowercase for assume-unchanged and S for skip-worktree.
+            if entry[:1].islower() or entry.startswith(b"S "):
+                return kept("index_flags", item=os.fsdecode(entry[2:]))
         return None
 
-    def inspect(fingerprint=None):
+    def inspect():
         try:
-            size, newest, has_link, has_git = measure(
-                path, allow_root_gitfile=True, fingerprint=fingerprint,
-            )
+            size, _, has_link, has_git = measure(path, allow_root_gitfile=True)
         except (OSError, RecursionError):
             return None, kept("contains_link", detail="link_check_unavailable")
         if has_git:
@@ -249,7 +250,7 @@ def _manage_worktree(path, *, repo, github, check, purge):
                         break
         if items:
             return None, kept("ignored_content", items=items)
-        return (size, newest), None
+        return size, None
 
     def check_use():
         try:
@@ -284,27 +285,8 @@ def _manage_worktree(path, *, repo, github, check, purge):
         return kept("not_registered", detail="registration_unavailable")
     branch, head = registration
 
-    if purge != (path.parent.name.casefold() == WORKTREE_ARCHIVES):
-        return kept("not_archived" if purge else "already_archived")
-
-    if purge:
-        receipt = archive_receipt(path)
-        try:
-            info = receipt.lstat()
-            if linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
-                raise ValueError("Invalid worktree archive record")
-            record = json.loads(receipt.read_text(encoding="utf-8"))
-            archived_at = record["archived_at_ns"]
-            if type(archived_at) is not int or archived_at <= 0:
-                raise ValueError("Invalid worktree archive time")
-            fingerprint_at_archive = record["fingerprint"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return kept("archive_record_unavailable")
-        days = POLICY.get("retired_worktree_days", 7)
-        if type(days) not in (int, float) or not 0 <= days < float("inf"):
-            return failed("retired_worktree_days must be a finite, nonnegative number")
-        if time.time_ns() - archived_at <= days * 86_400 * 10**9:
-            return kept("archive_too_recent")
+    if path.parent.name.casefold() == WORKTREE_ARCHIVES:
+        return kept("already_archived")
 
     if blocked := dirty():
         return blocked
@@ -327,7 +309,6 @@ def _manage_worktree(path, *, repo, github, check, purge):
         return blocked
     if blocked := dirty():
         return blocked
-    fingerprint = sha256()
     try:
         updated, detail = registration_at_path()
         if updated is None:
@@ -338,52 +319,69 @@ def _manage_worktree(path, *, repo, github, check, purge):
             return kept("not_registered", detail="worktree_directory_changed")
     except errors:
         return kept("not_registered", detail="registration_unavailable")
-    fingerprint.update(f"{original.st_dev}:{original.st_ino}:{head}\n".encode("ascii"))
-    measured, blocked = inspect(fingerprint)
+    size, blocked = inspect()
     if blocked:
         return blocked
-    size, newest = measured
-    fingerprint = fingerprint.hexdigest()
-    if purge and (fingerprint != fingerprint_at_archive or newest > archived_at / 10**9):
-        return kept("archive_changed")
+    try:
+        gitdir = Path(os.fsdecode(git(path, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n")))
+    except errors:
+        return kept("not_registered", detail="registration_unavailable")
+    registration_gitdir = gitdir / "gitdir"
+    if not gitdir.is_absolute() or not worktree_link_matches(registration_gitdir, path / ".git"):
+        return kept("not_registered", detail="registration_unavailable")
     if check:
-        return {"path": str(path), "status": "would_remove" if purge else "would_archive", "bytes": size}
+        return {"path": str(path), "status": "would_archive", "bytes": size}
     result = {"path": str(path), "branch": branch, "head": head, "bytes": size}
-
-    if purge:
-        try:
-            with pinned_directory(path.parent):
-                retirement_command(["git", "-c", "core.longpaths=true", "-C", str(repo),
-                                    "worktree", "remove", str(path)], env=env)
-                receipt.unlink(missing_ok=True)
-        except errors as error:
-            remaining = {"remaining_path": str(path)} if os.path.lexists(path) else {}
-            return failed(worktree_error(error), **remaining)
-        return {**result, "status": "removed"}
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     archive = path.parent / WORKTREE_ARCHIVES / f"{path.name}-{stamp}"
+    archive_gitfile = archive / ".git"
+
+    def inconsistent_links():
+        issues = []
+        if not worktree_link_matches(registration_gitdir, archive_gitfile):
+            issues.append("The registration's gitdir file does not point to the archive's .git file")
+        if not worktree_link_matches(archive_gitfile, gitdir, prefix=b"gitdir: "):
+            issues.append("The archive's .git file does not point to the original registration")
+        return issues
+
+    move_errors = {}
     try:
         archive.parent.mkdir(exist_ok=True)
         with pinned_directory(archive.parent):
             if os.path.lexists(archive):
                 raise FileExistsError(f"Archive path already exists: {archive}")
             # Let Git finish updating its registration even if the move is slow.
-            git(repo, "worktree", "move", str(path), str(archive), timeout=None)
-            result.update(status="archived", archive_path=str(archive))
-            record = {"archived_at_ns": time.time_ns(), "fingerprint": fingerprint}
-            with archive_receipt(archive).open("x", encoding="utf-8") as handle:
-                json.dump(record, handle)
+            try:
+                git(repo, "worktree", "move", str(path), str(archive), timeout=None)
+            except errors as error:
+                move_errors["move_error"] = worktree_error(error)
+                if not os.path.lexists(archive) and os.path.lexists(path):
+                    return kept("archive_move_failed", detail=move_errors["move_error"])
+
+            result["archive_path"] = str(archive)
+            try:
+                moved_original = os.path.samestat(original, archive.lstat())
+            except OSError:
+                moved_original = False
+            if not moved_original:
+                return {**result, **move_errors, "status": "error",
+                        "error": "Could not find the original worktree at the archive path"}
+
+            issues = inconsistent_links()
+            if issues:
+                try:
+                    git(repo, "worktree", "repair", str(archive))
+                except errors as error:
+                    move_errors["repair_error"] = worktree_error(error)
+                issues = inconsistent_links()
+            if issues:
+                return {**result, **move_errors, "status": "error",
+                        "error": "Git worktree links are inconsistent after archiving",
+                        "registration_path": str(gitdir), "inconsistencies": issues}
     except errors as error:
-        if result.get("status") == "archived":
-            return {**result, "detail": "archive_record_unavailable"}
-        moved = {"archive_path": str(archive)} if not os.path.lexists(path) and os.path.lexists(archive) else {}
-        return kept("archive_move_failed", detail=worktree_error(error), **moved)
-    return result
-
-
-def archive_receipt(path):
-    return path.with_name(f"{path.name}.json")
+        return kept("archive_move_failed", detail=worktree_error(error))
+    return {**result, "status": "archived"}
 
 
 def worktree_error(error):
@@ -626,27 +624,23 @@ def main(argv=None):
                       help="Run pytest with its own temporary output under the development root")
     mode.add_argument("--retire-worktree", action="append", metavar="PATH",
                       help="Archive an unused worktree whose branch has been merged")
-    mode.add_argument("--purge-retired-worktree", action="append", metavar="PATH",
-                      help="Remove an unchanged worktree archive after its retention period")
     parser.add_argument("--github", action="store_true", help="Check merged pull requests on GitHub")
-    parser.add_argument("--check", action="store_true", help="Preview worktree archiving or removal")
+    parser.add_argument("--check", action="store_true", help="Preview worktree archiving")
     args = parser.parse_args(argv)
-    paths = args.retire_worktree or args.purge_retired_worktree
+    paths = args.retire_worktree
     if (args.github or args.check) and not paths:
-        parser.error("--github and --check require --retire-worktree or --purge-retired-worktree")
+        parser.error("--github and --check require --retire-worktree")
     if paths:
         repo = Path(__file__).resolve().parent.parent
-        action = retire_worktree if args.retire_worktree else purge_retired_worktree
         failed = False
         for path in paths:
-            row = action(path, repo=repo, github=args.github, check=args.check)
+            row = retire_worktree(path, repo=repo, github=args.github, check=args.check)
             print(json.dumps(row))
             failed |= row["status"] == "error"
         return int(failed)
     if args.run_pytest is not None:
-        if any(arg.split("=", 1)[0] in {"--retire-worktree", "--purge-retired-worktree"}
-               for arg in args.run_pytest):
-            parser.error("--run-pytest cannot be combined with worktree archiving or removal")
+        if any(arg.split("=", 1)[0] == "--retire-worktree" for arg in args.run_pytest):
+            parser.error("--run-pytest cannot be combined with worktree archiving")
         root = Path(devenv_vars.get(POLICY["root_env"], default=""))
         if os.name != "nt" or root.drive.upper() != "D:" or not root.is_absolute() or ".." in root.parts:
             parser.error("An absolute development root on drive D: is required")

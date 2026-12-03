@@ -303,6 +303,8 @@ def retirement_repo(tmp_path, monkeypatch):
 
     def local_command(args, **kwargs):
         assert args[0] != "gh", "GitHub must be faked or disabled"
+        assert all((verb, action) not in {("worktree", "remove"), ("worktree", "prune")}
+                   for verb, action in zip(args, args[1:]))
         return command(args, **kwargs)
 
     monkeypatch.setattr(storage_sweep, "retirement_command", local_command)
@@ -356,6 +358,26 @@ def test_retire_keeps_dirty_worktree(retirement_repo, filename):
         "path": str(worktree), "status": "kept", "reason": "dirty",
     }
     assert changed.read_text(encoding="utf-8") == "keep this"
+
+
+@pytest.mark.parametrize("flags", [
+    ("--assume-unchanged",),
+    ("--skip-worktree",),
+    ("--assume-unchanged", "--skip-worktree"),
+])
+def test_retire_keeps_edits_hidden_from_status(retirement_repo, flags):
+    repo, worktree = retirement_repo
+    for flag in flags:
+        git_in(worktree, "update-index", flag, ".gitignore")
+    changed = worktree / ".gitignore"
+    changed.write_text("# keep this edit\n", encoding="utf-8")
+    assert git_in(worktree, "status", "--porcelain", "--untracked-files=all") == b""
+
+    assert storage_sweep.retire_worktree(worktree, repo=repo) == {
+        "path": str(worktree), "status": "kept", "reason": "index_flags", "item": ".gitignore",
+    }
+    assert changed.read_text(encoding="utf-8") == "# keep this edit\n"
+    assert not (worktree.parent / ".retired").exists()
 
 
 def test_retire_keeps_unmerged_branch_offline(retirement_repo):
@@ -495,7 +517,7 @@ def test_retire_checks_processes(retirement_repo, monkeypatch, field):
 
 
 @pytest.mark.parametrize("case", ["detached", "locked", "main_worktree", "unregistered", "current_directory"])
-def test_retire_only_accepts_removable_registrations(retirement_repo, monkeypatch, case):
+def test_retire_only_accepts_eligible_registrations(retirement_repo, monkeypatch, case):
     repo, worktree = retirement_repo
     path = worktree
     if case == "detached":
@@ -560,113 +582,78 @@ def test_retire_cli_failed_move_keeps_checkout_and_registration(retirement_repo,
     assert git_in(repo, "worktree", "list", "--porcelain") == original_listing
 
 
-def archive_worktree(repo, worktree):
-    result = storage_sweep.retire_worktree(worktree, repo=repo)
-    assert result["status"] == "archived", result
-    return Path(result["archive_path"])
-
-
-def age_archive(monkeypatch, archive, *, days):
-    record = json.loads(storage_sweep.archive_receipt(archive).read_text(encoding="utf-8"))
-    now = record["archived_at_ns"] + days * 86_400 * 10**9
-    monkeypatch.setattr(storage_sweep.time, "time_ns", lambda: now)
-    return now
-
-
-def test_purge_cli_removes_only_archives_older_than_policy(retirement_repo, monkeypatch, capsys):
+@pytest.mark.parametrize("broken, move_fails, repair_fails", [
+    ("registration", True, True),
+    ("archive", False, True),
+    ("registration", True, False),
+])
+def test_retire_verifies_and_repairs_partial_move(
+    retirement_repo, monkeypatch, capsys, broken, move_fails, repair_fails,
+):
     repo, worktree = retirement_repo
-    old = archive_worktree(repo, worktree)
-    git_in(repo, "worktree", "add", "-b", "recent", str(worktree))
-    recent = archive_worktree(repo, worktree)
-    git_in(repo, "worktree", "add", "-b", "active", str(worktree))
-    monkeypatch.setitem(storage_sweep.POLICY, "retired_worktree_days", 2)
-    age_archive(monkeypatch, old, days=2)
-    assert storage_sweep.purge_retired_worktree(old, repo=repo)["reason"] == "archive_too_recent"
-    now = age_archive(monkeypatch, old, days=2) + 1
-    monkeypatch.setattr(storage_sweep.time, "time_ns", lambda: now)
-    monkeypatch.setattr(storage_sweep, "__file__", str(repo / "scripts/storage_sweep.py"))
-    args = [arg for path in (old, recent, worktree) for arg in ("--purge-retired-worktree", str(path))]
-
-    assert storage_sweep.main([*args, "--check"]) == 0
-    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert rows[0]["status"] == "would_remove" and old.is_dir()
-    assert storage_sweep.main(args) == 0
-    old_row, recent_row, active_row = map(json.loads, capsys.readouterr().out.splitlines())
-    assert old_row["status"] == "removed" and not old.exists()
-    assert recent_row["reason"] == "archive_too_recent" and recent.is_dir()
-    assert active_row["reason"] == "not_archived" and worktree.is_dir()
-    assert not storage_sweep.archive_receipt(old).exists()
-    assert git_in(repo, "branch", "--list", "topic").strip() == b"topic"
-
-
-@pytest.mark.parametrize("change", ["added_backdated", "newer_mtime", "late_addition"])
-def test_purge_keeps_changed_archive(retirement_repo, monkeypatch, change):
-    repo, worktree = retirement_repo
-    (worktree / "target").mkdir()
-    archive = archive_worktree(repo, worktree)
-    now = age_archive(monkeypatch, archive, days=8)
-    output = archive / "target" / "new.bin"
-
-    def add_backdated_file():
-        parent = output.parent.stat()
-        output.write_bytes(b"keep")
-        os.utime(output, ns=(parent.st_atime_ns, parent.st_mtime_ns))
-        os.utime(output.parent, ns=(parent.st_atime_ns, parent.st_mtime_ns))
-
-    if change == "added_backdated":
-        add_backdated_file()
-    elif change == "newer_mtime":
-        os.utime(archive, ns=(now, now))
-    else:
-        def write_during_use_check(path, *, env):
-            assert path == archive
-            add_backdated_file()
-            return False
-
-        monkeypatch.setattr(storage_sweep, "worktree_paths_in_use", write_during_use_check)
-
-    result = storage_sweep.purge_retired_worktree(archive, repo=repo)
-
-    assert result == {"path": str(archive), "status": "kept", "reason": "archive_changed"}
-    assert archive.is_dir()
-    if change != "newer_mtime":
-        assert output.read_bytes() == b"keep"
-
-
-def test_purge_reports_partial_failure_without_repair(retirement_repo, monkeypatch, capsys):
-    repo, worktree = retirement_repo
-    archive = archive_worktree(repo, worktree)
-    age_archive(monkeypatch, archive, days=8)
+    gitdir = Path(os.fsdecode(git_in(worktree, "rev-parse", "--absolute-git-dir").strip()))
+    old_gitdir = (gitdir / "gitdir").read_bytes()
+    repairs = []
     command = storage_sweep.retirement_command
 
-    def fail_during_removal(args, **kwargs):
-        assert "repair" not in args
-        if "remove" in args:
-            assert args[-3:] == ["worktree", "remove", str(archive)]
-            (archive / ".gitignore").unlink()
-            (archive / ".git").unlink()
-            git_in(repo, "worktree", "prune", "--expire=now")
-            raise subprocess.CalledProcessError(1, args, stderr=b"fatal: could not remove worktree\n")
+    def partial_move(args, **kwargs):
+        if args[3:5] == ["worktree", "move"]:
+            result = command(args, **kwargs)
+            if broken == "registration":
+                (gitdir / "gitdir").write_bytes(old_gitdir)
+            else:
+                # Git marks .git hidden on Windows. Reopen it without O_CREAT.
+                with (Path(args[-1]) / ".git").open("r+b") as handle:
+                    handle.write(b"gitdir: missing\n")
+                    handle.truncate()
+            if move_fails:
+                raise subprocess.CalledProcessError(1, args, stderr=b"move failed after rename\n")
+            return result
+        if args[3:5] == ["worktree", "repair"]:
+            repairs.append(args[-1])
+            if repair_fails:
+                raise subprocess.CalledProcessError(1, args, stderr=b"repair failed\n")
         return command(args, **kwargs)
 
-    monkeypatch.setattr(storage_sweep, "retirement_command", fail_during_removal)
+    monkeypatch.setattr(storage_sweep, "retirement_command", partial_move)
     monkeypatch.setattr(storage_sweep, "__file__", str(repo / "scripts/storage_sweep.py"))
-    assert storage_sweep.main(["--purge-retired-worktree", str(archive)]) == 1
-    assert json.loads(capsys.readouterr().out) == {
-        "path": str(archive), "status": "error", "remaining_path": str(archive),
-        "error": "fatal: could not remove worktree",
+    assert storage_sweep.main(["--retire-worktree", str(worktree)]) == int(repair_fails)
+    row = json.loads(capsys.readouterr().out)
+    archive = Path(row["archive_path"])
+    assert repairs == [str(archive)]
+    assert row["path"] == str(worktree) and not worktree.exists()
+    assert (archive / ".gitignore").read_text(encoding="utf-8") == "target/\n.state/\n*.log\n"
+    if repair_fails:
+        assert row["status"] == "error"
+        assert row["registration_path"] == str(gitdir)
+        assert row["repair_error"] == "repair failed"
+        assert row.get("move_error") == ("move failed after rename" if move_fails else None)
+        issue = "The registration's gitdir" if broken == "registration" else "The archive's .git"
+        assert len(row["inconsistencies"]) == 1 and row["inconsistencies"][0].startswith(issue)
+    else:
+        assert row["status"] == "archived"
+        assert git_in(archive, "status", "--porcelain") == b""
+        listing = git_in(repo, "worktree", "list", "--porcelain", "-z")
+        assert storage_sweep.worktree_registration(archive, listing)[0][0] == "topic"
+
+
+def test_retire_leaves_existing_archive_in_place(retirement_repo):
+    repo, worktree = retirement_repo
+    first = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert first["status"] == "archived", first
+    archive = Path(first["archive_path"])
+
+    assert storage_sweep.retire_worktree(archive, repo=repo) == {
+        "path": str(archive), "status": "kept", "reason": "already_archived",
     }
-    assert archive.is_dir() and not (archive / ".git").exists()
-    assert b"refs/heads/topic" not in git_in(repo, "worktree", "list", "--porcelain")
+    assert archive.is_dir()
+    assert git_in(archive, "status", "--porcelain") == b""
 
 
 @pytest.mark.parametrize("args", [
     ["--apply", "--retire-worktree", "tree"],
     ["--retire-worktree", "tree", "--run-pytest"],
     ["--run-pytest", "--retire-worktree", "tree"],
-    ["--retire-worktree", "tree", "--purge-retired-worktree", "archive"],
-    ["--apply", "--purge-retired-worktree", "archive"],
-    ["--run-pytest", "--purge-retired-worktree", "archive"],
 ])
 def test_retire_cli_rejects_conflicting_modes(args):
     with pytest.raises(SystemExit) as error:
