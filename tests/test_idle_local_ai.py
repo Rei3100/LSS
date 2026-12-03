@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -426,3 +427,18 @@ def test_path_list_rejects_devices_with_padded_stems_and_trailing_spaces_or_dots
 def test_path_list_accepts_regular_names_similar_to_windows_devices():
     names = ["scripts/console.py", "scripts/AUXiliary.py", "scripts/COM0.txt", "scripts/LPT10.txt", "scripts/.NUL"]
     assert subject.path_list(names) == names
+
+
+@pytest.mark.parametrize("job", [job for job in json.loads(
+    (Path(__file__).resolve().parents[1] / "scripts" / "idle_local_ai_jobs.json").read_text(encoding="utf-8"))
+    if "argv" in job["check"]], ids=lambda job: job["id"])
+def test_bundled_judges_import_inside_the_trial_copy(job, tmp_path):
+    # The trial copy holds only the job's input and copy_files; a judge that cannot import fails every model.
+    root = Path(__file__).resolve().parents[1]
+    for name in job["input"].get("files", []) + job.get("copy_files", []):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, tmp_path / name)
+    argv = [sys.executable if arg == "{python}" else arg for arg in job["check"]["argv"]]
+    result = subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True, timeout=120,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert "ModuleNotFoundError" not in result.stderr and "ImportError" not in result.stderr, result.stderr
