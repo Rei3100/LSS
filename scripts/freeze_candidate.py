@@ -19,12 +19,34 @@ import deploy_gated as gate
 STORAGE_OWNER = ".storage-owner.json"
 
 
-def freeze(repo, root, commit, worker, rollback):
+def check_deploy_state(deploy_root, rollback):
+    deploy_root = gate.root_path(deploy_root)
+    if not os.path.lexists(deploy_root / "current.txt"):
+        gate.require(rollback is None, "First deployment: omit --rollback")
+        return
+
+    invalid_deployment = ("current.txt does not name a bundle release; for an EXE-only installation "
+                          "use a fresh deployment root (docs/dev/DATA_LIFECYCLE.md step 4)")
+    try:
+        identity = gate.current(deploy_root)
+    except UnicodeDecodeError as error:
+        raise ValueError(invalid_deployment) from error
+    gate.require(identity is not None and re.fullmatch("[0-9a-f]{64}", identity), invalid_deployment)
+    try:
+        gate.file_at(deploy_root, f"releases/{identity}/{gate.BUNDLE}")
+    except (OSError, ValueError) as error:
+        raise ValueError(invalid_deployment) from error
+    gate.require(rollback == identity, f"Update: pass --rollback {identity}")
+
+
+def freeze(repo, root, commit, worker, rollback, *, deploy_root=None):
     trusted_main = gate.git(repo, "rev-parse", "--verify", "refs/heads/main^{commit}").decode().strip()
     gate.integrated_commit(repo, commit, trusted_main)
     layout_blob = gate.source_layout_blob(repo, commit)
     layout = gate.layout_at(repo, layout_blob)
     runtime = layout["runtime"]
+    if deploy_root is not None:
+        check_deploy_state(deploy_root, rollback)
     gate.require(re.fullmatch(re.escape(runtime["prefix"]) + "[0-9a-f]{12}", worker), "Invalid worker name")
     gate.require(rollback is None or re.fullmatch("[0-9a-f]{64}", rollback),
                  "Expected a full rollback bundle identity")
@@ -176,6 +198,7 @@ def main(argv=None):
     parser.add_argument("--commit")
     parser.add_argument("--worker")
     parser.add_argument("--rollback")
+    parser.add_argument("--deploy-root", type=Path)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--record-acceptance", action="store_true")
     actions.add_argument("--prepare-acceptance", type=Path, metavar="TEMP_ROOT")
@@ -184,9 +207,9 @@ def main(argv=None):
     identities = (args.commit, args.worker, args.rollback)
     discard = args.discard_acceptance_copy is not None
     acceptance = args.record_acceptance or args.prepare_acceptance is not None or discard
-    if (acceptance and any(value is not None for value in identities)) or (
+    if (acceptance and any((*identities, args.deploy_root))) or (
             not acceptance and not (args.commit and args.worker)):
-        parser.error("Supply freeze identities or acceptance actions")
+        parser.error("Supply freeze identities or one acceptance action")
     if discard and args.prepare_acceptance is not None:
         parser.error("Cannot prepare and discard an acceptance copy together")
     try:
@@ -198,7 +221,7 @@ def main(argv=None):
         elif args.prepare_acceptance is not None:
             prepare_acceptance(repo, root, args.prepare_acceptance)
         elif not discard:
-            freeze(repo, root, *identities)
+            freeze(repo, root, *identities, deploy_root=args.deploy_root)
         if discard:
             discard_acceptance_copy(repo, root, args.discard_acceptance_copy)
     except gate.ERRORS as error:
