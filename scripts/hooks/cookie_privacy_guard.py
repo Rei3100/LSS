@@ -16,6 +16,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from gates import protected_env
+
 REASON = "Access denied: protected cookie, secret or credential location."
 FAILURE = "Access denied: privacy guard failed or timed out."
 WORKER_TIMEOUT = 5
@@ -60,7 +63,10 @@ def protected_roots(data):
     # Defaults cover a stock installation without storing machine-specific paths in the tree.
     drive = os.environ.get("SystemDrive", "C:")
     roots = [drive + "/LSS-Private/secrets", drive + "/FreeSoft/yt-dlpGUI/Cookie"]
-    roots.extend(data["protected_roots"])
+    for template in data["protected_roots"]:
+        variable = re.match(r"^%([A-Za-z_]\w*)%", template)
+        if not variable or os.environ.get(variable[1]):
+            roots.append(template)
     return [normalize(p) for p in roots]
 
 
@@ -174,6 +180,8 @@ def adapt_event(event):
 
 
 def blocked(event):
+    for name in ("PRIVATE_ROOT", "COOKIE_ROOT"):
+        protected_env.get(name)
     load_scanner()
     rules()  # Missing or invalid policy is a failure, even for an otherwise harmless operation.
     event = adapt_event(event)

@@ -268,19 +268,14 @@ def test_exact_pr_dry_run_and_snapshot(publication, tmp_path, capsys):
 @pytest.mark.parametrize("settings", ["new", "old", "both", "empty-new"])
 def test_exact_push_dry_run(publication, tmp_path, capsys, monkeypatch, settings):
     runner, _, _ = publication
-    for name, other in {
-        "REPO_ROOT": str(tmp_path / "other"),
-        "AGENT_BRANCH": "codex/other",
-        "GITHUB_REPOSITORY": "example-owner/other",
-        "PUBLISH_DENYLIST": str(tmp_path / "other-denylist.txt"),
-    }.items():
+    for name in ("REPO_ROOT", "AGENT_BRANCH", "GITHUB_REPOSITORY", "PUBLISH_DENYLIST"):
         old = "LSS_" + name
         if settings in ("new", "both", "empty-new"):
             monkeypatch.setenv("DEVENV_" + name, "" if settings == "empty-new" else os.environ[old])
         if settings == "new":
             monkeypatch.delenv(old)
-        elif settings == "both":
-            monkeypatch.setenv(old, other)
+        elif settings == "both" and name == "AGENT_BRANCH":
+            monkeypatch.setenv(old, "codex/other")
     assert gh.main(["--dry-run", "push"], runner=runner) == 0
     assert json.loads(capsys.readouterr().out) == {"argv": ["git", "-C", str(tmp_path.resolve()), "push", "origin",
         HEAD + ":refs/heads/codex/test"], "stdin": None}
@@ -293,6 +288,31 @@ def test_missing_publication_setting_names_both_variables(publication, capsys, m
     reason = json.loads(capsys.readouterr().out)["reason"]
     assert reason == "Set DEVENV_GITHUB_REPOSITORY (LSS_GITHUB_REPOSITORY)"
     assert not calls
+
+
+@pytest.mark.parametrize("name", ["REPO_ROOT", "GITHUB_REPOSITORY", "PUBLISH_DENYLIST", "PRIVATE_ROOT"])
+def test_publication_entry_points_stop_on_conflict(name, monkeypatch, tmp_path, capsys):
+    values = ("test-namespace/disagree-new", "test-namespace/disagree-old")
+    # Relative values resolve against the working directory, which must not be the protected checkout.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEVENV_" + name, values[0])
+    monkeypatch.setenv("LSS_" + name, values[1])
+    monkeypatch.setattr(gh.guard, "load_denylist", lambda *a: pytest.fail("read denylist"))
+    denylist = tmp_path / "explicit-denylist.txt"
+    assert gh.guard.scan(tmp_path, denylist=denylist)["result"] == "ERROR"
+    with pytest.raises(SystemExit) as stop:
+        gh.guard.main(["--repo", str(tmp_path), "--denylist", str(denylist), "--pre-push"])
+    assert stop.value.code == 2
+    assert gh.main(["--dry-run", "push"], runner=lambda *a, **k: pytest.fail("ran a command")) == 1
+    out = tmp_path / "surface-results"
+    assert module("surface_scan").main(
+        ["--repo", "example-owner/explicit", "--denylist", str(denylist), "--out-dir", str(out)],
+        runner=lambda *a: pytest.fail("ran a command")) == 2
+    assert not out.exists()
+    captured = capsys.readouterr()
+    for channel in (captured.out, captured.err):
+        assert "DEVENV_" + name in channel and "LSS_" + name in channel
+        assert all(value not in channel for value in values)
 
 
 @pytest.mark.parametrize("urls", ["", "https://example.invalid/other.git",
@@ -358,9 +378,9 @@ def test_default_denylist_uses_private_root_and_missing_stays_closed(tmp_path, m
     if new:
         monkeypatch.setenv("DEVENV_PRIVATE_ROOT", str(tmp_path))
     if old:
-        monkeypatch.setenv("LSS_PRIVATE_ROOT", str(tmp_path / "other" if new else tmp_path))
+        monkeypatch.setenv("LSS_PRIVATE_ROOT", str(tmp_path))
     loaded = runpy.run_path(str(ROOT / "gates/public_guard.py"))
-    assert Path(loaded["DEFAULT_DENYLIST"]) == tmp_path / "publish-denylist.txt"
+    assert loaded["denylist_path"]() == tmp_path / "publish-denylist.txt"
     assert loaded["scan"](tmp_path)["result"] != "PASS"
     monkeypatch.delenv("DEVENV_PRIVATE_ROOT", raising=False)
     monkeypatch.delenv("LSS_PRIVATE_ROOT", raising=False)
@@ -382,8 +402,8 @@ def test_surface_scan_uses_configured_repository_and_private_root(tmp_path, monk
         monkeypatch.setenv("DEVENV_GITHUB_REPOSITORY", repo)
         monkeypatch.setenv("DEVENV_PRIVATE_ROOT", str(private))
     if settings in ("old", "both"):
-        monkeypatch.setenv("LSS_GITHUB_REPOSITORY", repo if settings == "old" else "example-owner/other")
-        monkeypatch.setenv("LSS_PRIVATE_ROOT", str(private if settings == "old" else tmp_path / "other"))
+        monkeypatch.setenv("LSS_GITHUB_REPOSITORY", repo.upper() if settings == "both" else repo)
+        monkeypatch.setenv("LSS_PRIVATE_ROOT", str(private))
 
     def runner(argv):
         assert argv[-1] == "repos/" + repo
@@ -924,6 +944,51 @@ def test_installer_plan_and_non_elevated_refusal(tmp_path):
     result = subprocess.run(command, capture_output=True, text=True, timeout=30)
     assert result.returncode != 0 and "Elevation required" in result.stderr
     assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows installer")
+@pytest.mark.parametrize("case", ["explicit-refused", "path-shim", "explicit-trusted", "missing-git"])
+def test_installer_plan_checks_tool_paths(tmp_path, case):
+    script = ROOT / "gates" / "install_gates.ps1"
+    target = tmp_path / "gate"
+    shell = ["pwsh", "-NoProfile", "-NonInteractive"]
+    command = [*shell, "-File", str(script), "-Target", str(target), "-WhatIf"]
+    env = os.environ.copy()
+    name = "gh"
+    path = tmp_path / "gh.exe"
+    if case in ("explicit-refused", "path-shim"):
+        path.touch()
+        if case == "path-shim":
+            env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+        else:
+            command += ["-Gh", str(path)]
+    elif case == "explicit-trusted":
+        path = Path(os.environ["SystemRoot"]) / "System32" / "where.exe"
+        command += ["-Gh", str(path)]
+    else:
+        name = "git"
+        path = tmp_path / "missing-git.exe"
+        command += ["-Git", str(path)]
+
+    result = subprocess.run(command, env=env, capture_output=True, encoding="utf-8", timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    assert result.returncode == 0, result.stderr
+    tool = json.loads(result.stdout)["tools"][name]
+    assert tool["path"] == str(path)
+    assert not target.exists()
+    if case == "explicit-trusted":
+        expected = subprocess.run([
+            *shell, "-Command",
+            "(Get-FileHash -LiteralPath (Join-Path $env:SystemRoot 'System32/where.exe') -Algorithm SHA256).Hash",
+        ], check=True, capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        assert "refused" not in tool
+        assert len(tool["sha256"]) == 64
+        assert tool["sha256"] == expected.stdout.strip().lower()
+    else:
+        assert "sha256" not in tool
+        assert tool["refused"]
+        if case in ("explicit-refused", "path-shim"):
+            assert "administrator" in tool["refused"]
 
 
 @pytest.mark.parametrize("arguments", [

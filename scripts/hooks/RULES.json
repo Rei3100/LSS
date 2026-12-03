@@ -2,7 +2,9 @@
   "schema_version": 1,
   "protected_roots": [
     "%LSS_PRIVATE_ROOT%/secrets",
+    "%DEVENV_PRIVATE_ROOT%/secrets",
     "%LSS_COOKIE_ROOT%",
+    "%DEVENV_COOKIE_ROOT%",
     "%APPDATA%/Mozilla/Firefox/Profiles",
     "%LOCALAPPDATA%/Google/Chrome/User Data",
     "%LOCALAPPDATA%/Microsoft/Edge/User Data",

@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+from gates import protected_env
+
 CONFIG = Path(".github") / "product-checks.json"
 
 
@@ -98,14 +101,14 @@ def main(argv=None) -> int:
     run_parser = commands.add_parser("run")
     run_parser.add_argument("--job", required=True)
     args = parser.parse_args(argv)
-    root = Path(os.environ.get("DEVENV_CI_REPO") or os.environ.get("LSS_CI_REPO") or ROOT)
     try:
+        root = Path(protected_env.get("CI_REPO", default=ROOT))
         if args.command == "list":
             for name, steps in load(root).items():
                 print(name, len(steps))
             return 0
         return run(args.job, root)
-    except (ConfigError, OSError, json.JSONDecodeError) as exc:
+    except (ConfigError, OSError, json.JSONDecodeError, protected_env.ConflictError) as exc:
         print(f"product checks: {exc}", file=sys.stderr)
         return 2
 
