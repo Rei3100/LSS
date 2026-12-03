@@ -10,7 +10,14 @@ Processes started by the environment receive both names.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping, MutableMapping
+from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gates import protected_env
+from gates.protected_env import ConflictError
 
 NEW_PREFIX = "DEVENV_"
 OLD_PREFIX = "LSS_"
@@ -27,6 +34,7 @@ NAMES = frozenset({
 PROTECTED = frozenset({
     "PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "TEST_MODE", "PROTECTED_STATE_ROOTS",
     "WORK_ROOT", "C_WORK_ROOT", "STORAGE_RESERVATION", "STORAGE_POLICY", "STORAGE_POLICY_JSON",
+    "DEPLOY_GATE_HOME",
     # These two decide which Windows Job or supervisor a local-AI worker trusts.
     "OWNED_PROCESS_JOB", "DEVMEM_RERANK_SUPERVISED",
 })
@@ -37,10 +45,6 @@ PATHS = frozenset({
 })
 
 
-class ConflictError(ValueError):
-    """Both names of a protected variable are set to different values."""
-
-
 def label(name: str) -> str:
     """The name to show in messages: the new name with the former one."""
     _check(name)
@@ -49,12 +53,11 @@ def label(name: str) -> str:
 
 def get(name: str, env: Mapping[str, str] | None = None, default: str | None = None) -> str | None:
     _check(name)
+    if name in protected_env.NAMES:
+        return protected_env.get(name, env, default)
     source = os.environ if env is None else env
     new = source.get(NEW_PREFIX + name)
     old = source.get(OLD_PREFIX + name)
-    if name == "DEPLOY_GATE_HOME":
-        # The installation override has always treated an empty value as unset.
-        return new or old or default
     if new is not None and old is not None and name in PROTECTED and _normal(name, new) != _normal(name, old):
         # The values are not shown: they may be private paths.
         raise ConflictError(f"{NEW_PREFIX}{name} and {OLD_PREFIX}{name} name different values; "

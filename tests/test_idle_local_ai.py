@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,6 +59,7 @@ def test_waits_for_idle_and_an_available_lease(queue, idle, busy, expected):
     assert events == []
     assert len(queue.jobs()) == 1
     assert not run.ledger.exists()
+    assert queue.records() == []
 
 
 def test_input_is_polled_within_one_second_and_requeues_same_trial(queue):
@@ -96,7 +98,13 @@ def test_input_is_polled_within_one_second_and_requeues_same_trial(queue):
     assert observed[0] - 0.2 <= 1
     assert events == ["acquire", "model started", "model stopped", "release"]
     assert queue.jobs() == [trial]
-    assert not run.ledger.exists() and not queue.patches.exists()
+    record, = queue.records()
+    assert record["trial"] == trial["trial"]
+    assert record["status"] == "FAIL" and record["reason"] == "owner returned"
+    assert record["patch"] == "partial output"
+    assert record["judge"] == {"exit_code": None, "stdout": "", "stderr": ""}
+    assert strata_ledger._rows(run.ledger)[0]["requeued"]
+    assert not queue.patches.exists()
     assert not list(queue.path.parent.glob("idle-ai-*"))
 
 
@@ -107,23 +115,37 @@ def test_input_during_the_check_also_discards_and_requeues(queue):
     initial = subject.InputReading(1, 305)
     current = initial
 
-    def check(work, chosen, checkpoint):
+    def check(work, chosen, checkpoint, result):
         nonlocal current
         assert events[-1] == "release"
+        result.stderr = "diagnostic before interruption"
         current = subject.InputReading(2, 0)
         checkpoint()
         pytest.fail("check continued after new input")
 
     run = runner(queue, events=events, read_input=lambda: current, model=draft, check=check)
     assert run.run_job(trial) == "requeued"
-    assert queue.jobs() == [trial] and not run.ledger.exists()
+    assert queue.jobs() == [trial]
+    record, = queue.records()
+    assert record["reason"] == "owner returned"
+    assert record["judge"]["stderr"] == "diagnostic before interruption"
     assert not queue.patches.exists()
+
+    resumed = runner(queue, events=[], model=draft, check=passing_check)
+    assert resumed.run_job(trial) == "PASS"
+    assert queue.jobs() == []
+    assert [record["status"] for record in queue.records()] == ["FAIL", "PASS"]
 
 
 def draft(work, checkpoint):
-    subject.json_write(work / "receipt.json", {"engine": "strata@1", "model": "fake@1", "tokens": 37})
+    subject.json_write(work / "receipt.json", {"engine": "strata@1", "model": "fake@1", "tokens": 37,
+                                              "prompt_bytes": 123, "raw_output": "{fake model response}"})
     (work / "candidate.patch").write_bytes(b"draft that the judge received")
     return 0
+
+
+def passing_check(work, chosen, checkpoint, result):
+    result.exit_code = 0
 
 
 def test_keeps_only_passing_patch_and_records_each_kind(queue, capsys):
@@ -137,10 +159,10 @@ def test_keeps_only_passing_patch_and_records_each_kind(queue, capsys):
             subject.json_write(work / "receipt.json", {"engine": "llama.cpp@1", "model": "fake@2", "tokens": 42})
         return 0
 
-    def check(work, chosen, checkpoint):
+    def check(work, chosen, checkpoint, result):
         assert events[-1] == "release"
         (work / "candidate.patch").write_text("untrusted judge output", encoding="utf-8")
-        return chosen["kind"] == "test-draft"
+        result.exit_code = 0 if chosen["kind"] == "test-draft" else 9
 
     run = runner(queue, events=events, model=model, check=check)
     assert [run.run_job(item) for item in (first, second, third)] == ["PASS", "FAIL", "PASS"]
@@ -157,14 +179,20 @@ def test_keeps_only_passing_patch_and_records_each_kind(queue, capsys):
     ]
     assert all(r["seconds"] >= 0 for r in rows)
     assert strata_ledger.verdict("test-draft", ledger=run.ledger)["finished"] == 0
+    records = queue.records()
+    assert [record["status"] for record in records] == ["PASS", "FAIL", "PASS"]
+    assert all(record["patch"] == "draft that the judge received" for record in records)
+    assert records[1]["prompt_bytes"] == 123
+    assert records[1]["raw_output"] == "{fake model response}"
+    assert records[1]["judge"]["exit_code"] == 9
 
     queue.add(job("additional-kind"))
     subject.report(queue, run.ledger)
     output = capsys.readouterr().out
     assert "draft that the judge received" not in output
     assert "untrusted judge output" not in output
-    assert "test-draft / llama.cpp@1: 1/1 passed (100.0%)" in output
-    assert "review / strata@1: 0/1 passed (0.0%)" in output
+    assert "test-draft / llama.cpp@1: 1 passed, 0 failed, latest failure: none" in output
+    assert "review / strata@1: 0 passed, 1 failed, latest failure: judge exited with code 9" in output
     untried = output.split("Untried kinds: ")[1].strip().split(", ")
     assert set(untried) == set(subject.KINDS) - {"test-draft", "review"} | {"additional-kind"}
 
@@ -177,6 +205,80 @@ def test_finished_ledger_row_recovers_pending_queue_entry(queue):
                               ledger=run.ledger)
     assert run.run_job(trial) == "recorded"
     assert not queue.jobs() and len(strata_ledger._rows(run.ledger)) == 1
+
+
+def test_detail_record_recovers_if_ledger_write_failed(queue, monkeypatch):
+    queue.add(job())
+    trial, = queue.jobs()
+    run = runner(queue, events=[], model=draft, check=passing_check)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("ledger write failed")
+
+    with monkeypatch.context() as context:
+        context.setattr(strata_ledger, "record_idle", unavailable)
+        with pytest.raises(OSError, match="ledger write failed"):
+            run.run_job(trial)
+    restarted = runner(queue, events=[], model=lambda *_: pytest.fail("saved trial ran twice"))
+    assert restarted.run_job(trial) == "recorded"
+    assert not queue.jobs()
+    assert len(queue.records()) == len(strata_ledger._rows(run.ledger)) == 1
+
+
+def test_records_keep_the_newest_200(queue):
+    for index in range(203):
+        queue.save_record({"index": index})
+    assert [record["index"] for record in queue.records()] == list(range(3, 203))
+
+
+@pytest.mark.parametrize(("exit_code", "expected"), [(2, "model error (worker exit code 2)"),
+                                                     (0, "no patch produced")])
+def test_model_failure_before_the_judge_is_recorded(queue, exit_code, expected):
+    queue.add(job())
+    run = runner(queue, events=[], model=lambda *_: exit_code,
+                 check=lambda *_: pytest.fail("no draft reached the judge"))
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == expected
+    assert (record["engine"], record["model"]) == ("strata", "test-model")
+    assert record["patch"] is None
+    assert queue.jobs() == []
+
+
+@pytest.mark.parametrize("stage", ["model", "judge"])
+def test_timeouts_are_recorded(queue, stage):
+    def timeout(*_):
+        raise subprocess.TimeoutExpired(["fake"], 1)
+
+    queue.add(job())
+    run = runner(queue, events=[], model=timeout if stage == "model" else draft,
+                 check=timeout if stage == "judge" else passing_check)
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == f"{stage} timeout"
+    assert (record["patch"] is not None) == (stage == "judge")
+    assert queue.jobs() == []
+
+
+def test_report_uses_latest_failure_even_after_a_pass(queue, capsys):
+    queue.add([job(), job()])
+    first, second = queue.jobs()
+    run = runner(queue, events=[], model=lambda *_: 2)
+    strata_ledger.record_idle("old", "test-draft", "strata", "test-model", "FAIL", 1, 1.0, 0,
+                              ledger=run.ledger)
+    assert run.run_job(first) == "FAIL"
+
+    def model(work, checkpoint):
+        draft(work, checkpoint)
+        subject.json_write(work / "receipt.json", {"model": "test-model", "engine": "strata"})
+        return 0
+
+    resumed = runner(queue, events=[], model=model, check=passing_check)
+    assert resumed.run_job(second) == "PASS"
+    subject.report(queue, run.ledger)
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "test-draft / strata: 1 passed, 2 failed, latest failure: model error (worker exit code 2)"
+    )
 
 
 def test_bundled_trials_seed_once_and_cover_all_kinds(tmp_path):
@@ -208,11 +310,71 @@ def test_schema_checks_compare_the_actual_trial_output(tmp_path):
         assert subject.schema_worker(work) == 1
 
 
+def test_worker_saves_bounded_raw_output_before_rejecting_it(queue, monkeypatch):
+    from scripts import local_llm, strata_process_job
+
+    raw_output = "xy" + "あ" * subject.RAW_OUTPUT_LIMIT
+    prompt_sizes = []
+
+    def complete(url, messages, schema, *, max_tokens, extra):
+        prompt_sizes.append(sum(len(message["content"].encode("utf-8")) for message in messages))
+        return SimpleNamespace(text=raw_output, raw={}, usage={"total_tokens": 42})
+
+    @contextmanager
+    def session(chosen):
+        yield "fake-engine@1", "fake-model@1", "unused", complete, {}
+
+    monkeypatch.setattr(subject, "model_session", session)
+    monkeypatch.setattr(subject, "require_gpu_allowed", lambda: None)
+    monkeypatch.setattr(subject.devenv_vars, "get", lambda name: "fake-job")
+    monkeypatch.setattr(strata_process_job, "job_members", lambda name: [os.getpid()])
+    monkeypatch.setattr(local_llm, "_lease_holder_is_ancestor", lambda: True)
+    queue.add(job())
+    run = runner(queue, events=[], model=lambda work, checkpoint: subject.model_worker(work))
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == "invalid model output (JSONDecodeError)"
+    assert (record["engine"], record["model"], record["tokens"]) == ("fake-engine@1", "fake-model@1", 42)
+    assert record["prompt_bytes"] == prompt_sizes[0]
+    assert record["raw_output_truncated"]
+    assert record["raw_output"] == "xy" + "あ" * ((subject.RAW_OUTPUT_LIMIT - 2) // 3)
+    assert record["patch"] is None
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects required")
 def test_owned_judge_process_runs_in_its_temporary_copy(tmp_path):
     code = "from pathlib import Path; Path('judge.txt').write_text('ran in the copy')"
     assert subject.run_owned([sys.executable, "-I", "-B", "-c", code], tmp_path, lambda: None, timeout=10) == 0
     assert (tmp_path / "judge.txt").read_text() == "ran in the copy"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects required")
+@pytest.mark.parametrize("timeout", [False, True])
+def test_judge_exit_code_and_both_output_tails_are_saved(queue, timeout):
+    trial = job()
+    code = (
+        "import sys\n"
+        "for i in range(240):\n"
+        "    print(f'out {i}')\n"
+        "    print(f'err {i}', file=sys.stderr)\n"
+    )
+    code += "import time; time.sleep(30)\n" if timeout else "sys.exit(7)\n"
+    trial["check"] = {"argv": ["{python}", "-I", "-B", "-u", "-c", code]}
+    if timeout:
+        trial["check_seconds"] = 2
+
+    def model(work, checkpoint):
+        (work / "copy").mkdir()
+        return draft(work, checkpoint)
+
+    queue.add(trial)
+    run = runner(queue, events=[], model=model, check=subject.check_command)
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == ("judge timeout" if timeout else "judge exited with code 7")
+    assert record["judge"]["exit_code"] == (1 if timeout else 7)
+    assert record["judge"]["stdout"].splitlines() == [f"out {i}" for i in range(40, 240)]
+    assert record["judge"]["stderr"].splitlines() == [f"err {i}" for i in range(40, 240)]
 
 
 def test_patch_applies_to_original_files_and_adds_new_files(tmp_path):
@@ -243,3 +405,24 @@ def test_rejects_paths_outside_the_temporary_copy(name):
     trial["outputs"] = [name]
     with pytest.raises(ValueError):
         subject.validate(trial)
+
+
+@pytest.mark.parametrize("name", ["CON", "PrN", "AUX", "nul"] + [
+    f"{prefix}{number}" for prefix in ("cOm", "LpT") for number in range(1, 10)
+])
+def test_path_list_rejects_windows_devices_in_any_component(name):
+    with pytest.raises(ValueError):
+        subject.path_list([name])
+    with pytest.raises(ValueError):
+        subject.path_list([f"scripts/{name}.tar.gz/file.py"])
+
+
+@pytest.mark.parametrize("name", ["scripts/NUL .txt", "scripts/name ", "scripts/name."])
+def test_path_list_rejects_devices_with_padded_stems_and_trailing_spaces_or_dots(name):
+    with pytest.raises(ValueError):
+        subject.path_list([name])
+
+
+def test_path_list_accepts_regular_names_similar_to_windows_devices():
+    names = ["scripts/console.py", "scripts/AUXiliary.py", "scripts/COM0.txt", "scripts/LPT10.txt", "scripts/.NUL"]
+    assert subject.path_list(names) == names

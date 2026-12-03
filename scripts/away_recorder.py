@@ -98,12 +98,16 @@ class PowerSetting(C.Structure):
 
 
 class ConsoleDisplay:
-    """Receive GUID_CONSOLE_DISPLAY_STATE including the initial notification."""
+    """Receive the initial display state and subsequent changes.
+
+    An end-session callback receives None for the query, True for confirmation
+    and False for cancellation.
+    """
 
     MESSAGE = 0x0218  # WM_POWERBROADCAST
     SETTING_CHANGE = 0x8013  # PBT_POWERSETTINGCHANGE
 
-    def __init__(self, resources, user32, kernel32):
+    def __init__(self, resources, user32, kernel32, on_end_session=None):
         self.state = UNKNOWN
         self.initial = True
         self.message = W.MSG()
@@ -117,6 +121,13 @@ class ConsoleDisplay:
 
         @procedure
         def receive(hwnd, message, wparam, lparam):
+            if on_end_session:
+                if message == 0x0011:  # WM_QUERYENDSESSION
+                    on_end_session(None)
+                    return 1
+                if message == 0x0016:  # WM_ENDSESSION confirms or cancels the query.
+                    on_end_session(bool(wparam))
+                    return 0
             if message == self.MESSAGE and wparam == self.SETTING_CHANGE and lparam:
                 notification = C.cast(lparam, C.POINTER(PowerSetting)).contents
                 if bytes(notification.setting) == bytes(CONSOLE_DISPLAY) and notification.length == 4:
@@ -132,7 +143,7 @@ class ConsoleDisplay:
 
         self.receive = receive  # Keep the callback alive through DestroyWindow.
         instance = api(kernel32, "GetModuleHandleW", W.HMODULE, W.LPCWSTR)(None)
-        name = "AwayRecorderDisplayNotification"
+        name = "QuietSleepNotification" if on_end_session else "AwayRecorderDisplayNotification"
         register = api(user32, "RegisterClassW", W.ATOM, C.POINTER(WindowClass))
         unregister = api(user32, "UnregisterClassW", W.BOOL, W.LPCWSTR, W.HINSTANCE)
         if not register(C.byref(WindowClass(procedure=receive, instance=instance, name=name))):
@@ -141,7 +152,9 @@ class ConsoleDisplay:
         create = api(user32, "CreateWindowExW", W.HWND, W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
                      C.c_int, C.c_int, C.c_int, C.c_int, W.HWND, W.HMENU, W.HINSTANCE, C.c_void_p)
         destroy = api(user32, "DestroyWindow", W.BOOL, W.HWND)
-        self.hwnd = create(0, name, None, 0, 0, 0, 0, 0, W.HWND(-3), None, instance, None)
+        # Only a top-level window receives end-session broadcasts. It stays hidden.
+        parent = None if on_end_session else W.HWND(-3)
+        self.hwnd = create(0, name, None, 0, 0, 0, 0, 0, parent, None, instance, None)
         if not self.hwnd:
             raise OSError("CreateWindowExW failed")
         resources.callback(destroy, self.hwnd)
@@ -149,9 +162,12 @@ class ConsoleDisplay:
                              W.HANDLE, C.POINTER(Guid), W.DWORD)
         unregister_power = api(user32, "UnregisterPowerSettingNotification", W.BOOL, W.HANDLE)
         notify = register_power(self.hwnd, C.byref(CONSOLE_DISPLAY), 0)
-        if not notify:
+        if notify:
+            resources.callback(unregister_power, notify)
+        elif not on_end_session:
             raise OSError("RegisterPowerSettingNotification failed")
-        resources.callback(unregister_power, notify)
+        else:
+            self.initial = False
 
     def pump(self):
         while self.peek(C.byref(self.message), self.hwnd, 0, 0, 1):  # PM_REMOVE
@@ -325,14 +341,17 @@ class NvidiaGpu:
 
 
 class WindowsSignals:
-    def __init__(self, resources):
+    def __init__(self, resources, *, on_end_session=None, gpu=True):
         self.session_resources = resources.enter_context(ExitStack())
+        # Session notifications can arrive while this session is off the console.
+        self.display_resources = resources if on_end_session else self.session_resources
+        self.on_end_session = on_end_session
         self.display = self.audio = self.gpu = UNKNOWN
         self.session = self.input = self.console_session = UNKNOWN
         self.interactive = False
         if os.name != "nt":
             return
-        smi = shutil.which("nvidia-smi")
+        smi = shutil.which("nvidia-smi") if gpu else None
         if smi:
             self.gpu = self.open(NvidiaGpu, resources, smi)
         available(self.bind_session)
@@ -365,16 +384,26 @@ class WindowsSignals:
                   and self.session not in (0, UNKNOWN))
         if self.interactive and not active:
             self.session_resources.close()
-            self.display = self.audio = UNKNOWN
-        if active and self.display == UNKNOWN:
-            self.display = self.open(ConsoleDisplay, self.session_resources, self.user, self.kernel)
+            self.audio = UNKNOWN
+            if not self.on_end_session:
+                self.display = UNKNOWN
+        if self.display == UNKNOWN and (active or (self.on_end_session and self.session not in (0, UNKNOWN))):
+            self.display = self.open(ConsoleDisplay, self.display_resources, self.user, self.kernel,
+                                     self.on_end_session)
+            if self.on_end_session and self.display == UNKNOWN:
+                raise OSError("Cannot receive Windows session-end notifications")
         if active and self.audio == UNKNOWN:
             self.audio = self.open(CoreAudio, self.session_resources)
         self.interactive = active
 
     def sample(self):
         self.check_session()
-        display_off = available(self.display.read) if self.display != UNKNOWN else UNKNOWN
+        display_off = UNKNOWN
+        if self.display != UNKNOWN:
+            if self.interactive:
+                display_off = available(self.display.read)
+            else:
+                available(self.display.pump)
         reading = available(self.input) if self.interactive and self.input != UNKNOWN else UNKNOWN
         at = datetime.now(timezone.utc)
         return Sample(at, reading, display_off,
