@@ -1151,7 +1151,9 @@
     "apps/desktop/src/TesterTools.tsx",
     "apps/desktop/src/testerTools.test.ts",
     "scripts/storage_sweep.py",
+    "scripts/worktree_path_usage.py",
     "tests/test_tester_storage.py",
+    "tests/test_storage_sweep_retire.py",
     "tests/gates/test_deploy_gated.py"
   ],
   "approved_paths": {

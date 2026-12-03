@@ -40,7 +40,7 @@ def real_directory(path):
     return True
 
 
-def measure(path):
+def measure(path, *, allow_root_gitfile=False):
     info = path.lstat()
     has_git = path.name.casefold() == ".git"
     if linked(info):
@@ -53,7 +53,8 @@ def measure(path):
         size += count
         newest = max(newest, modified)
         has_link |= child_link
-        has_git |= child_git
+        if child_git and not (allow_root_gitfile and child == path / ".git" and not child_link and child.is_file()):
+            has_git = True
     return size, newest, has_link, has_git
 
 
@@ -130,6 +131,15 @@ def running_processes():
     ):
         raise ValueError("Unexpected process list")
     return rows
+
+
+def worktree_paths_in_use(path, *, env):
+    probe = Path(__file__).with_name("worktree_path_usage.py").resolve()
+    result = retirement_command([sys.executable, "-I", str(probe), str(path)], env=env)
+    state = result.stdout.strip()
+    if state not in (b"clear", b"in_use"):
+        raise ValueError("Unexpected worktree path usage result")
+    return state == b"in_use"
 
 
 def worktree_registration(path, listing):
@@ -216,11 +226,13 @@ def retire_worktree(path, *, repo, github=False, check=False):
         return kept("ignored_content", items=items)
 
     try:
-        size, _, has_link, _ = measure(path)
+        size, _, has_link, has_git = measure(path, allow_root_gitfile=True)
     except (OSError, RecursionError):
         return kept("contains_link", detail="link_check_unavailable")
     if has_link:
         return kept("contains_link")
+    if has_git:
+        return kept("contains_nested_git")
 
     try:
         processes = running_processes()
@@ -234,6 +246,11 @@ def retire_worktree(path, *, repo, github=False, check=False):
             references.append(process["CommandLine"])
         if any(value and target in os.path.normcase(value).casefold() for value in references):
             return kept("in_use")
+    try:
+        if worktree_paths_in_use(path, env=env):
+            return kept("in_use")
+    except errors:
+        return kept("process_paths_unavailable")
 
     if check:
         return {"path": str(path), "status": "would_remove", "bytes": size}

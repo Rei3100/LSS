@@ -297,6 +297,7 @@ def retirement_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setattr(storage_sweep, "running_processes", list)
+    monkeypatch.setattr(storage_sweep, "worktree_paths_in_use", lambda path, *, env: False)
 
     command = storage_sweep.retirement_command
 
