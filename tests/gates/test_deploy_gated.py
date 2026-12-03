@@ -198,6 +198,24 @@ def next_candidate(candidate, tmp_path, name):
     return (repo, root, deployed, commands), identity
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process image lookup")
+def test_running_executables_uses_windows_process_images(monkeypatch, tmp_path):
+    def unexpected_subprocess(*args, **kwargs):
+        pytest.fail("Process image lookup must not start a subprocess")
+
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setattr(gate.subprocess, "Popen", unexpected_subprocess)
+    monkeypatch.setattr(gate.subprocess, "run", unexpected_subprocess)
+    monkeypatch.setattr(gate.subprocess, "check_output", unexpected_subprocess)
+
+    # A virtual environment's Python launcher runs the base interpreter.
+    expected = Path(sys._base_executable).resolve()
+    images = gate.running_executables(os.getpid())
+    assert [path.resolve() for path in images] == [expected]
+    assert images[0] in gate.running_executables()
+    assert gate.running_executables(0) == []
+
+
 def test_launch_does_not_read_models(candidate, monkeypatch):
     assert run(candidate) == 0
     original = Path.open
@@ -650,6 +668,73 @@ def test_commit_outside_recorded_main_blocks(candidate, monkeypatch, capsys):
         freeze.freeze(repo, root, COMMIT, WORKER, None)
 
 
+@pytest.mark.parametrize("rollback", [None, "1" * 64])
+def test_freeze_checks_first_deployment(candidate, rollback):
+    repo, root, deployed, _ = candidate
+    manifest_path = root / gate.MANIFEST
+    manifest_path.unlink()
+    if rollback is None:
+        freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+        assert gate.load(manifest_path)["rollback_version"] is None
+    else:
+        with pytest.raises(ValueError, match="First deployment: omit --rollback"):
+            freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+        assert not manifest_path.exists()
+
+
+def test_freeze_checks_update_without_writing_to_deployment(candidate, tmp_path):
+    assert run(candidate) == 0
+    repo, source, deployed, _ = candidate
+    identity = gate.current(deployed)
+    root = tmp_path / "next candidate"
+    shutil.copytree(source, root, ignore=shutil.ignore_patterns(gate.MANIFEST, gate.RECEIPT))
+    (root / "audio-next.exe").write_bytes(b"next executable")
+    manifest_path = root / gate.MANIFEST
+
+    before = {path: path.stat().st_mtime_ns for path in deployed.rglob("*")}
+    for rollback in (None, "1" * 64):
+        with pytest.raises(ValueError, match=f"Update: pass --rollback {identity}"):
+            freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+        assert not manifest_path.exists()
+    freeze.freeze(repo, root, COMMIT, WORKER, identity, deploy_root=deployed)
+    assert gate.load(manifest_path)["rollback_version"] == identity
+    assert {path: path.stat().st_mtime_ns for path in deployed.rglob("*")} == before
+
+
+@pytest.mark.parametrize("identity", [COMMIT[:7], "2" * 64])
+@pytest.mark.parametrize("rollback", [None, "2" * 64])
+def test_freeze_rejects_current_without_bundle(candidate, identity, rollback):
+    repo, root, deployed, _ = candidate
+    manifest_path = root / gate.MANIFEST
+    manifest_path.unlink()
+    (deployed / "current.txt").write_text(identity, encoding="utf-8")
+    release = deployed / "releases" / identity
+    release.mkdir(parents=True)
+    (release / "audio-next.exe").write_bytes(b"synthetic application")
+    with pytest.raises(ValueError, match="fresh deployment root"):
+        freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+    assert not manifest_path.exists()
+
+
+def test_freeze_rejects_hardlinked_current(candidate, tmp_path):
+    repo, root, deployed, _ = candidate
+    external = tmp_path / "external-current.txt"
+    external.write_text("1" * 64, encoding="utf-8")
+    (deployed / "current.txt").hardlink_to(external)
+    with pytest.raises(ValueError, match="Expected regular independent file: .*current\\.txt"):
+        freeze.freeze(repo, root, COMMIT, WORKER, None, deploy_root=deployed)
+
+
+@pytest.mark.parametrize("action", [("--record-acceptance",), ("--prepare-acceptance", "copy")])
+def test_freeze_deploy_root_is_only_for_freezing(monkeypatch, tmp_path, capsys, action):
+    monkeypatch.setattr(sys, "argv", ["freeze_candidate.py", "--candidate", str(tmp_path),
+                                     *action, "--deploy-root", str(tmp_path)])
+    with pytest.raises(SystemExit) as error:
+        freeze.main()
+    assert error.value.code == 2
+    assert "Supply freeze identities or one acceptance action" in capsys.readouterr().err
+
+
 def test_freeze_uses_source_commit_layout(candidate, tmp_path, monkeypatch):
     repo, root, _, commands = candidate
     checkout_layout = Path(gate.__file__).with_name("deploy-layout.json")
@@ -820,17 +905,226 @@ def test_unrecorded_acceptance_cannot_deploy(candidate, capsys):
     assert "Acceptance receipt differs" in json.loads(capsys.readouterr().out)["reason"]
 
 
-def test_prepare_acceptance_uses_the_same_bundle_layout(candidate, tmp_path, capsys):
-    repo, root, _, _ = candidate
+@pytest.fixture
+def pending_acceptance(candidate):
+    _, root, _, _ = candidate
     manifest = gate.load(root / gate.MANIFEST)
     manifest["acceptance"] = {"path": gate.RECEIPT, "result": "PENDING"}
     write_json(root / gate.MANIFEST, manifest)
+    return gate.bundle_id(manifest)
+
+
+@pytest.fixture
+def acceptance_copy(candidate, pending_acceptance, tmp_path, monkeypatch):
+    repo, root, _, _ = candidate
     destination = tmp_path / "acceptance"
     destination.mkdir()
     freeze.prepare_acceptance(repo, root, destination)
-    exe = gate.verify_release(destination, gate.bundle_id(manifest))
+    monkeypatch.setattr(gate, "running_executables", lambda: [])
+    return destination
+
+
+def discard(candidate, copy, *arguments):
+    repo, root, _, _ = candidate
+    freeze.main(["--repo", str(repo), "--candidate", str(root),
+                 "--discard-acceptance-copy", str(copy), *arguments])
+
+
+def copy_contents(path):
+    return {entry.relative_to(path): None if entry.is_dir() else entry.read_bytes()
+            for entry in path.rglob("*")}
+
+
+def test_prepare_acceptance_uses_the_same_bundle_layout(candidate, pending_acceptance, acceptance_copy, capsys):
+    _, root, _, _ = candidate
+    marker = gate.load(acceptance_copy / freeze.STORAGE_OWNER)
+    assert marker.pop("created_at").endswith("+00:00")
+    assert marker == {"schema": 1, "kind": "regenerable", "owner": "freeze_candidate",
+                      "purpose": "acceptance_copy", "bundle_id": pending_acceptance, "candidate": str(root)}
+    exe = gate.verify_release(acceptance_copy, pending_acceptance)
     assert capsys.readouterr().out.strip() == str(exe)
     assert not (exe.parent / gate.RECEIPT).exists()
+
+
+def test_prepare_acceptance_rejects_nonempty_copy(candidate, pending_acceptance, tmp_path):
+    repo, root, _, _ = candidate
+    destination = tmp_path / "acceptance"
+    destination.mkdir()
+    (destination / "existing").write_bytes(b"keep")
+    before = copy_contents(destination)
+    with pytest.raises(ValueError, match="empty directory"):
+        freeze.prepare_acceptance(repo, root, destination)
+    assert copy_contents(destination) == before
+
+
+def test_record_acceptance_then_discards_copy(candidate, pending_acceptance, acceptance_copy, capsys):
+    _, root, _, _ = candidate
+    receipt = (root / gate.RECEIPT).read_bytes()
+    size = sum(len(data) for data in copy_contents(acceptance_copy).values() if data is not None)
+    capsys.readouterr()
+    discard(candidate, acceptance_copy, "--record-acceptance")
+    recorded, discarded = (json.loads(line) for line in capsys.readouterr().out.splitlines())
+    assert recorded["acceptance_sha256"] == hashlib.sha256(receipt).hexdigest()
+    assert discarded == {"discarded": str(acceptance_copy), "bundle_id": pending_acceptance, "bytes": size}
+    assert not acceptance_copy.exists()
+    assert gate.load(root / gate.MANIFEST)["acceptance"]["result"] == "PASS"
+    assert (root / gate.RECEIPT).read_bytes() == receipt
+
+
+def test_record_acceptance_failure_leaves_copy(candidate, acceptance_copy, capsys):
+    _, root, _, _ = candidate
+    receipt = gate.load(root / gate.RECEIPT)
+    receipt["bundle_id"] = "0" * 64
+    write_json(root / gate.RECEIPT, receipt)
+    manifest = (root / gate.MANIFEST).read_bytes()
+    before = copy_contents(acceptance_copy)
+    with pytest.raises(SystemExit) as error:
+        discard(candidate, acceptance_copy, "--record-acceptance")
+    assert error.value.code == 1
+    assert "Acceptance bundle differs" in capsys.readouterr().err
+    assert copy_contents(acceptance_copy) == before
+    assert (root / gate.MANIFEST).read_bytes() == manifest
+
+
+def test_interrupted_discard_keeps_marker_and_can_be_retried(candidate, pending_acceptance, acceptance_copy,
+                                                             monkeypatch):
+    removed = freeze.shutil.rmtree
+
+    def locked(path, *args, **kwargs):
+        # Remove part of the copy first, as a real removal does before it reaches a locked file.
+        next(file for file in Path(path).rglob("*") if file.is_file()).unlink()
+        raise PermissionError("locked by another process")
+
+    monkeypatch.setattr(freeze.shutil, "rmtree", locked)
+    with pytest.raises(SystemExit):
+        discard(candidate, acceptance_copy)
+    assert (acceptance_copy / freeze.STORAGE_OWNER).is_file()
+    monkeypatch.setattr(freeze.shutil, "rmtree", removed)
+    discard(candidate, acceptance_copy)
+    assert not acceptance_copy.exists()
+
+
+def test_discard_pending_copy_keeps_failed_acceptance_evidence(candidate, acceptance_copy, tmp_path):
+    _, root, _, _ = candidate
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    result = evidence / "result.json"
+    failure = b'{"complete": true, "exitCode": 1}'
+    result.write_bytes(failure)
+    manifest = (root / gate.MANIFEST).read_bytes()
+    discard(candidate, acceptance_copy)
+    assert not acceptance_copy.exists()
+    assert (root / gate.MANIFEST).read_bytes() == manifest
+    assert result.read_bytes() == failure
+
+
+@pytest.mark.parametrize("create_releases", [False, True])
+def test_discard_copy_after_preparation_failure(candidate, pending_acceptance, tmp_path, monkeypatch,
+                                               create_releases):
+    repo, root, _, _ = candidate
+    destination = tmp_path / "acceptance"
+    destination.mkdir()
+    mkdir = Path.mkdir
+
+    def fail_mkdir(path, *args, **kwargs):
+        if path == destination / "releases" / pending_acceptance or (
+                not create_releases and path == destination / "releases"):
+            raise OSError("copy interrupted")
+        mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    with pytest.raises(OSError, match="copy interrupted"):
+        freeze.prepare_acceptance(repo, root, destination)
+    assert (destination / freeze.STORAGE_OWNER).is_file()
+    assert (destination / "releases").exists() == create_releases
+    monkeypatch.setattr(gate, "running_executables", lambda: [])
+    discard(candidate, destination)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ("missing marker", ".storage-owner.json"),
+    ("wrong bundle", "ownership does not match"),
+    ("wrong candidate", "ownership does not match"),
+    ("extra file", "Unexpected entries"),
+    ("extra release", "Unexpected release"),
+    ("running executable", "executable is running"),
+    ("process list unavailable", "cannot list processes"),
+])
+def test_discard_refuses_unverified_copy(candidate, pending_acceptance, acceptance_copy, monkeypatch,
+                                         capsys, change, message):
+    marker = acceptance_copy / freeze.STORAGE_OWNER
+    if change == "missing marker":
+        marker.unlink()
+    elif change in {"wrong bundle", "wrong candidate"}:
+        owner = gate.load(marker)
+        key = "bundle_id" if change == "wrong bundle" else "candidate"
+        owner[key] = "different"
+        write_json(marker, owner)
+    elif change == "extra file":
+        (acceptance_copy / "result.json").write_bytes(b"unrelated evidence")
+    elif change == "extra release":
+        (acceptance_copy / "releases" / ("0" * 64)).mkdir()
+    elif change == "running executable":
+        exe = acceptance_copy / "releases" / pending_acceptance / LAYOUT["executable"]
+        if os.name == "nt":
+            exe = Path("\\\\?\\" + str(exe))
+        monkeypatch.setattr(gate, "running_executables", lambda: [exe])
+    else:
+        def fail():
+            raise OSError("cannot list processes")
+
+        monkeypatch.setattr(gate, "running_executables", fail)
+
+    before = copy_contents(acceptance_copy)
+    with pytest.raises(SystemExit) as error:
+        discard(candidate, acceptance_copy)
+    assert error.value.code == 1
+    assert message in capsys.readouterr().err
+    assert acceptance_copy.is_dir()
+    assert copy_contents(acceptance_copy) == before
+
+
+def test_discard_refuses_link_inside_copy(candidate, pending_acceptance, acceptance_copy, tmp_path, capsys):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "keep"
+    sentinel.write_bytes(b"outside acceptance copy")
+    release = acceptance_copy / "releases" / pending_acceptance
+    link = release / "link"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        os.symlink(outside, link, target_is_directory=True)
+    with pytest.raises(SystemExit) as error:
+        discard(candidate, acceptance_copy)
+    assert error.value.code == 1
+    assert "reparse point" in capsys.readouterr().err
+    assert os.path.lexists(link)
+    assert (release / LAYOUT["executable"]).is_file()
+    assert sentinel.read_bytes() == b"outside acceptance copy"
+
+
+def test_discard_refuses_checkout_and_candidate_paths(candidate, tmp_path, capsys):
+    repo, root, _, _ = candidate
+    for parent in (repo, root):
+        child = parent / "child"
+        child.mkdir()
+        for path in (parent, child, tmp_path):
+            with pytest.raises(SystemExit) as error:
+                discard(candidate, path)
+            assert error.value.code == 1
+            assert "separate from the frozen candidate and checkout" in capsys.readouterr().err
+            assert child.is_dir()
+
+
+@pytest.mark.parametrize("arguments", [["--commit", COMMIT], ["--prepare-acceptance", "unused"]])
+def test_discard_refuses_incompatible_actions(candidate, acceptance_copy, arguments):
+    with pytest.raises(SystemExit) as error:
+        discard(candidate, acceptance_copy, *arguments)
+    assert error.value.code == 2
+    assert acceptance_copy.is_dir()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows deployment entry point")

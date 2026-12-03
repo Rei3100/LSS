@@ -617,17 +617,48 @@ def running_executables(pid=None):
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
         return paths
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    processes = "Get-Process" if pid is None else f"Get-Process -Id {pid:d} -ErrorAction SilentlyContinue"
-    output = subprocess.check_output(
-        [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-         "$ErrorActionPreference = 'Stop'; "
-         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
-         "ConvertTo-Json -Compress -InputObject @("
-         f"{processes} | ForEach-Object {{ if ($_.Path) {{ $_.Path }} }})"],
-        creationflags=subprocess.CREATE_NO_WINDOW, encoding="utf-8", timeout=30,
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, wintypes.LPDWORD,
     )
-    return [Path(path) for path in json.loads(output)]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    pids = [pid]
+    if pid is None:
+        kernel32.K32EnumProcesses.argtypes = (wintypes.LPDWORD, wintypes.DWORD, wintypes.LPDWORD)
+        kernel32.K32EnumProcesses.restype = wintypes.BOOL
+        capacity = 4096
+        byte_count = wintypes.DWORD()
+        while True:
+            ids = (wintypes.DWORD * capacity)()
+            if not kernel32.K32EnumProcesses(ids, ctypes.sizeof(ids), ctypes.byref(byte_count)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if byte_count.value < ctypes.sizeof(ids):
+                pids = ids[:byte_count.value // ctypes.sizeof(wintypes.DWORD)]
+                break
+            capacity *= 2
+
+    paths = []
+    buffer = ctypes.create_unicode_buffer(32768)
+    for process_id in pids:
+        handle = kernel32.OpenProcess(0x1000, False, process_id)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            continue
+        try:
+            length = wintypes.DWORD(len(buffer))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(length)):
+                paths.append(Path(buffer[:length.value]))
+        finally:
+            kernel32.CloseHandle(handle)
+    return paths
 
 
 def launch_verified(exe, diagnostic):
