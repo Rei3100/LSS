@@ -39,20 +39,21 @@ A passing draft stays in the working tree, unstaged. Read the diff before keepin
 
 ### When the Coder does not fit in memory
 
-The Coder needs about 16 GB of free RAM and commit at admission. When the machine has less (a product run, a browser and the desktop together), use the light model instead of writing the draft yourself: add `--local-model ornith-1.0-9b` to the same `strata_task.py` command with `--out` under `.cache/local-ai` (no `hidden_run`/`--protect` needed; `local_llm.py` serves it with llama-server behind the GPU lease, about 6 GB RAM and 10 GB VRAM). Its rows are counted as `<kind>@<model>` (`strata_ledger.py gate test@ornith-1.0-9b`), so it never opens or closes the Coder's kinds. Measured 2026-12-02: two test tasks, 1 passed on the first attempt (load 6 s, 5 s draft); the other failed because the test file's own helpers were not in `context_files`. Always list the target test file in `context_files` when the test should reuse its helpers.
+The Coder needs about 16 GB of free RAM and commit at admission. When the machine has less (a product run, a browser and the desktop together), use the light model instead of writing the draft yourself: add `--local-model ornith-1.0-9b` to the same `strata_task.py` command with `--out` under `.cache/local-ai` (no `hidden_run`/`--protect` needed; `local_llm.py` serves it with llama-server behind the GPU lease). The registry records 5.5 GB each for Ornith's RAM working set and VRAM usage; starting it requires 9.6 GB of available RAM and the configured commit headroom. Its rows are counted as `<kind>@<model>` (`strata_ledger.py gate test@ornith-1.0-9b`), so it never opens or closes the Coder's kinds. Measured 2026-12-02 with the earlier light model Qwen 3.5 9B: two test tasks, 1 passed on the first attempt (load 6 s, 5 s draft); the other failed because the test file's own helpers were not in `context_files`. Always list the target test file in `context_files` when the test should reuse its helpers.
 
 ### Trials while the owner is away
 
 Use `scripts/idle_local_ai.py` to try every kind of development job that has a machine check, including multi-file changes, review, and product evaluation. The on-demand ledger gate does not limit which idle trials can run. Review only patches whose checks passed. Use `--report` to find untried kinds and re-add representative jobs when the engine or model changes.
 
-Allocation from the idle trials (rounds 1 to 4, 2026-12-03/04, with judges corrected in #151, #153, #155, #156 and the symptom-only fault trial of #157; `--report` has the counts):
+Allocation from the idle trials (rounds 1 to 4, all on 2026-12-04 JST, with judge diagnostics added in #151 and trial prompts or checks revised in #153, #155 and #156, plus the symptom-only fault trial of #157; `--report` has the counts):
 
 | Job kind | First choice | When the Coder does not fit in memory |
 |---|---|---|
-| function, test, multi-file change, finding a fault from symptoms | Strata Coder (passed every kind in round 4) | Ornith 9B for single functions and tests; write multi-file changes and fault finding yourself |
-| review, product evaluation, summary, documentation draft | Strata general | Ornith 9B (passed review, evaluation, summary and documentation in round 4); GPT-OSS 20B for review |
+| function drafts, test drafts, multi-file changes, finding a fault from symptoms | Strata Coder (function drafts 3/3 over all rounds; passed the round-4 test draft, multi-file change and fault trial) | Ornith 9B for short test drafts; do the other jobs yourself |
+| review, summary, documentation draft | Strata general | Ornith 9B (passed review and summary in round 4, documentation 3/3 in earlier rounds); GPT-OSS 20B for review |
+| product evaluation | Strata Coder (Strata general returned malformed JSON on the revised trial) | Ornith 9B or GPT-OSS 20B (both passed the revised trial) |
 
-Qwen 3.5 9B is no longer the light fallback: in round 4 it stopped at the token limit on the test draft and returned wrong or malformed JSON on review, evaluation and the fault trial, where Ornith 9B passed review and evaluation. On long outputs the 9B and 20B models often return malformed JSON or stop at the token limit, so give them short outputs.
+Qwen 3.5 9B is no longer the light fallback: in round 4 its test draft stopped at the output limit, its review and evaluation failed the schema check, and its fault-trial answer was malformed JSON. In the symptom-only fault trial, Ornith hit the output limit, while Qwen and GPT-OSS returned malformed JSON. Keep requested outputs short where the task permits.
 
 ## After a failure
 
