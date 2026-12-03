@@ -163,7 +163,7 @@ values. Runtime hook injection, ACLs, trust, real sandbox enforcement, state gua
 behavior and GitHub administrative facts remain `UNKNOWN` pending their own checks.
 
 By default the installer writes `gates-manifest.json` in `C:\ProgramData\DevEnv\gates`
-(`LSS_DEPLOY_GATE_HOME` overrides it for a test installation) with
+(`DEVENV_DEPLOY_GATE_HOME` overrides it for a test installation) with
 `schema_version: 2` and a `files` array of `path`, `source_blob` and `sha256`.
 Every listed file is checked against its installed hash and
 `origin/main:gates/<path>` when available. For each `.cmd` entry point,

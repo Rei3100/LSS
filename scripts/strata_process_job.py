@@ -185,15 +185,20 @@ class OwnedProcessJob:
             finally:
                 self._k.CloseHandle(handle)
 
+    def terminate(self):
+        self._require_open()
+        if not self._k.TerminateJobObject(self._handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+
     def close(self):
         if self._handle:
-            handle, self._handle = self._handle, None
-            # Explicit termination also handles inherited handles for owned subprocess jobs.
-            terminated = not self._kill_on_close or self._k.TerminateJobObject(handle, 1)
-            error = ctypes.get_last_error() if not terminated else 0
-            self._k.CloseHandle(handle)
-            if error:
-                raise ctypes.WinError(error)
+            try:
+                # Explicit termination also handles inherited handles for owned subprocess jobs.
+                if self._kill_on_close:
+                    self.terminate()
+            finally:
+                handle, self._handle = self._handle, None
+                self._k.CloseHandle(handle)
 
 
 def _start_job_watcher(name, timeout):

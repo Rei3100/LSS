@@ -41,6 +41,10 @@ A passing draft stays in the working tree, unstaged. Read the diff before keepin
 
 The Coder needs about 16 GB of free RAM and commit at admission. When the machine has less (a product run, a browser and the desktop together), use the light model instead of writing the draft yourself: add `--local-model qwen3.5-9b-q4` to the same `strata_task.py` command with `--out` under `.cache/local-ai` (no `hidden_run`/`--protect` needed; `local_llm.py` serves it with llama-server behind the GPU lease, about 6 GB RAM and 10 GB VRAM). Its rows are counted as `<kind>@qwen3.5-9b-q4` (`strata_ledger.py gate test@qwen3.5-9b-q4`), so it never opens or closes the Coder's kinds. Measured 2026-12-02: two test tasks, 1 passed on the first attempt (load 6 s, 5 s draft); the other failed because the test file's own helpers were not in `context_files`. Always list the target test file in `context_files` when the test should reuse its helpers.
 
+### Trials while the owner is away
+
+Use `scripts/idle_local_ai.py` to try every kind of development job that has a machine check, including multi-file changes, review, and product evaluation. The on-demand ledger gate does not limit which idle trials can run. Review only patches whose checks passed. Use `--report` to find untried kinds and re-add representative jobs when the engine or model changes.
+
 ## After a failure
 
 Do the job yourself once. Do not re-spec and retry more than once. Three failures of a kind inside its window close it; `python scripts/strata_ledger.py reopen <kind> "<what changed: engine, model, prompt, task shape>"` starts a new window only with a recorded change.

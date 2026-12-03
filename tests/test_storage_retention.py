@@ -61,7 +61,7 @@ def test_archive_uses_product_owner_lock_and_keeps_audio(tmp_path, monkeypatch):
     assert (base / 'run/artifacts/song.flac').read_bytes() == b'kept-audio'
 
 
-def test_validation_reclaims_only_old_classified_outputs(tmp_path, monkeypatch):
+def test_validation_reclaims_only_old_classified_outputs(tmp_path, monkeypatch, unconfigured_dev_state):
     p = policy(tmp_path)
     base = tmp_path / '.state/validation/case'
     base.mkdir(parents=True)
@@ -96,7 +96,7 @@ def test_broken_junction_is_not_entered_by_validation_scan(tmp_path):
     assert list(disk.local_files(root)) == [root / 'report.json']
 
 
-def test_unreadable_dependency_index_never_authorizes_gc(tmp_path, monkeypatch):
+def test_unreadable_dependency_index_never_authorizes_gc(tmp_path, monkeypatch, unconfigured_dev_state):
     monkeypatch.setattr(disk, 'ROOT', tmp_path)
     monkeypatch.setattr(disk, 'validation_media_candidates', lambda: ([], ['denied plan.json']))
     with pytest.raises(OSError, match='dependencies'):

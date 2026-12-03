@@ -1187,8 +1187,14 @@ raise SystemExit(gate.main())
     shell = shutil.which("powershell")
     script = ROOT / "scripts/deploy_local.ps1"
 
-    def invoke(*arguments, fault="", expected="PASS"):
-        env = dict(os.environ, LSS_DEPLOY_GATE_HOME=str(home), TEST_FAULT=fault)
+    def invoke(*arguments, fault="", expected="PASS", settings="old"):
+        env = dict(os.environ, TEST_FAULT=fault)
+        env.pop("DEVENV_DEPLOY_GATE_HOME", None)
+        env.pop("LSS_DEPLOY_GATE_HOME", None)
+        if settings in ("new", "both"):
+            env["DEVENV_DEPLOY_GATE_HOME"] = str(home)
+        if settings in ("old", "both"):
+            env["LSS_DEPLOY_GATE_HOME"] = str(home if settings == "old" else private / "other")
         result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                                  "-File", str(script), *arguments],
                                 env=env, capture_output=True, timeout=30,
@@ -1240,12 +1246,12 @@ raise SystemExit(gate.main())
     assert gate.bundle_id(frozen) == second_id
     assert install(second)["bundle_id"] == second_id
     assert gate.current(deployed) == second_id
-    assert invoke("-Launch", "-CheckOnly")["bundle_id"] == second_id
+    assert invoke("-Launch", "-CheckOnly", settings="new")["bundle_id"] == second_id
 
     rollback = invoke("-Rollback", first_id)
     assert rollback["result"] == "PASS"
     assert gate.current(deployed) == first_id
-    assert invoke("-Launch", "-Diagnostic", "-CheckOnly")["bundle_id"] == first_id
+    assert invoke("-Launch", "-Diagnostic", "-CheckOnly", settings="both")["bundle_id"] == first_id
     assert release_hashes(first_release) == original
     assert gate.verify_release(deployed, first_id) == first_release / "audio-next.exe"
     assert gate.verify_release(deployed, second_id).is_file()

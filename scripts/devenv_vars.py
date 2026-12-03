@@ -22,6 +22,7 @@ NAMES = frozenset({
     "BATCH_POLL", "MIN_COMMIT_HEADROOM_GB", "MIN_FREE_RAM_GB", "QUIET_CPU_ONE_CORE_DUTY",
     "STORAGE_RESERVATION", "STORAGE_POLICY", "STORAGE_POLICY_JSON", "DEV_UNCAP_IDLE_CPU",
     "DEV_STORAGE_JOB", "IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS", "GPU_RUN_BASE_INTERPRETER",
+    "DEPLOY_GATE_HOME",
 })
 PROTECTED = frozenset({
     "PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "TEST_MODE", "PROTECTED_STATE_ROOTS",
@@ -30,7 +31,10 @@ PROTECTED = frozenset({
     "OWNED_PROCESS_JOB", "DEVMEM_RERANK_SUPERVISED",
 })
 PATH_LISTS = frozenset({"PROTECTED_STATE_ROOTS"})
-PATHS = frozenset({"PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "WORK_ROOT", "C_WORK_ROOT", "STORAGE_POLICY"})
+PATHS = frozenset({
+    "PRIVATE_ROOT", "DEV_STATE", "STATE_DIR", "WORK_ROOT", "C_WORK_ROOT", "STORAGE_POLICY",
+    "DEPLOY_GATE_HOME",
+})
 
 
 class ConflictError(ValueError):
@@ -48,6 +52,9 @@ def get(name: str, env: Mapping[str, str] | None = None, default: str | None = N
     source = os.environ if env is None else env
     new = source.get(NEW_PREFIX + name)
     old = source.get(OLD_PREFIX + name)
+    if name == "DEPLOY_GATE_HOME":
+        # The installation override has always treated an empty value as unset.
+        return new or old or default
     if new is not None and old is not None and name in PROTECTED and _normal(name, new) != _normal(name, old):
         # The values are not shown: they may be private paths.
         raise ConflictError(f"{NEW_PREFIX}{name} and {OLD_PREFIX}{name} name different values; "

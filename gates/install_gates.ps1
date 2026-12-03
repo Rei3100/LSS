@@ -5,15 +5,19 @@ param(
     [string]$DeployRoot,
     [string]$ApprovalFile,
     [string]$Repository,
-    [string]$Target = $(if ($env:LSS_DEPLOY_GATE_HOME) { $env:LSS_DEPLOY_GATE_HOME }
-                       else { 'C:\ProgramData\DevEnv\gates' }),
+    [string]$Target,
     [string]$Python,
     [string]$NormalUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
     [string]$Git,
     [string]$Gh
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Target) { throw 'Set LSS_DEPLOY_GATE_HOME, LSS_PRIVATE_ROOT or -Target' }
+if (-not $PSBoundParameters.ContainsKey('Target')) {
+    $Target = $env:DEVENV_DEPLOY_GATE_HOME
+    if (-not $Target) { $Target = [Environment]::GetEnvironmentVariable('LSS_DEPLOY_GATE_HOME') }
+    if (-not $Target) { $Target = 'C:\ProgramData\DevEnv\gates' }
+}
+if (-not $Target) { throw 'Set DEVENV_DEPLOY_GATE_HOME (LSS_DEPLOY_GATE_HOME) or -Target' }
 if (-not $Repository) { $Repository = Split-Path -Parent $PSScriptRoot }
 $targetPath = [IO.Path]::GetFullPath($Target)
 $pythonPath = if ($Python) { [IO.Path]::GetFullPath($Python) }

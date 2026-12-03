@@ -445,7 +445,7 @@ def _prune_policy(tmp_path, **extra):
     return policy
 
 
-def test_prune_deletes_package_copies_but_keeps_release_and_pending_packages(tmp_path):
+def test_prune_deletes_package_copies_but_keeps_release_and_pending_packages(tmp_path, unconfigured_dev_state):
     root = tmp_path / "lss"
     rel = root / ".state" / "releases" / "r1"
     rel.mkdir(parents=True)
@@ -548,7 +548,8 @@ def _retire_fixture(tmp_path, monkeypatch):
     return root, policy, ids
 
 
-def test_retire_lists_only_clean_idle_unprotected_worktrees_on_every_volume(tmp_path, monkeypatch):
+def test_retire_lists_only_clean_idle_unprotected_worktrees_on_every_volume(tmp_path, monkeypatch,
+                                                                           unconfigured_dev_state):
     root, policy, ids = _retire_fixture(tmp_path, monkeypatch)
     policy["hot_volume"] = ('Z' + chr(58) + '\\')                    # nothing is on the hot volume: only all_volumes sees them
     assert tiers.idle_worktrees(policy, root, processes=[], cwd=tmp_path) == []

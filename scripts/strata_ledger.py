@@ -40,7 +40,8 @@ def _shared_root(root=ROOT):
     import subprocess
     try:
         common = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=root,
-                                capture_output=True, text=True, timeout=10).stdout.strip()
+                                capture_output=True, text=True, timeout=10,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return Path(root)
     return Path(common).parent if common else Path(root)
@@ -75,17 +76,30 @@ def ingest(summary_path, *, ledger=LEDGER, note=None, kind_suffix=''):
     ``kind_suffix`` (for example ``@qwen3.5-9b-q4``) keeps another model's evidence in its own window."""
     summary = json.loads(Path(summary_path).read_text(encoding='utf-8'))
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    identity = summary.get('identity') or {}
+    if not isinstance(identity, dict):
+        identity = {}
     rows = [{'at': now, 'task': t['id'], 'kind': t.get('kind', 'code') + kind_suffix, 'status': t['status'],
              'attempts': t['attempts'], 'tokens': t['tokens'], 'seconds': t['seconds'],
              'paying': t['status'] == 'PASS' and t['attempts'] <= PAYING_ATTEMPTS,
-             'engine': (summary.get('identity') or {}).get('engine') if isinstance(summary.get('identity'), dict) else None,
+             'engine': identity.get('engine'), 'model': identity.get('model'),
              'note': note} for t in summary['tasks']]
+    append_rows(rows, ledger=ledger)
+    return rows
+
+
+def append_rows(rows, *, ledger=LEDGER):
     ledger = Path(ledger)
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with ledger.open('a', encoding='utf-8') as handle:
+    with ledger.open('ab', buffering=0) as handle:
         for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + '\n')
-    return rows
+            handle.write((json.dumps(row, ensure_ascii=False) + '\n').encode('utf-8'))
+
+
+def record_idle(task, kind, engine, model, status, attempts, seconds, tokens, *, ledger=LEDGER):
+    append_rows([{'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'task': task, 'kind': kind,
+                  'engine': engine, 'model': model, 'status': status, 'attempts': attempts,
+                  'seconds': seconds, 'tokens': tokens, 'paying': False, 'source': 'idle-local-ai'}], ledger=ledger)
 
 
 def reopen(kind, reason, *, ledger=LEDGER):
@@ -100,7 +114,7 @@ def reopen(kind, reason, *, ledger=LEDGER):
 def verdict(kind, *, ledger=LEDGER):
     window = []
     for row in _rows(ledger):
-        if row.get('kind') != kind:
+        if row.get('kind') != kind or row.get('source') == 'idle-local-ai':
             continue
         if 'reopen' in row:
             window = []
@@ -134,7 +148,7 @@ def main(argv=None):
     if args.command == 'reopen':
         reopen(args.kind, args.reason)
         return 0
-    kinds = sorted({r['kind'] for r in _rows(LEDGER)})
+    kinds = sorted({r['kind'] for r in _rows(LEDGER) if r.get('source') != 'idle-local-ai'})
     for kind in kinds or ['code', 'test']:
         print(json.dumps(verdict(kind), ensure_ascii=False))
     return 0
