@@ -324,7 +324,7 @@ def test_review_record_transports_unresolved_findings():
     assert json.loads(block.splitlines()[1]) == record
 
 
-def test_default_denylist_uses_private_root_and_missing_stays_closed(tmp_path, monkeypatch):
+def test_default_denylist_uses_private_root_and_missing_stays_closed(tmp_path, monkeypatch, former_state_names_only):
     import runpy
     monkeypatch.delenv("LSS_PUBLISH_DENYLIST", raising=False)
     monkeypatch.setenv("LSS_PRIVATE_ROOT", str(tmp_path))

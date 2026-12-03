@@ -1011,6 +1011,7 @@
     "scripts/devenv_vars.py",
     "tests/test_devenv_vars.py",
     "tests/conftest.py",
+    "tests/test_session_state.py",
     "scripts/product_checks.py",
     "tests/test_product_checks.py",
     ".github/product-checks.json",

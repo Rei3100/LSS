@@ -7,7 +7,7 @@ from scripts import dev_state
 
 
 @pytest.fixture(autouse=True)
-def isolate_test_state(tmp_path, monkeypatch):
+def isolate_test_state(tmp_path, monkeypatch, former_state_names_only):
     monkeypatch.syspath_prepend(str(dev_state.CHECKOUT_ROOT / "scripts"))
     state = tmp_path / "isolated-state"
     state.mkdir()
