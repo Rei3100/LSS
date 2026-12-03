@@ -133,6 +133,7 @@
     "tests/gates/test_guard_scale.py",
     ".gitignore",
     "tests/gates/test_public_guard.py",
+    "tests/gates/test_public_guard_planted.py",
     "lss/bgm/__init__.py",
     "lss/bgm/activity.py",
     "lss/bgm/blend.py",
