@@ -26,14 +26,28 @@ def version_tests():
         return unittest.TextTestRunner().run(suite)
 
     baseline = result()
-    assert baseline.testsRun >= 2 and baseline.wasSuccessful()
-    for mutant in (
-        lambda text: (int(text.split(".")[0]),),
-        lambda text: tuple(int(part) for part in text.split(".") if part.isdecimal()),
+    assert baseline.testsRun, "No unittest tests discovered"
+    assert baseline.wasSuccessful(), "Draft tests failed against the original version_tuple"
+
+    parse_version = strata_pin.version_tuple
+
+    def accept_noninteger_component(text):
+        try:
+            return parse_version(text)
+        except ValueError:
+            if "" in text.split("."):
+                raise
+            return ()
+
+    for problem, mutant in (
+        ("drops trailing components", lambda text: parse_version(text)[:1]),
+        ("reorders components", lambda text: parse_version(text)[::-1]),
+        ("ignores empty components", lambda text: parse_version(".".join(part for part in text.split(".") if part))),
+        ("accepts noninteger components", accept_noninteger_component),
     ):
         with patch.object(strata_pin, "version_tuple", mutant):
             changed = result()
-            assert changed.failures or changed.errors
+        assert changed.failures or changed.errors, f"Draft tests missed a version_tuple that {problem}"
 
 
 def version_function():
