@@ -5,7 +5,7 @@
     "engine": "strata",
     "model": "coder",
     "input": {
-      "prompt": "Write a short unittest.TestCase module in tests/test_strata_pin_versions.py. Import the real version_tuple from scripts.strata_pin. Check that a dotted version with several distinct integers returns the full tuple in order (such as 1.2.3), and that two separate malformed dotted versions raise ValueError: one with an empty component between integers (such as 1..2), and one with a nonempty component int() cannot parse and no empty components (such as 1.x.2). Use the supplied implementation as the contract: any number of components is allowed and int() accepts signs and surrounding whitespace. Keep the cases concise. The judge uses unittest discovery, so one test method may cover all cases. No pytest is available.",
+      "prompt": "Write a short unittest.TestCase module in tests/test_strata_pin_versions.py. Import the real version_tuple from scripts.strata_pin. Check that a dotted version with several distinct integers returns the full tuple in order (such as 1.2.3), and that two separate malformed dotted versions raise ValueError: one with an empty component between integers and every other component an integer (such as 1..2), and one with a nonempty component int() cannot parse and no empty components (such as 1.x.2). Use the supplied implementation as the contract: any number of components is allowed and int() accepts signs and surrounding whitespace. Keep the cases concise. The judge uses unittest discovery, so one test method may cover all cases. No pytest is available.",
       "files": [
         "scripts/strata_pin.py"
       ]
