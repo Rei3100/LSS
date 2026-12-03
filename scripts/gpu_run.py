@@ -347,6 +347,8 @@ def main(argv=None) -> int:
     parser.add_argument("--owned-job", action="store_true", help="contain and cap asynchronous descendants through a Windows Job")
     parser.add_argument("--cap-receipt", type=Path, help="atomic live membership receipt for the owned Job")
     parser.add_argument("--storage-gb", type=float, help="estimated peak additional SSD space")
+    parser.add_argument("--no-wait-storage", action="store_true",
+                        help="return exit 3 if SSD capacity is insufficient")
     parser.add_argument("--protect", action="append", default=[])
     parser.add_argument("--archive", action="append", default=[])
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -370,7 +372,8 @@ def main(argv=None) -> int:
         managed = storage_budget.command([sys.executable, str(Path(__file__).resolve()),
                                           *(sys.argv[1:] if argv is None else argv)],
                                          required_gb=args.storage_gb, purpose=args.purpose,
-                                         paths=[str(Path.cwd()), *args.protect, *args.archive])
+                                         paths=[str(Path.cwd()), *args.protect, *args.archive],
+                                         wait=not args.no_wait_storage)
         return subprocess.run(managed, **storage_budget.streams(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
     with storage_budget.reserve(args.storage_gb, paths=[str(Path.cwd()), *args.protect, *args.archive],
                                 archive_paths=args.archive, purpose=args.purpose) as storage:

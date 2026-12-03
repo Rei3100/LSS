@@ -117,6 +117,7 @@
   "prune_every_hours": 168,
   "dedupe_min_mb": 64,
   "scheduler_only": true,
+  "maintenance_task": "DevEnv Storage Sweep",
   "hot_directory_names": [
     ".venv",
     "venv",

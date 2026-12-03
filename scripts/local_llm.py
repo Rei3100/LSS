@@ -520,8 +520,15 @@ def _prune_logs(directory: Path, keep: int = 20) -> None:
 @contextlib.contextmanager
 def serving(name: str, *, ctx: int | None = None, purpose: str = "development", wait_memory: bool = False,
             health_timeout: float = 1800.0, normal_priority: bool = False, log=_log, cpu: bool = False,
-            runtime_dir: Path | None = None):
-    """Serve registry model `name` and yield its OpenAI-compatible base URL (`http://127.0.0.1:PORT/v1`)."""
+            runtime_dir: Path | None = None, supervised_gpu: bool = False):
+    """Serve a registry model. A supervised GPU worker uses its controller's lease and owned Job."""
+    if supervised_gpu:
+        from scripts import devenv_vars
+        from scripts.strata_process_job import job_members
+
+        owner_job = devenv_vars.get("OWNED_PROCESS_JOB")
+        if cpu or not owner_job or os.getpid() not in job_members(owner_job) or not _lease_holder_is_ancestor():
+            raise RuntimeError("Supervised local LLM requires an owned worker and an ancestor holding the GPU lease")
     launcher_override = _cpu_runtime_launcher(runtime_dir, cpu=cpu)
     if not cpu:
         from dev_quiet_mode import require_gpu_allowed
@@ -556,7 +563,7 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
             log(f"weights staged: {path} ({row['stage_seconds']} s)")
         else:
             log(f"weights read from the original {path}")
-        if not cpu:
+        if not cpu and not supervised_gpu:
             if _lease_holder_is_ancestor():
                 raise RuntimeError("the GPU lease is held by an ancestor (gpu_run?): do not run local_llm under gpu_run")
             waited = []
@@ -573,6 +580,7 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
                                           "command": ["local_llm.py", "serve", name],
                                           "since": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False), encoding="utf-8")
             admit(model, wait=wait_memory, log=log)                       # the wait for the lease may have been long
+        if not cpu:
             row["vram_before_mib"] = _vram_mib()
         else:
             admit(model, wait=wait_memory, log=log, cpu=True)

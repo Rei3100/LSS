@@ -2656,7 +2656,7 @@ def main(argv=None) -> int:
     if args.command == "scheduled":
         return scheduled(policy, root)
     if args.command == "auto" and policy.get("scheduler_only"):
-        print(json.dumps({"status": "scheduler_owned", "task": "LSS Storage Tiers"}))
+        print(json.dumps({"status": "scheduler_owned", "task": policy["maintenance_task"]}))
         return 0
     if args.command == "status":
         report = status(policy, root)
