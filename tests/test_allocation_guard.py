@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts' / 'hooks'))
 import allocation_guard as subject
 
@@ -65,6 +67,65 @@ def test_stop_blocks_once_when_behind_even_with_background_work(tmp_path):
     assert subject.stop_decision({'background_tasks': [], 'stop_hook_active': True}, root, NOW) is None
 
 
+def test_stop_blocks_once_for_weekly_allowance_with_five_hour_headroom(tmp_path, monkeypatch, capsys):
+    root = state(tmp_path, usage((75, timedelta(hours=1)), (90, timedelta(hours=5))))
+    monkeypatch.setattr(subject, 'state_dir', lambda: root)
+    event = {'background_tasks': [{'id': 'b1'}]}
+    for active in (False, True):
+        event['stop_hook_active'] = active
+        monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(json.dumps(event).encode())))
+        assert subject.main(['stop'], now=NOW) == 0
+        output = capsys.readouterr().out
+        if active:
+            assert output == ''
+        else:
+            decision = json.loads(output)
+            assert decision['decision'] == 'block'
+            assert 'weekly allowance left near its reset' in decision['reason']
+            assert 'seven_day 90% used' in decision['reason']
+
+
+@pytest.mark.parametrize(('week', 'recorded'), [
+    ((40, timedelta(hours=5, seconds=1)), NOW),
+    ((90.1, timedelta(hours=1)), NOW),
+    ((40, timedelta(0)), NOW),
+    ((0, timedelta(days=7)), NOW),
+    ((40, timedelta(hours=1)), NOW - timedelta(minutes=16)),
+    (None, NOW),
+])
+def test_weekly_rule_allows_stop_without_fresh_spare_allowance_near_reset(tmp_path, week, recorded):
+    root = state(tmp_path, usage((75, timedelta(hours=1)), week, recorded=recorded))
+    assert subject.stop_decision({'background_tasks': [{'id': 'b1'}]}, root, NOW) is None
+
+
+def test_spending_run_ends_at_weekly_reset(tmp_path):
+    root = state(tmp_path, usage((10, timedelta(hours=1)), (0, timedelta(days=7))), until=NOW)
+    assert subject.stop_decision({'background_tasks': []}, root, NOW) is None
+
+
+@pytest.mark.parametrize('five', [(97, timedelta(hours=1)), None])
+def test_weekly_rule_requires_confirmed_five_hour_headroom(tmp_path, five):
+    root = state(tmp_path, usage(five, (40, timedelta(hours=1))))
+    assert subject.stop_decision({'background_tasks': [{'id': 'b1'}]}, root, NOW) is None
+
+
+def test_stale_five_hour_near_limit_overrides_weekly_and_idle_rules(tmp_path):
+    doc = usage((97, timedelta(hours=1)), (40, timedelta(hours=1)))
+    doc['rate_limits']['five_hour']['recorded_at'] = (NOW - timedelta(minutes=16)).isoformat()
+    assert subject.stop_decision({'background_tasks': []}, state(tmp_path, doc), NOW) is None
+
+
+def test_weekly_reset_horizon_and_remaining_allowance_are_configurable(tmp_path, monkeypatch):
+    root = state(tmp_path, usage((75, timedelta(hours=1)), (92, timedelta(hours=6))))
+    event = {'background_tasks': [{'id': 'b1'}]}
+    monkeypatch.setenv('DEVENV_CLAUDE_WEEKLY_RESET_HOURS', '6')
+    assert subject.stop_decision(event, root, NOW) is None
+    monkeypatch.setenv('DEVENV_CLAUDE_WEEKLY_MIN_REMAINING_PERCENT', '8')
+    assert 'weekly allowance' in subject.stop_decision(event, root, NOW)
+    monkeypatch.setenv('DEVENV_CLAUDE_WEEKLY_RESET_HOURS', 'invalid')
+    assert subject.stop_decision(event, root, NOW) is None
+
+
 def test_stop_blocks_when_idle_without_usage_and_allows_with_background_work(tmp_path):
     root = state(tmp_path)
     assert 'nothing is running' in subject.stop_decision({'background_tasks': []}, root, NOW)
@@ -92,8 +153,9 @@ def test_statusline_records_usage_and_prints_pace(tmp_path, monkeypatch, capsys)
     saved = json.loads((tmp_path / subject.USAGE_FILE).read_text(encoding='utf-8'))
     assert saved == doc and saved['rate_limits'] == {'five_hour': {'used_percentage': 11, 'resets_at': event['rate_limits']['five_hour']['resets_at'],
                                                                      'recorded_at': NOW.isoformat()}}
-    assert subject.status_line(doc, NOW) == '5h 11%/20% ->16:30'
-    assert subject.record_usage({}, tmp_path, NOW) is None and subject.status_line(None, NOW) == 'usage: not reported yet'
+    assert subject.status_line(doc, NOW) == '5h 11%/20% ->16:30 | 7d UNKNOWN'
+    assert subject.record_usage({}, tmp_path, NOW) is None
+    assert subject.status_line(None, NOW) == '5h UNKNOWN | 7d UNKNOWN'
 
 
 def test_main_never_fails_and_prints_a_block_decision(tmp_path, monkeypatch, capsys):

@@ -110,7 +110,6 @@
     "tests/test_whatsnext_checks.py",
     "scripts/dev_launch.py",
     "tests/test_dev_loop_selection.py",
-    "docs/dev/CI.md",
     "tests/test_s1_ci.py",
     "tests/test_env_check_user_layer.py",
     ".github/workflows/ci.yml",
@@ -1601,6 +1600,10 @@
     "docs/dev/AGENT_PLAYBOOK.md": {
       "blob_oid": "d7614a3922cd2c3124a519ee9b3890f96e6f07cb",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
+    },
+    "docs/dev/CI.md": {
+      "blob_oid": "9967d324af2621c07331be80e5560c979d4798cb",
+      "reason": "Publication guidance based on repository documents and gate code."
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
       "blob_oid": "18086ce83e86d4d919fe775e4696feeeaf23e8c1",
