@@ -11,6 +11,31 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import strata_evidence as evidence
 
+from tests import strata_evidence_import
+
+
+def test_loading_historical_scripts_restores_imports(tmp_path, monkeypatch):
+    historical = tmp_path / 'scripts'
+    historical.mkdir()
+    (historical / 'strata_import_probe.py').write_text('VALUE = 42\n', encoding='utf-8')
+    directory = tmp_path / 'release-evidence/strata-matrix-20261029'
+    directory.mkdir(parents=True)
+    (directory / 'probe.py').write_text(
+        'from pathlib import Path\n'
+        'import sys\n'
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))\n"
+        'import strata_import_probe\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(strata_evidence_import, 'dev_evidence_root', lambda: tmp_path)
+    original_path = sys.path.copy()
+
+    loaded = strata_evidence_import.load_strata_evidence('probe')
+
+    assert loaded.strata_import_probe.VALUE == 42
+    assert sys.path == original_path
+    assert 'strata_import_probe' not in sys.modules
+
 
 def study(tmp_path, monkeypatch):
     monkeypatch.setattr(evidence, 'ROOT', tmp_path)
