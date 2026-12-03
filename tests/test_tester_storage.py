@@ -725,6 +725,8 @@ def test_retire_verifies_and_repairs_partial_move(
         assert worktree.exists() and not archive.exists()
         assert (worktree / ".gitignore").read_text(encoding="utf-8") == "target/\n.state/\n*.log\n"
         assert row["restored"] is (broken == "registration")
+        # A registration left pointing at a missing folder stays locked so no prune removes it.
+        assert (gitdir / "locked").exists() is (not row["restored"])
         assert row["status"] == "error"
         assert row["registration_path"] == str(gitdir)
         assert row["repair_error"] == "repair failed"

@@ -452,8 +452,10 @@ def retire_worktree(path, *, repo, github=False, check=False):
                     return failed("Git cannot read the archived worktree's objects")
             finally:
                 # The registration keeps its folder name, so its lock file is found wherever the worktree is.
-                with suppress(OSError):
-                    (gitdir / "locked").unlink()
+                # It stays locked when it names a folder that is gone, so no prune removes it before repair.
+                if worktree_link_matches(registration_gitdir, archive / ".git") and os.path.lexists(archive)                         or worktree_link_matches(registration_gitdir, path / ".git") and os.path.lexists(path):
+                    with suppress(OSError):
+                        (gitdir / "locked").unlink()
     except errors as error:
         return kept("archive_move_failed", detail=worktree_error(error))
     return {**result, "status": "archived"}
