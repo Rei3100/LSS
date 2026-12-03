@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from scripts import whatsnext
+from scripts import storage_sweep, whatsnext
 
 NOW = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
 def OPEN(kind):
@@ -102,6 +102,29 @@ def test_watched_tasks_passes_names_by_environment_and_parses_answer(tmp_path):
     result = whatsnext.watched_tasks(tmp_path, runner)
     assert seen["names"] == ["\\Maintenance\\Clean'up"] and "Clean'up" not in seen["script"]
     assert result["status"] == "PASS" and result["tasks"][0]["warning"] is False
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_watched_sweep_links_latest_apply_record_on_failure(tmp_path, exit_code):
+    sweep = r"\DevEnv Storage Sweep"
+    _config(tmp_path, {"tasks": [{"name": sweep}, {"name": r"\Other Task"}]})
+    directory = tmp_path / storage_sweep.RUN_RECORD_DIR
+    directory.mkdir()
+    for day, mode in [(1, "apply"), (2, "apply"), (3, "check")]:
+        (directory / f"2026120{day}T010000.000000Z-{mode}-{'a' * 32}.jsonl").touch()
+
+    def runner(script, env):
+        return json.dumps([
+            {"name": sweep, "state": "Ready", "last_result": exit_code, "last_run": NOW.isoformat()},
+            {"name": r"\Other Task", "state": "Ready", "last_result": 1, "last_run": NOW.isoformat()},
+        ])
+
+    sweep_task, other_task = whatsnext.watched_tasks(tmp_path, runner)["tasks"]
+    if exit_code:
+        assert sweep_task["latest_apply_record"] == str(directory / f"20261202T010000.000000Z-apply-{'a' * 32}.jsonl")
+    else:
+        assert "latest_apply_record" not in sweep_task
+    assert "latest_apply_record" not in other_task
 
 
 @pytest.mark.parametrize("answer", ["", '{"name": "\\\\A", "state": "Ready"}', "[null]", "[]",

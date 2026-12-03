@@ -15,7 +15,7 @@ import sys
 try:
     from . import devenv_vars, pc_state, process_state
     from .env_check import check, ROOT
-    from .storage_sweep import inventory, real_directory, space
+    from .storage_sweep import inventory, real_directory, space, sweep_run_records
 except ImportError:
     import sys
     # Run as a script (also under -I, which leaves the script folder off sys.path).
@@ -24,7 +24,7 @@ except ImportError:
     import pc_state
     import process_state
     from env_check import check, ROOT
-    from storage_sweep import inventory, real_directory, space
+    from storage_sweep import inventory, real_directory, space, sweep_run_records
 
 
 DRAFT_KINDS = ("code", "test", "harness")
@@ -313,8 +313,17 @@ def watched_tasks(state_root, runner=_run_pwsh):
                 or isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0):
             raise ValueError("watched-tasks.json needs full task paths and positive max_age_hours")
         limits[name] = limit
-    rows = scheduled_tasks(list(limits), runner)
-    return {"status": "PASS", "tasks": task_health(rows, datetime.now(timezone.utc), limits)}
+    rows = task_health(scheduled_tasks(list(limits), runner), datetime.now(timezone.utc), limits)
+    for row in rows:
+        if (row["name"].rsplit("\\", 1)[-1].casefold() == "devenv storage sweep"
+                and row["age_hours"] is not None and row["last_result"] not in (0, None)):
+            try:
+                records = sweep_run_records(state_root, mode="apply")
+            except OSError:
+                continue
+            if records:
+                row["latest_apply_record"] = str(records[0])
+    return {"status": "PASS", "tasks": rows}
 
 
 def guarded(check):
