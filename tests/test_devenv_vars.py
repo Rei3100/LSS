@@ -35,6 +35,26 @@ def test_same_path_spelled_differently_is_not_a_conflict(clean, tmp_path):
     assert devenv_vars.get("DEV_STATE") == str(tmp_path) + os.sep
 
 
+@pytest.mark.parametrize("name", sorted(devenv_vars.protected_env.NAMES))
+def test_protected_aliases_share_one_resolution_rule(name, tmp_path):
+    resolver = devenv_vars.protected_env
+    new, old = "DEVENV_" + name, "LSS_" + name
+    if name == "GITHUB_REPOSITORY":
+        value, equivalent, different = "Example/Project", "example/project", "example/other"
+    else:
+        value = str(tmp_path / "Synthetic")
+        equivalent = (value.lower().replace(os.sep, "/") if os.name == "nt" else value) + "/./"
+        different = str(tmp_path / "Different")
+    for env in ({old: value}, {new: value}, {new: value, old: equivalent},
+                {new: "", old: value}, {new: value, old: ""}):
+        assert resolver.get(name, env) == value
+    assert resolver.get(name, {new: "", old: ""}, "fallback") == "fallback"
+    with pytest.raises(resolver.ConflictError) as error:
+        resolver.get(name, {new: value, old: different})
+    message = str(error.value)
+    assert new in message and old in message and value not in message and different not in message
+
+
 @pytest.mark.parametrize("name", sorted(devenv_vars.PROTECTED))
 def test_protected_names_that_disagree_stop_without_showing_values(clean, tmp_path, name):
     clean.setenv("DEVENV_" + name, str(tmp_path / "new"))

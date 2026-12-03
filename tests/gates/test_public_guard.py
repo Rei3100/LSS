@@ -64,10 +64,10 @@ class PublicGuardTests(RepoTest):
         self.assertEqual(result["findings"][0]["line"], 2)
         self.assertNotIn(self.literal, (proc.stdout + proc.stderr).decode().casefold())
 
-    def test_denylist_uses_new_override_before_old(self):
+    def test_denylist_uses_new_override_with_old_unset_or_equal(self):
         self.env["DEVENV_PUBLISH_DENYLIST"] = str(self.deny)
         self.write("VERSION", (self.literal + "\n").encode())
-        for former in (None, self.base / "missing-denylist.txt"):
+        for former in (None, self.deny):
             with self.subTest(former=former):
                 self.env.pop("LSS_PUBLISH_DENYLIST", None)
                 if former:
@@ -302,6 +302,7 @@ class PublicGuardTests(RepoTest):
         (self.repo / ".githooks").mkdir()
         (self.repo / "gates").mkdir()
         shutil.copyfile(GUARD, self.repo / "gates/public_guard.py")
+        shutil.copyfile(GUARD.with_name("protected_env.py"), self.repo / "gates/protected_env.py")
         for name in ("pre-push", "pre-commit"):
             path = self.repo / ".githooks" / name
             shutil.copyfile(ROOT / ".githooks" / name, path)

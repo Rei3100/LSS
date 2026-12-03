@@ -161,6 +161,7 @@ def main(argv=None, *, runner=run):
     args = parser.parse_args(argv)
     git_token = None
     try:
+        guard.check_publication_environment()
         home = Path(__file__).absolute().parent
         tools = {}
         # The CMD entry points pass --installed. Only a checkout may use PATH directly.
@@ -200,8 +201,7 @@ def main(argv=None, *, runner=run):
             head = git("rev-parse", "HEAD")
             if not re.fullmatch(r"[0-9a-f]{40,64}", head):
                 raise ValueError("Invalid HEAD")
-        reporter = guard.Reporter(guard.load_denylist(Path(
-            guard.environment("PUBLISH_DENYLIST") or guard.DEFAULT_DENYLIST)))
+        reporter = guard.Reporter(guard.load_denylist(guard.denylist_path()))
         commands = []
         def outgoing(parts, text=None, *, allow_canary=False):
             reporter.text("<outgoing>", json.dumps(parts, ensure_ascii=False))
@@ -457,7 +457,8 @@ def main(argv=None, *, runner=run):
         return 0
     except (KeyError, TypeError, OSError, ValueError, guard.GuardError, subprocess.SubprocessError) as error:
         # A listing keeps stdout for thread lines only.
-        reason = (str(error) if isinstance(error, (guard.ToolVerificationError, guard.MissingEnvironmentError))
+        reason = (str(error) if isinstance(error, (guard.ToolVerificationError, guard.MissingEnvironmentError,
+                                                   guard.protected_env.ConflictError))
                   else "Repository, identity, guard or command check failed")
         print(json.dumps({"result": "BLOCK", "reason": reason}),
               file=sys.stderr if getattr(args, "operation", None) == "thread-list" else sys.stdout)
