@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import indent
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -554,23 +555,58 @@ def test_path_list_accepts_regular_names_similar_to_windows_devices():
 
 
 
-@pytest.mark.parametrize("job", [job for job in json.loads(
-    (Path(__file__).resolve().parents[1] / "scripts" / "idle_local_ai_jobs.json").read_text(encoding="utf-8"))
-    if "argv" in job["check"]], ids=lambda job: job["id"])
-def test_bundled_judges_import_inside_the_trial_copy(job, tmp_path):
-    # Build the copy the runner builds, with the current files (or an empty file) as the candidate, and run the
-    # judge without the caller's Python path: a judge that cannot import there fails every model.
-    root = Path(__file__).resolve().parents[1]
-    subject.copy_inputs(job, tmp_path, root)
-    files = {name: (root / name).read_text(encoding="utf-8") if (root / name).exists() else ""
-             for name in job["outputs"]}
+BUNDLED_JOBS = subject.json_read(subject.SEEDS)
+
+
+def run_bundled_judge(job, tmp_path, files):
+    subject.copy_inputs(job, tmp_path, subject.ROOT)
     subject.write_candidate(tmp_path, job["outputs"], json.dumps({"files": files}))
     keys = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC"}
     env = {key: value for key, value in os.environ.items() if key.upper() in keys}
     env.update({key: str(tmp_path) for key in ("TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE")})
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1")
     argv = [sys.executable if arg == "{python}" else arg for arg in job["check"]["argv"]]
-    result = subprocess.run(argv, cwd=tmp_path / "copy", env=env, capture_output=True, text=True, timeout=120,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return subprocess.run(argv, cwd=tmp_path / "copy", env=env, capture_output=True, text=True, timeout=120,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+@pytest.mark.parametrize("job", [job for job in BUNDLED_JOBS if "argv" in job["check"]], ids=lambda job: job["id"])
+def test_bundled_judges_import_inside_the_trial_copy(job, tmp_path):
+    # Use the current files (or an empty file) as the candidate without the caller's Python path.
+    files = {name: (subject.ROOT / name).read_text(encoding="utf-8") if (subject.ROOT / name).exists() else ""
+             for name in job["outputs"]}
+    result = run_bundled_judge(job, tmp_path, files)
     assert "ModuleNotFoundError" not in result.stderr and "ImportError" not in result.stderr, result.stderr
     assert "FileNotFoundError" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("replacement", "error"), [
+    ({}, None),
+    ({"valid": ""}, "drops trailing components"),
+    ({"valid": "self.assertEqual(len(version_tuple('12.3.4')), 3)\n"}, "reorders components"),
+    ({"empty": ""}, "ignores empty components"),
+    ({"noninteger": ""}, "accepts noninteger components"),
+    ({"noninteger": "with self.assertRaises(ValueError):\n    version_tuple('1.2.3.4')\n"},
+     "Draft tests failed against the original version_tuple"),
+], ids=["complete", "no-valid-case", "length-only", "no-empty-case", "no-noninteger-case", "bad-assertion"])
+def test_version_tests_judge_checks_behavior(replacement, error, tmp_path):
+    job = next(job for job in BUNDLED_JOBS if job["id"] == "version-tests")
+    checks = {
+        "valid": "self.assertEqual(version_tuple(' +12.3.-4 '), (12, 3, -4))\n",
+        "empty": "with self.assertRaises(ValueError):\n    version_tuple('12..4')\n",
+        "noninteger": "with self.assertRaises(ValueError):\n    version_tuple('12.x.4')\n",
+    }
+    checks.update(replacement)
+    draft = (
+        "import unittest\n"
+        "from scripts.strata_pin import version_tuple\n\n"
+        "class VersionTests(unittest.TestCase):\n"
+        "    def test_versions(self):\n"
+        + indent("".join(checks.values()), " " * 8)
+    )
+    result = run_bundled_judge(job, tmp_path, {job["outputs"][0]: draft})
+    if error is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1, result.stderr
+        assert error in result.stderr, result.stderr

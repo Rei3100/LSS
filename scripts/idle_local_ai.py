@@ -16,8 +16,9 @@ next to the queue, including failed patches for diagnosis.
 The console runner checks pending app restores at startup and while polling input.
 Its development state holds idle-local-ai-away-apps-policy.json, with protected
 and closable executable names or path patterns. Closable defaults to an empty list,
-and protected patterns take precedence. The I/O limit is at most 256 KiB per 60 s.
-The report includes eligible apps omitted from the closable list.
+and protected patterns take precedence. A close requires 60 s without read or
+write I/O. The report includes apps omitted from the closable list, using a
+limit of at most 256 KiB per 60 s.
 Windows read and write I/O counters include disk and device I/O as well as network I/O.
 """
 from __future__ import annotations
@@ -60,6 +61,7 @@ KINDS = (
 SEEDS = Path(__file__).with_name("idle_local_ai_jobs.json")
 POLL_SECONDS = 1
 RETRY_SECONDS = 30
+ONCE_RESTORE_SECONDS = 120
 DEFERRED = 3
 AWAY_APPS_IDLE_SECONDS = 1800
 RECORD_LIMIT = 200
@@ -425,12 +427,23 @@ class Runner:
                 reading = self.read_input()
             self.last_input = reading.tick
             owner_away = reading.seconds >= AWAY_APPS_IDLE_SECONDS and reason != "owner returned"
-            if self.apps.restore(reason, owner_away=owner_away, seconds_since_input=reading.seconds):
+            if self.apps.restore(reason, owner_away=owner_away):
                 self.restore_reason = None
                 return True
         except (OSError, ValueError) as exc:
             self.log("restore_failed", reason=f"{reason} ({type(exc).__name__})")
         return False
+
+    def finish_restores(self, *, wait):
+        if self.apps is None:
+            return False
+        deadline = time.monotonic() + (ONCE_RESTORE_SECONDS if wait else 0)
+        while not self.restore_apps("runner stopped"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.apps.journal.exists():
+                return False
+            time.sleep(min(POLL_SECONDS, remaining))
+        return True
 
     def poll_owner(self):
         try:
@@ -571,13 +584,17 @@ class Runner:
                     code = self.run_model(work, checkpoint, job["trial"])
                 finally:
                     if code != DEFERRED:
-                        metadata = work / "receipt.json"
-                        if metadata.is_file():
-                            receipt = json_read(metadata)
-                        # Save the patch before the judge can change the files in the copy.
-                        patch = work / "candidate.patch"
-                        if patch.is_file():
-                            candidate = patch.read_bytes()
+                        try:
+                            metadata = work / "receipt.json"
+                            if metadata.is_file():
+                                receipt = json_read(metadata)
+                            # Save the patch before the judge can change the files in the copy.
+                            patch = work / "candidate.patch"
+                            if patch.is_file():
+                                candidate = patch.read_bytes()
+                        except (OSError, ValueError):
+                            if code is not None:
+                                raise
             if code == DEFERRED:
                 return "deferred"
             if code != 0:
@@ -929,7 +946,8 @@ def schema_worker(work):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=away_apps.CLOSABLE_RULES,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--add", type=Path)
     actions.add_argument("--list", action="store_true")
@@ -938,7 +956,8 @@ def main(argv=None):
     actions.add_argument("--schema-worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--idle-seconds", type=float, default=300)
     parser.add_argument("--once", action="store_true",
-                        help="try each currently queued job once, then exit with an error if apps remain pending")
+                        help=f"try each queued job once, then poll pending app restores for up to "
+                             f"{ONCE_RESTORE_SECONDS} s before exiting")
     args = parser.parse_args(argv)
     if not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0:
         parser.error("--idle-seconds must be positive and finite")
@@ -968,6 +987,7 @@ def main(argv=None):
                     runner.apps.policy_settings()
                 except (OSError, ValueError) as exc:
                     runner.log("skipped", reason=f"away-app setup unavailable ({type(exc).__name__})")
+                finished_once = False
                 try:
                     while True:
                         runner.poll_owner()
@@ -983,12 +1003,13 @@ def main(argv=None):
                             if result != "deferred":
                                 print(f"{job['id']} {job['trial']}: {result}", flush=True)
                         if args.once:
+                            finished_once = True
                             break
                         for _ in range(RETRY_SECONDS):
                             time.sleep(POLL_SECONDS)
                             runner.poll_owner()
                 finally:
-                    restored = runner.restore_apps("runner stopped")
+                    restored = runner.finish_restores(wait=finished_once)
                 if ((runner.apps is None or not restored)
                         and away_apps.read_json(ledger.parent / away_apps.RESTORE_FILE, []) != []):
                     print("idle_local_ai: app restore entries are still pending", file=sys.stderr)
