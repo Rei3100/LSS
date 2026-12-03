@@ -285,6 +285,23 @@ def test_gate_copy_manifest_detects_drift(tmp_path):
     assert env_check.check(tmp_path, env)["checks"]["gate_manifest"] == "FAIL"
 
 
+@pytest.mark.parametrize(("new", "old", "expected"), [
+    ("new", None, "new"),
+    (None, "old", "old"),
+    ("new", "old", "new"),
+    ("", "old", "old"),
+    ("", "", None),
+])
+def test_gate_home_resolves_environment_names(tmp_path, new, old, expected):
+    env = {}
+    if new is not None:
+        env["DEVENV_DEPLOY_GATE_HOME"] = str(tmp_path / new) if new else ""
+    if old is not None:
+        env["LSS_DEPLOY_GATE_HOME"] = str(tmp_path / old) if old else ""
+    default = env_check.GATE_HOME if os.name == "nt" else None
+    assert env_check.gate_home(env) == (tmp_path / expected if expected else default)
+
+
 @pytest.mark.parametrize("schema_version", [1, 2])
 def test_installed_manifest_checks_all_files_and_substituted_cmd(tmp_path, monkeypatch, schema_version):
     import hashlib

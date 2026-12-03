@@ -394,7 +394,6 @@
     "lss/bgm/scene_names.py",
     "lss/acquisition/login_profile.py",
     "lss/harness/fetch.py",
-    "THIRD_PARTY_NOTICES.md",
     ".agents/skills/lss-local-draft/SKILL.md",
     "AGENTS.md",
     "deploy-to-freesoft.ps1",
@@ -1023,6 +1022,8 @@
     "tests/conftest.py",
     "scripts/product_checks.py",
     "tests/test_product_checks.py",
+    "scripts/third_party_inventory.py",
+    "tests/test_third_party_inventory.py",
     ".github/product-checks.json",
     "scripts/gpu_lease.py",
     "gates/deploy-layout.json",
@@ -1166,6 +1167,10 @@
     "tests/gates/test_deploy_gated.py"
   ],
   "approved_paths": {
+    "THIRD_PARTY_NOTICES.md": {
+      "blob_oid": "c905d377eb8f4aa2991d74343f90b0c0272609b8",
+      "reason": "Third-party attribution and licence texts reviewed against local release inputs and the inspected Windows bundle."
+    },
     "assets/app.ico": {
       "blob_oid": "e73759b51d4f8c570a5860fe0b252f2f1bf67ceb",
       "reason": "Project-original application icon / cursor artwork shipped with the product; no embedded text or EXIF metadata (checked 2026-11-13)."
@@ -1611,7 +1616,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/CI.md": {
-      "blob_oid": "9967d324af2621c07331be80e5560c979d4798cb",
+      "blob_oid": "d4aadeafde201333461fbf710046506c1b4d4066",
       "reason": "Publication guidance based on repository documents and gate code."
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
@@ -1619,7 +1624,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "6fca20a37a465b619219b0695971c7d4200343cc",
+      "blob_oid": "8b637c30a89d1fa937b343d0d93a3681a6567357",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
