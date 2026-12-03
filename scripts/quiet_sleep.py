@@ -10,19 +10,27 @@ absolute path in an administrator-only folder. Set graphics_clocks_mhz to [min, 
 lock the graphics clock in quiet mode, or leave it null.
 
 The task runs with administrator rights, so it must not run code, policy or
-Python that a standard user can change. Install a copy into a folder only
-administrators can write (C:\ProgramData\DevEnv inherits that ACL) and use the
-installed Python there. From an elevated PowerShell in the checkout:
+Python that another account can change. Codex runs as a separate Windows account
+that can write this checkout's Git metadata, so Git runs only without elevation.
+Step 1, in a normal (not elevated) PowerShell in the checkout, after the change
+is merged and reviewed:
 
-    $target = 'C:\ProgramData\DevEnv\quiet-sleep\scripts'
+    $stage = Join-Path $env:LOCALAPPDATA 'quiet-sleep-stage'
+    New-Item -ItemType Directory -Force $stage | Out-Null
     git fetch origin
     $commit = git rev-parse origin/main
-    New-Item -ItemType Directory -Force $target | Out-Null
     'quiet_sleep.py', 'quiet_sleep.json', 'away_recorder.py', 'pc_state.py',
         'dev_state.py', 'devenv_vars.py' | ForEach-Object {
-            # Copy the reviewed blob of main, not the working tree file.
-            # cmd.exe redirection keeps the bytes exactly as Git stores them.
-            cmd /c "git show ${commit}:scripts/$_ > `"$target\$_`"" }
+            # cmd.exe /d skips AutoRun; its redirection keeps Git's bytes exactly.
+            cmd /d /c "git show ${commit}:scripts/$_ > `"$stage\$_`"" }
+
+Step 2, in an elevated PowerShell (no Git, only a copy into a folder that only
+administrators can write; C:\ProgramData\DevEnv inherits that ACL):
+
+    $stage = Join-Path $env:LOCALAPPDATA 'quiet-sleep-stage'
+    $target = 'C:\ProgramData\DevEnv\quiet-sleep\scripts'
+    New-Item -ItemType Directory -Force $target | Out-Null
+    Copy-Item "$stage\*" $target -Force
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\DevEnv\python311\pythonw.exe' `
         -Argument "-I -B `"$target\quiet_sleep.py`""
