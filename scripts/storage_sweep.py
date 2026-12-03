@@ -225,19 +225,29 @@ def retire_worktree(path, *, repo, github=False, check=False):
         except errors:
             return kept("dirty", detail="config_unavailable")
         # An object store that borrows objects from inside this worktree breaks once the worktree moves.
+        # Follow alternates through further object stores and compare real paths, so case differences
+        # and junctions outside the worktree that lead back into it are caught as well.
         try:
             common = Path(os.fsdecode(git(path, "rev-parse", "--git-common-dir").stdout).strip())
-            alternates = (path / common if not common.is_absolute() else common) / "objects" / "info" / "alternates"
-            lines = alternates.read_text(encoding="utf-8").splitlines() if alternates.exists() else []
+            inside = os.path.normcase(os.path.realpath(path))
+            pending, seen = [(path / common if not common.is_absolute() else common) / "objects"], set()
+            while pending:
+                store = os.path.normcase(os.path.realpath(pending.pop()))
+                if store in seen:
+                    continue
+                seen.add(store)
+                if len(seen) > 20:
+                    return kept("dirty", detail="alternates_unavailable")
+                if store == inside or store.startswith(inside.rstrip(os.sep) + os.sep):
+                    return kept("dirty", detail="alternates_inside_worktree")
+                alternates = Path(store) / "info" / "alternates"
+                if alternates.exists():
+                    for line in alternates.read_text(encoding="utf-8").splitlines():
+                        line = line.strip()
+                        if line and not line.startswith("#"):
+                            pending.append(Path(line) if Path(line).is_absolute() else Path(store) / line)
         except (*errors, UnicodeDecodeError):
             return kept("dirty", detail="alternates_unavailable")
-        base = alternates.parent.parent
-        for line in (item.strip() for item in lines):
-            if line and not line.startswith("#"):
-                target = Path(line) if Path(line).is_absolute() else base / line
-                with suppress(ValueError):  # Different drives cannot share a path.
-                    if os.path.commonpath([os.path.abspath(target), os.path.abspath(path)]) == os.path.abspath(path):
-                        return kept("dirty", detail="alternates_inside_worktree")
         try:
             if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
                 return kept("dirty")
@@ -446,6 +456,12 @@ def retire_worktree(path, *, repo, github=False, check=False):
             # Per-worktree config such as core.worktree can still name the old path.
             if not git_root_is(archive):
                 return failed("Git cannot use the archived worktree")
+            # The objects HEAD needs must still be readable from the archive.
+            try:
+                git(archive, "cat-file", "-e", "HEAD^{commit}")
+                git(archive, "status", "--porcelain")
+            except errors:
+                return failed("Git cannot read the archived worktree's objects")
     except errors as error:
         return kept("archive_move_failed", detail=worktree_error(error))
     return {**result, "status": "archived"}

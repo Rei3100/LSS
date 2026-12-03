@@ -762,3 +762,27 @@ def test_retire_cli_rejects_conflicting_modes(args):
     with pytest.raises(SystemExit) as error:
         storage_sweep.main(args)
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize("route", ["chained", "case"])
+def test_retire_keeps_worktree_reached_through_other_alternates(retirement_repo, tmp_path, route):
+    repo, worktree = retirement_repo
+    if route == "case" and os.name != "nt":
+        pytest.skip("Case-insensitive paths are a Windows property")
+    commit_topic(worktree)
+    git_in(repo, "merge", "--ff-only", "topic")
+    borrowed = worktree / "target" / "objects"
+    (borrowed / "info").mkdir(parents=True)
+    target = str(borrowed).swapcase() if route == "case" else str(borrowed)
+    first = repo / ".git" / "objects" / "info" / "alternates"
+    first.parent.mkdir(parents=True, exist_ok=True)
+    if route == "chained":
+        middle = tmp_path / "middle-store" / "objects"
+        (middle / "info").mkdir(parents=True)
+        (middle / "info" / "alternates").write_text(f"{target}\n", encoding="utf-8")
+        first.write_text(f"{middle}\n", encoding="utf-8")
+    else:
+        first.write_text(f"{target}\n", encoding="utf-8")
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert (result["status"], result.get("detail")) == ("kept", "alternates_inside_worktree"), result
+    assert borrowed.is_dir()
