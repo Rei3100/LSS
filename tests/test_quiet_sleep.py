@@ -432,7 +432,7 @@ def test_recorded_lock_is_reset_even_after_the_clock_policy_is_cleared(setup):
     assert run.calls == [run.fan_normal, DEFAULT, RESET]
 
 
-def test_partial_entry_resets_only_the_clock_lock_that_succeeded(setup):
+def test_partial_entry_keeps_the_record_of_a_failed_clock_lock(setup):
     lock_gpu2 = ("nvidia-smi", "-i", GPU2, "-lgc", "250,850")
     run = setup(fail=lock_gpu2)
     controller = run.controller
@@ -444,11 +444,11 @@ def test_partial_entry_resets_only_the_clock_lock_that_succeeded(setup):
         controller.enter()
     assert json.loads(controller.gpu_state_path.read_text()) == {
         GPU: {"power_limit": "173.25", "locked": True},
-        GPU2: {"power_limit": "60", "locked": False},
+        GPU2: {"power_limit": "60", "locked": True},
     }
     assert controller.restore("exception")
-    assert run.calls[-4:] == [run.fan_normal, DEFAULT, RESET, RESTORE_GPU2]
-    assert run.clocks == {GPU2: "1200,1700"}
+    assert run.calls[-5:-1] == [run.fan_normal, DEFAULT, RESET, RESTORE_GPU2]
+    assert run.calls[-1] == ("nvidia-smi", "-i", GPU2, "-rgc")
 
 
 def test_successful_clock_lock_can_be_restored_if_saving_its_flag_fails(setup, monkeypatch):
@@ -569,3 +569,21 @@ def test_failed_session_restore_keeps_monitoring_within_deadline(setup, monkeypa
     assert run.calls.count(MINIMUM) == 1
     assert run.calls.count(RESET) == 1
     assert all(0 < timeout <= 5 for timeout in run.timeouts)
+
+
+def test_entry_before_a_successful_startup_restore_records_the_default_limit(setup):
+    run = setup()
+    controller = run.controller
+    run.power[GPU] = "82.50"  # Left over from an earlier quiet period without a record.
+    controller.restore_defaults = True
+
+    controller.enter()
+
+    state = json.loads(controller.gpu_state_path.read_text())
+    assert state[GPU]["power_limit"] == "173.25"
+
+
+def test_log_that_cannot_be_written_does_not_raise(tmp_path):
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("x", encoding="utf-8")
+    quiet.log_event(blocked, "restore", ok=True)

@@ -101,7 +101,7 @@ state directory.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -249,9 +249,11 @@ def gpu_limits(output):
 
 def log_event(directory, event, **fields):
     now = datetime.now(timezone.utc)
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / f"quiet-sleep-{now:%Y-%m}.jsonl").open("a", encoding="utf-8") as output:
-        output.write(json.dumps({"type": event, "at": now.isoformat(), **fields}) + "\n")
+    # A log that cannot be written must not stop the monitor or a pending restore.
+    with suppress(OSError):
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / f"quiet-sleep-{now:%Y-%m}.jsonl").open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"type": event, "at": now.isoformat(), **fields}) + "\n")
 
 
 class QuietSleep:
@@ -406,7 +408,9 @@ class QuietSleep:
             if originals.keys() - limits.keys():
                 raise ValueError("Cannot re-enter quiet mode while recorded GPU limits are unavailable")
             for uuid, limit in limits.items():
-                originals.setdefault(uuid, {"power_limit": limit.current, "locked": False})
+                # Until a startup restore succeeds, the current limit may be a leftover quiet limit.
+                original = limit.default if self.restore_defaults else limit.current
+                originals.setdefault(uuid, {"power_limit": original, "locked": False})
             pc_state.write_state(self.gpu_state_path, originals)
         self.fan(self.policy.quiet_config)
         actions["fancontrol"] = self.policy.quiet_config
@@ -420,13 +424,8 @@ class QuietSleep:
                     # Record the lock first, so a stop right after -lgc still resets it next time.
                     self.clock_locks[uuid] = originals[uuid]["locked"] = True
                     pc_state.write_state(self.gpu_state_path, originals)
-                    try:
-                        self.gpu("-i", uuid, "-lgc", clocks)
-                    except Exception:
-                        # The lock did not happen: leave that GPU's clocks alone on restore.
-                        self.clock_locks[uuid] = originals[uuid]["locked"] = False
-                        pc_state.write_state(self.gpu_state_path, originals)
-                        raise
+                    # A failed or timed-out -lgc may still have applied, so the record stays.
+                    self.gpu("-i", uuid, "-lgc", clocks)
                     actions[f"gpu_clocks_{uuid}"] = clocks
         else:
             self.log("gpu_skipped", reason="silent_idle", detail="not elevated")
