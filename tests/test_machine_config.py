@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
-def public_config_only(monkeypatch):
+def public_config_only(monkeypatch, former_state_names_only):
     monkeypatch.setenv("LSS_TEST_MODE", "1")
 
 
