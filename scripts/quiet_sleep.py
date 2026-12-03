@@ -24,6 +24,9 @@ is merged and reviewed:
             # cmd.exe /d skips AutoRun; its redirection keeps Git's bytes exactly.
             cmd /d /c "git show ${commit}:scripts/$_ > `"$stage\$_`"" }
 
+Before step 2, read the staged files' difference from the installed copy (for
+example with git diff --no-index) and check it against the reviewed pull request.
+
 Step 2, in an elevated PowerShell (no Git, only a copy into a folder that only
 administrators can write; C:\ProgramData\DevEnv inherits that ACL):
 
@@ -80,6 +83,7 @@ else:
 
 
 DEFAULT_POLICY = Path(__file__).with_suffix(".json")
+RETRY_SECONDS = 30
 LIMIT_QUERY = ("--query-gpu=index,power.min_limit,power.default_limit",
                "--format=csv,noheader,nounits")
 
@@ -171,14 +175,15 @@ def gpu_limits(output):
     for line in output.splitlines():
         if not line.strip():
             continue
-        index, minimum, default = (field.strip() for field in line.split(","))
+        # A GPU without readable limits is skipped so the others can still be restored.
         try:
+            index, minimum, default = (field.strip() for field in line.split(","))
             low, normal = Decimal(minimum), Decimal(default)
-        except InvalidOperation as exc:
-            raise ValueError(f"Unavailable power limits for GPU {index}") from exc
+        except (ValueError, InvalidOperation):
+            continue
         if (not index.isascii() or not index.isdecimal() or index in limits
                 or not low.is_finite() or not normal.is_finite() or not 0 < low <= normal):
-            raise ValueError(f"Invalid power limit row for GPU {index}")
+            continue
         limits[index] = (format(low, "f"), format(normal, "f"))
     if not limits:
         raise ValueError("nvidia-smi reported no power limits")
@@ -203,6 +208,7 @@ class QuietSleep:
         self.previous_sample_at = None
         self.silent_since = None
         self.quiet = False
+        self.retry_at = 0
 
     def fan(self, config):
         exe = self.policy.fancontrol_exe
@@ -257,7 +263,9 @@ class QuietSleep:
             self.log("gpu_skipped", reason=reason, detail="not elevated")
 
         event = "exit" if self.quiet else "restore"
-        self.quiet = False
+        # A failed restore stays pending: the monitor retries it instead of leaving quiet settings.
+        self.quiet = bool(failures)
+        self.retry_at = _monotonic() + RETRY_SECONDS if failures else 0
         self.log(event, reason=reason, ok=not failures, actions=actions)
         for action, exc in failures:
             self.failure(action, exc, reason=reason)
@@ -303,6 +311,8 @@ class QuietSleep:
         if reason:
             self.silent_since = None
             if self.quiet:
+                if _monotonic() < self.retry_at:
+                    return False
                 return self.restore(reason)
 
         if valid_input and sample.audio_playing is False:
@@ -338,7 +348,8 @@ def monitor(controller):
                     number = getattr(signal, name)
                     resources.callback(signal.signal, number, signal.signal(number, stop))
             if not controller.restore("startup", discover=True):
-                return 1
+                # Keep running: the pending restore is retried while monitoring.
+                failed = True
             signals = WindowsSignals(resources, on_end_session=end_session, gpu=False)
             while not stopping:
                 sample = signals.sample()
@@ -346,7 +357,6 @@ def monitor(controller):
                     break
                 if not controller.observe(sample, time.monotonic()):
                     failed = True
-                    break
                 if not stopping:
                     time.sleep(controller.policy.poll_seconds)
         except KeyboardInterrupt:

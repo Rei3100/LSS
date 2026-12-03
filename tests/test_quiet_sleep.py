@@ -235,3 +235,24 @@ def test_restore_fails_when_fancontrol_does_not_load_the_normal_config(setup):
     assert run.controller.restore("input") is False
     failures = [fields for event, fields in run.events if event == "failure"]
     assert [failure["action"] for failure in failures] == ["fancontrol"]
+
+
+def test_failed_restore_stays_pending_and_is_retried(setup, monkeypatch):
+    run = setup(fail=DEFAULT)
+    now = [0.0]
+    monkeypatch.setattr(quiet, "_monotonic", lambda: now[0])
+    assert run.controller.restore("input") is False
+    assert run.controller.quiet is True
+    # Still inside the retry window: no new commands.
+    calls = len(run.calls)
+    now[0] = 10.0
+    assert run.controller.observe(sample(0, tick=2), 1.0) is False
+    assert len(run.calls) == calls
+    # After the window the restore runs again.
+    now[0] = 40.0
+    run.controller.observe(sample(0, tick=3), 2.0)
+    assert run.calls.count(run.fan_normal) == 2
+
+
+def test_gpu_rows_without_limits_are_skipped():
+    assert quiet.gpu_limits("0, [N/A], [N/A]\n1, 100.00, 200.00\n") == {"1": ("100.00", "200.00")}
