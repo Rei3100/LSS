@@ -581,15 +581,41 @@ def test_bundled_judges_import_inside_the_trial_copy(job, tmp_path):
 
 
 @pytest.mark.parametrize(("replacement", "error"), [
-    ({}, None),
-    ({"valid": ""}, "drops trailing components"),
-    ({"valid": "self.assertEqual(len(version_tuple('12.3.4')), 3)\n"}, "reorders components"),
-    ({"empty": ""}, "ignores empty components"),
-    ({"noninteger": ""}, "accepts noninteger components"),
-    ({"noninteger": "with self.assertRaises(ValueError):\n    version_tuple('1.2.3.4')\n"},
-     "Draft tests failed against the original version_tuple"),
-], ids=["complete", "no-valid-case", "length-only", "no-empty-case", "no-noninteger-case", "bad-assertion"])
+    pytest.param({}, None, id="complete"),
+    pytest.param({"noninteger": "with self.assertRaises(ValueError):\n    version_tuple('1.x')\n"},
+                 None, id="noninteger-at-end"),
+    pytest.param({"valid": ""}, "drops trailing components", id="no-valid-case"),
+    pytest.param({"valid": "self.assertEqual(len(version_tuple('12.3.4')), 3)\n"},
+                 "reorders components", id="length-only"),
+    pytest.param({"valid": "self.assertEqual(version_tuple('1.2.3')[-1], 3)\n"},
+                 "changes the first component", id="last-component-only"),
+    pytest.param({"valid": "version = version_tuple('1.2.3')\nself.assertEqual((version[0], version[-1]), (1, 3))\n"},
+                 "changes the middle component", id="first-and-last-only"),
+    pytest.param({"valid": "self.assertEqual(version_tuple('1.2.3')[:2], (1, 2))\n"},
+                 "changes the last component", id="first-and-middle-only"),
+    pytest.param({"valid": "self.assertEqual(version_tuple.__name__, 'version_tuple')\n"},
+                 "drops trailing components", id="name-only"),
+    pytest.param({"empty": ""}, "ignores empty components", id="no-empty-case"),
+    pytest.param({"empty": "with self.assertRaises(ValueError):\n    version_tuple('1.')\n"},
+                 "ignores empty components", id="trailing-empty-only"),
+    pytest.param({"empty": "with self.assertRaises(ValueError):\n    version_tuple('.1')\n"},
+                 "ignores empty components", id="leading-empty-only"),
+    pytest.param({"noninteger": ""}, "accepts noninteger components", id="no-noninteger-case"),
+    pytest.param({"noninteger": "with self.assertRaises(ValueError):\n    version_tuple('x')\n"},
+                 "accepts noninteger components", id="single-noninteger-only"),
+    pytest.param({"noninteger": "with self.assertRaises(ValueError):\n    version_tuple('1.2.3.4')\n"},
+                 "Draft tests failed against the original version_tuple", id="bad-assertion"),
+])
 def test_version_tests_judge_checks_behavior(replacement, error, tmp_path):
+    result = run_version_tests_judge(tmp_path, replacement)
+    if error is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1, result.stderr
+        assert error in result.stderr, result.stderr
+
+
+def run_version_tests_judge(tmp_path, replacement, preamble=""):
     job = next(job for job in BUNDLED_JOBS if job["id"] == "version-tests")
     checks = {
         "valid": "self.assertEqual(version_tuple(' +12.3.-4 '), (12, 3, -4))\n",
@@ -598,15 +624,25 @@ def test_version_tests_judge_checks_behavior(replacement, error, tmp_path):
     }
     checks.update(replacement)
     draft = (
-        "import unittest\n"
+        preamble
+        + "import unittest\n"
         "from scripts.strata_pin import version_tuple\n\n"
         "class VersionTests(unittest.TestCase):\n"
         "    def test_versions(self):\n"
         + indent("".join(checks.values()), " " * 8)
     )
-    result = run_bundled_judge(job, tmp_path, {job["outputs"][0]: draft})
-    if error is None:
-        assert result.returncode == 0, result.stderr
-    else:
-        assert result.returncode == 1, result.stderr
-        assert error in result.stderr, result.stderr
+    return run_bundled_judge(job, tmp_path, {job["outputs"][0]: draft})
+
+
+def test_version_tests_judge_loads_dataclass_with_postponed_annotations(tmp_path):
+    preamble = (
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Case:\n"
+        "    text: str\n"
+        "    expected: tuple[int, ...]\n\n"
+    )
+    valid = "case = Case('1.2.3', (1, 2, 3))\nself.assertEqual(version_tuple(case.text), case.expected)\n"
+    result = run_version_tests_judge(tmp_path, {"valid": valid}, preamble)
+    assert result.returncode == 0, result.stderr
