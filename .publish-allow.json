@@ -1173,7 +1173,9 @@
     "scripts/worktree_path_usage.py",
     "tests/test_tester_storage.py",
     "tests/test_storage_sweep_retire.py",
-    "tests/gates/test_deploy_gated.py"
+    "tests/gates/test_deploy_gated.py",
+    "scripts/away_apps.py",
+    "tests/test_away_apps.py"
   ],
   "approved_paths": {
     "THIRD_PARTY_NOTICES.md": {
