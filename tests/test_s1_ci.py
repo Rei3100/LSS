@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -98,17 +99,27 @@ def test_comment_impersonation_and_unconfigured_policy_fail(review):
 
 
 @pytest.mark.parametrize("kind,event", [(k, e) for k in "ABC" for e in ("push", "pull_request", "pull_request_review")])
-def test_result_requires_success_for_each_needed_job(kind, event, tmp_path):
+def test_result_requires_success_for_each_needed_job(kind, event):
     needs = {name: {"result": "success"} for name in ci.required_jobs(kind, event)}
     needs["classify"]["outputs"] = {"class": kind}
     assert ci.aggregate(needs, event)
     for name in needs:
-        for bad in ("skipped", "cancelled", "failure", "neutral", None):
+        for bad in ("skipped", "cancelled", "failure", "neutral", "", None):
             failed = deepcopy(needs)
             failed[name]["result"] = bad
             assert not ci.aggregate(failed, event), (name, bad)
+        missing_result = deepcopy(needs)
+        del missing_result[name]["result"]
+        assert not ci.aggregate(missing_result, event), (name, "missing result")
+        missing_job = needs.copy()
+        del missing_job[name]
+        assert not ci.aggregate(missing_job, event), (name, "missing job")
+    assert not ci.aggregate({**needs, "classify": {"result": "failure"}}, event)
     needs["unneeded"] = {"result": "skipped"}
     assert ci.aggregate(needs, event)
+    if kind == "A":
+        needs.pop("test-worker", None)
+        assert ci.aggregate(needs, event), "class A does not require test-worker"
     needs["classify"]["outputs"]["class"] = "D"
     assert not ci.aggregate(needs, event)
 
@@ -348,8 +359,62 @@ def test_form_rejects_heading_only_sections(field, content):
     assert "Missing PR field: " + field in ci.form_errors(body, "C")
 
 
+def test_pr_event_reads_shell_characters_as_literal_text(tmp_path, monkeypatch):
+    from gates.public_guard import Reporter
+
+    shell_text = " 'single quotes' \"double quotes\" $(echo dollar) `echo backtick`;\nsecond line "
+    base, head = "a" * 40, "b" * 40
+    pr = {
+        "title": "Title" + shell_text,
+        "body": "Body" + shell_text,
+        "base": {"sha": base},
+        "head": {"sha": head, "ref": "Branch" + shell_text},
+    }
+    event = {"pull_request": pr}
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setattr(sys, "argv", ["ci.py", "public-metadata"])
+
+    received_events = []
+    received_metadata = []
+
+    def record_event(value):
+        received_events.append(value)
+        return {"bootstrap": False, "base_sha": base, "head_sha": head}
+
+    monkeypatch.setattr(ci, "classify_event", record_event)
+    monkeypatch.setattr(ci, "git", lambda *_: b"")
+    monkeypatch.setattr(Reporter, "text", lambda _, path, value: received_metadata.append((path, value)))
+
+    assert ci.main() == 0
+    assert received_events == [event]
+    assert received_metadata == [("<pr-title>", pr["title"]), ("<pr-body>", pr["body"])]
+
+
+def test_workflow_run_steps_do_not_interpolate_pr_text():
+    import yaml
+
+    expressions = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+    property_index = re.compile(r"\[\s*'(\w+)'\s*\]")
+    pr_text = re.compile(
+        r"\bgithub\s*\.\s*(?:head_ref|event\s*\.\s*pull_request\s*\.\s*"
+        r"(?:title|body|head\s*\.\s*ref))\b",
+        re.IGNORECASE,
+    )
+    workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    assert workflows
+    for path in workflows:
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in workflow["jobs"].items():
+            for step_number, step in enumerate(job.get("steps", []), start=1):
+                for expression in expressions.findall(step.get("run", "")):
+                    dotted = property_index.sub(r".\1", expression)
+                    assert not pr_text.search(dotted), (path.name, job_name, step_number, expression)
+
+
 def test_pr_deciding_scripts_use_trusted_checkout():
-    import re
     import yaml
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     assert workflow["env"]["LSS_CI_REPO"] == "${{ github.workspace }}"
