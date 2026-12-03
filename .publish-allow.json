@@ -1165,7 +1165,9 @@
     "apps/desktop/src/testerTools.test.ts",
     "scripts/storage_sweep.py",
     "tests/test_tester_storage.py",
-    "tests/gates/test_deploy_gated.py"
+    "tests/gates/test_deploy_gated.py",
+    "scripts/away_apps.py",
+    "tests/test_away_apps.py"
   ],
   "approved_paths": {
     "THIRD_PARTY_NOTICES.md": {
