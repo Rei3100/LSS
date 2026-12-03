@@ -336,7 +336,7 @@ class NvidiaGpu:
 
 
 class WindowsSignals:
-    def __init__(self, resources, *, on_end_session=None):
+    def __init__(self, resources, *, on_end_session=None, gpu=True):
         self.session_resources = resources.enter_context(ExitStack())
         self.on_end_session = on_end_session
         self.display = self.audio = self.gpu = UNKNOWN
@@ -344,7 +344,7 @@ class WindowsSignals:
         self.interactive = False
         if os.name != "nt":
             return
-        smi = shutil.which("nvidia-smi")
+        smi = shutil.which("nvidia-smi") if gpu else None
         if smi:
             self.gpu = self.open(NvidiaGpu, resources, smi)
         available(self.bind_session)

@@ -1,8 +1,8 @@
 {
-  "fancontrol_exe": "%ProgramFiles(x86)%/FanControl/FanControl.exe",
+  "fancontrol_exe": "{ProgramFilesX86}/FanControl/FanControl.exe",
   "quiet_config": "quietSleep.json",
   "normal_config": "userConfig.json",
-  "nvidia_smi": "nvidia-smi",
+  "nvidia_smi": "{System}/nvidia-smi.exe",
   "graphics_clocks_mhz": null,
   "idle_seconds": 900,
   "poll_seconds": 1

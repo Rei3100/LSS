@@ -130,7 +130,8 @@ def test_monitor_restores_on_start_and_stop(setup, monkeypatch, stop_kind):
 
     monkeypatch.setattr(quiet, "signal", SimpleNamespace(SIGTERM=15, signal=register))
 
-    def open_signals(_, *, on_end_session):
+    def open_signals(_, *, on_end_session, gpu):
+        assert gpu is False
         assert run.calls == [run.fan_normal, QUERY, DEFAULT, RESET]
         readings = iter(sample(second) for second in range(4))
 

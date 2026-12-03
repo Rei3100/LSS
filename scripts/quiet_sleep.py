@@ -1,11 +1,12 @@
 """Restore normal cooling at startup and quiet the PC during silent idle time.
 
-quiet_sleep.json names the FanControl executable; environment variables are expanded.
+quiet_sleep.json names the FanControl and nvidia-smi executables; {ProgramFilesX86} and
+{System} are Windows known folders (never environment variables).
 quiet_config and normal_config are FanControl configurations in FanControl's own
 Configurations folder; quiet_config holds a gentler curve. Keep FanControl running
 in the owner's Windows session. Relative executable
-paths are resolved beside the policy. nvidia_smi may be an
-absolute path or a command on PATH. Set graphics_clocks_mhz to [min, max] to
+paths are resolved beside the policy. nvidia_smi should be an
+absolute path in an administrator-only folder. Set graphics_clocks_mhz to [min, max] to
 lock the graphics clock in quiet mode, or leave it null.
 
 The task runs with administrator rights, so it must not run code, policy or
@@ -14,9 +15,14 @@ administrators can write (C:\ProgramData\DevEnv inherits that ACL) and use the
 installed Python there. From an elevated PowerShell in the checkout:
 
     $target = 'C:\ProgramData\DevEnv\quiet-sleep\scripts'
+    git fetch origin
+    $commit = git rev-parse origin/main
     New-Item -ItemType Directory -Force $target | Out-Null
     'quiet_sleep.py', 'quiet_sleep.json', 'away_recorder.py', 'pc_state.py',
-        'dev_state.py', 'devenv_vars.py' | ForEach-Object { Copy-Item "scripts\$_" $target }
+        'dev_state.py', 'devenv_vars.py' | ForEach-Object {
+            # Copy the reviewed blob of main, not the working tree file.
+            # cmd.exe redirection keeps the bytes exactly as Git stores them.
+            cmd /c "git show ${commit}:scripts/$_ > `"$target\$_`"" }
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\DevEnv\python311\pythonw.exe' `
         -Argument "-I -B `"$target\quiet_sleep.py`""
@@ -89,8 +95,11 @@ class Policy:
                 continue
             if not isinstance(values.get(key), str) or not values[key].strip():
                 raise ValueError(f"{key} must be a nonempty string")
-        # Environment variables such as %ProgramFiles(x86)% keep machine paths out of the policy.
-        values["fancontrol_exe"] = (path.parent / os.path.expandvars(values["fancontrol_exe"])).resolve()
+        # {ProgramFilesX86} and {System} come from Windows known folders, not from the
+        # environment, which a standard process of the same account could change.
+        values["fancontrol_exe"] = (path.parent / known_folders(values["fancontrol_exe"])).resolve()
+        if "nvidia_smi" in values:
+            values["nvidia_smi"] = known_folders(values["nvidia_smi"])
         clocks = values.get("graphics_clocks_mhz")
         if clocks is not None:
             if (not isinstance(clocks, list) or len(clocks) != 2
@@ -103,6 +112,40 @@ class Policy:
             if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
                 raise ValueError("idle_seconds and poll_seconds must be positive and finite")
         return policy
+
+
+KNOWN_FOLDERS = {
+    "{ProgramFilesX86}": "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}",
+    "{System}": "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}",
+}
+
+
+def known_folder(token):
+    from ctypes import wintypes
+
+    class Guid(ctypes.Structure):
+        _fields_ = [("data1", wintypes.DWORD), ("data2", wintypes.WORD),
+                    ("data3", wintypes.WORD), ("data4", ctypes.c_ubyte * 8)]
+
+    guid = Guid()
+    ole32 = ctypes.WinDLL("ole32")
+    if ole32.CLSIDFromString(ctypes.c_wchar_p(KNOWN_FOLDERS[token]), ctypes.byref(guid)):
+        raise OSError(f"Invalid known folder {token}")
+    path = ctypes.c_wchar_p()
+    shell32 = ctypes.WinDLL("shell32")
+    if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path)):
+        raise OSError(f"Known folder {token} is unavailable")
+    try:
+        return path.value
+    finally:
+        ole32.CoTaskMemFree(path)
+
+
+def known_folders(value):
+    for token in KNOWN_FOLDERS:
+        if token in value:
+            value = value.replace(token, known_folder(token))
+    return value
 
 
 def run_hidden(args, *, cwd=None):
@@ -288,7 +331,7 @@ def monitor(controller):
                     resources.callback(signal.signal, number, signal.signal(number, stop))
             if not controller.restore("startup", discover=True):
                 return 1
-            signals = WindowsSignals(resources, on_end_session=end_session)
+            signals = WindowsSignals(resources, on_end_session=end_session, gpu=False)
             while not stopping:
                 sample = signals.sample()
                 if stopping:
