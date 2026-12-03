@@ -450,7 +450,7 @@ def test_retire_keeps_worktree_whose_objects_are_borrowed_by_the_repository(reti
     (repo / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
     (repo / ".git" / "objects" / "info" / "alternates").write_text(f"{borrowed}\n", encoding="utf-8")
     result = storage_sweep.retire_worktree(worktree, repo=repo)
-    assert (result["status"], result.get("detail")) == ("kept", "alternates_inside_worktree"), result
+    assert (result["status"], result.get("detail")) == ("kept", "alternates_present"), result
     assert borrowed.is_dir()
 
 
@@ -660,7 +660,7 @@ def test_retire_cli_failed_move_keeps_checkout_and_registration(retirement_repo,
         assert all(action not in args for action in ("remove", "repair"))
         if args[3:5] == ["worktree", "move"]:
             assert fail
-            assert args[:-1] == ["git", "-C", str(repo), "worktree", "move", str(worktree)]
+            assert args[:-1] == ["git", "-C", str(repo), "worktree", "move", "--force", "--force", str(worktree)]
             assert Path(args[-1]).parent == worktree.parent / ".retired"
             assert worktree.is_dir() and not Path(args[-1]).exists()
             raise subprocess.CalledProcessError(1, args, stderr=b"fatal: move refused\nDetails\n")
@@ -784,5 +784,5 @@ def test_retire_keeps_worktree_reached_through_other_alternates(retirement_repo,
     else:
         first.write_text(f"{target}\n", encoding="utf-8")
     result = storage_sweep.retire_worktree(worktree, repo=repo)
-    assert (result["status"], result.get("detail")) == ("kept", "alternates_inside_worktree"), result
+    assert (result["status"], result.get("detail")) == ("kept", "alternates_present"), result
     assert borrowed.is_dir()

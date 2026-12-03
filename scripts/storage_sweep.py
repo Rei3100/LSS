@@ -224,29 +224,14 @@ def retire_worktree(path, *, repo, github=False, check=False):
                 return kept("dirty", detail="core_worktree_set")
         except errors:
             return kept("dirty", detail="config_unavailable")
-        # An object store that borrows objects from inside this worktree breaks once the worktree moves.
-        # Follow alternates through further object stores and compare real paths, so case differences
-        # and junctions outside the worktree that lead back into it are caught as well.
+        # Borrowed objects can reach into this worktree by quoted paths, junctions or chains that a check
+        # cannot follow reliably, so a repository that borrows objects at all is left alone.
         try:
             common = Path(os.fsdecode(git(path, "rev-parse", "--git-common-dir").stdout).strip())
-            inside = os.path.normcase(os.path.realpath(path))
-            pending, seen = [(path / common if not common.is_absolute() else common) / "objects"], set()
-            while pending:
-                store = os.path.normcase(os.path.realpath(pending.pop()))
-                if store in seen:
-                    continue
-                seen.add(store)
-                if len(seen) > 20:
-                    return kept("dirty", detail="alternates_unavailable")
-                if store == inside or store.startswith(inside.rstrip(os.sep) + os.sep):
-                    return kept("dirty", detail="alternates_inside_worktree")
-                alternates = Path(store) / "info" / "alternates"
-                if alternates.exists():
-                    for line in alternates.read_text(encoding="utf-8").splitlines():
-                        line = line.strip()
-                        if line and not line.startswith("#"):
-                            pending.append(Path(line) if Path(line).is_absolute() else Path(store) / line)
-        except (*errors, UnicodeDecodeError):
+            info = (path / common if not common.is_absolute() else common) / "objects" / "info"
+            if any(os.path.lexists(info / name) for name in ("alternates", "http-alternates")):
+                return kept("dirty", detail="alternates_present")
+        except errors:
             return kept("dirty", detail="alternates_unavailable")
         try:
             if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
@@ -412,56 +397,63 @@ def retire_worktree(path, *, repo, github=False, check=False):
             if os.path.lexists(archive):
                 raise FileExistsError(f"Archive path already exists: {archive}")
             # Let Git finish updating its registration even if the move is slow.
+            # A locked registration is not pruned by a concurrent `git gc` while the move is half done.
+            git(repo, "worktree", "lock", "--reason", "storage sweep is archiving this worktree", str(path))
             try:
-                git(repo, "worktree", "move", str(path), str(archive), timeout=None)
-            except errors as error:
-                move_errors["move_error"] = worktree_error(error)
-                if not os.path.lexists(archive) and os.path.lexists(path):
-                    return kept("archive_move_failed", detail=move_errors["move_error"])
-
-            result["archive_path"] = str(archive)
-            try:
-                moved_original = os.path.samestat(original, archive.lstat())
-            except OSError:
-                moved_original = False
-            if not moved_original:
-                return {**result, **move_errors, "status": "error",
-                        "error": "Could not find the original worktree at the archive path"}
-
-            def failed(error, **details):
-                # Put the worktree back where it was rather than leave an unusable archive.
-                restored = False
                 try:
-                    if not os.path.lexists(path):
-                        os.rename(archive, path)
-                        with suppress(*errors):
-                            git(repo, "worktree", "repair", str(path))
-                        restored = (worktree_link_matches(registration_gitdir, path / ".git")
-                                    and git_root_is(path))
-                except OSError as rename_error:
-                    details["restore_error"] = str(rename_error)
-                return {**result, **move_errors, **details, "status": "error", "error": error,
-                        "restored": restored}
-
-            issues = inconsistent_links()
-            if issues:
-                try:
-                    git(repo, "worktree", "repair", str(archive))
+                    git(repo, "worktree", "move", "--force", "--force", str(path), str(archive), timeout=None)
                 except errors as error:
-                    move_errors["repair_error"] = worktree_error(error)
+                    move_errors["move_error"] = worktree_error(error)
+                    if not os.path.lexists(archive) and os.path.lexists(path):
+                        return kept("archive_move_failed", detail=move_errors["move_error"])
+
+                result["archive_path"] = str(archive)
+                try:
+                    moved_original = os.path.samestat(original, archive.lstat())
+                except OSError:
+                    moved_original = False
+                if not moved_original:
+                    return {**result, **move_errors, "status": "error",
+                            "error": "Could not find the original worktree at the archive path"}
+
+                def failed(error, **details):
+                    # Put the worktree back where it was rather than leave an unusable archive.
+                    restored = False
+                    try:
+                        if not os.path.lexists(path):
+                            os.rename(archive, path)
+                            with suppress(*errors):
+                                git(repo, "worktree", "repair", str(path))
+                            restored = (worktree_link_matches(registration_gitdir, path / ".git")
+                                        and git_root_is(path))
+                    except OSError as rename_error:
+                        details["restore_error"] = str(rename_error)
+                    return {**result, **move_errors, **details, "status": "error", "error": error,
+                            "restored": restored}
+
                 issues = inconsistent_links()
-            if issues:
-                return failed("Git worktree links are inconsistent after archiving",
-                              registration_path=str(gitdir), inconsistencies=issues)
-            # Per-worktree config such as core.worktree can still name the old path.
-            if not git_root_is(archive):
-                return failed("Git cannot use the archived worktree")
-            # The objects HEAD needs must still be readable from the archive.
-            try:
-                git(archive, "cat-file", "-e", "HEAD^{commit}")
-                git(archive, "status", "--porcelain")
-            except errors:
-                return failed("Git cannot read the archived worktree's objects")
+                if issues:
+                    try:
+                        git(repo, "worktree", "repair", str(archive))
+                    except errors as error:
+                        move_errors["repair_error"] = worktree_error(error)
+                    issues = inconsistent_links()
+                if issues:
+                    return failed("Git worktree links are inconsistent after archiving",
+                                  registration_path=str(gitdir), inconsistencies=issues)
+                # Per-worktree config such as core.worktree can still name the old path.
+                if not git_root_is(archive):
+                    return failed("Git cannot use the archived worktree")
+                # The objects HEAD needs must still be readable from the archive.
+                try:
+                    git(archive, "cat-file", "-e", "HEAD^{commit}")
+                    git(archive, "status", "--porcelain")
+                except errors:
+                    return failed("Git cannot read the archived worktree's objects")
+            finally:
+                # The registration keeps its folder name, so its lock file is found wherever the worktree is.
+                with suppress(OSError):
+                    (gitdir / "locked").unlink()
     except errors as error:
         return kept("archive_move_failed", detail=worktree_error(error))
     return {**result, "status": "archived"}
