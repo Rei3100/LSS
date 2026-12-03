@@ -32,6 +32,7 @@ def policy(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(tiers, "free_gb", lambda _: 40)
     return dict(local_state_root=str(tmp_path / "state"), hot_volume=str(tmp_path.anchor),
+                maintenance_task="Test Storage Sweep",
                 storage_budget=dict(floor_gb=30, default_job_gb=5))
 
 
@@ -174,7 +175,7 @@ def test_live_nudge_uses_existing_task_outside_lock_and_throttles(policy, monkey
     with budget.reserve(0, paths=[tmp_path], archive_paths=[tmp_path / "outputs"], policy=policy):
         pass
     assert len(calls) == 1
-    assert calls[0][0] == ["schtasks.exe", "/Run", "/TN", "LSS Storage Tiers"]
+    assert calls[0][0] == ["schtasks.exe", "/Run", "/TN", policy["maintenance_task"]]
     assert calls[0][1]["timeout"] == 10
     assert calls[0][1]["creationflags"] == subprocess.CREATE_NO_WINDOW
     assert calls[0][1]["errors"] == "replace"
