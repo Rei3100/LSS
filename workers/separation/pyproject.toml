@@ -36,7 +36,7 @@ an-separation = "an_separation.__main__:main"
 include = ["an_separation*", "vendor.msst*", "vendor.sam_audio*", "vendor.sfc_locoformer*"]
 
 [tool.setuptools.package-data]
-an_separation = ["models.toml"]
+an_separation = ["models.toml", "runtime_pins.json"]
 "vendor.msst" = ["LICENSE"]
 "vendor.sam_audio" = ["LICENSE-*"]
 "vendor.sfc_locoformer" = ["LICENSE"]

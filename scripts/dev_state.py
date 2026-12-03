@@ -63,11 +63,11 @@ def dev_evidence_root(checkout_root: Path | None = None) -> Path:
 
 
 def require_evidence_writable(path: Path) -> None:
-    """Refuse test mutations inside the real Evidence home, including via links.
+    """Refuse test mutations inside the Evidence home and protected roots.
 
     Reading historical Evidence is allowed. Call before creating, changing,
-    moving or deleting an Evidence output; temporary outputs outside the real
-    home remain writable. Outside test mode this helper does nothing.
+    moving or deleting an Evidence output; temporary outputs outside the
+    protected paths remain writable. Outside test mode this helper does nothing.
     """
     if devenv_vars.get("TEST_MODE") != "1":
         return
@@ -77,7 +77,8 @@ def require_evidence_writable(path: Path) -> None:
     # and a link into the home must not let a temporary-looking path mutate it.
     lexical_home = Path(os.path.abspath(home))
     lexical_target = Path(os.path.abspath(target))
-    if (lexical_target.is_relative_to(lexical_home)
+    if (_protected_in_test(os.fspath(target), protect_unconfigured=False)
+            or lexical_target.is_relative_to(lexical_home)
             or target.resolve().is_relative_to(home.resolve())):
         raise PermissionError("Tests may only read the real development Evidence home")
 
@@ -103,13 +104,13 @@ def require_owned_for_deletion(checkout_root: Path | None = None) -> Path:
     return state
 
 
-def _protected_in_test(value: str) -> bool:
+def _protected_in_test(value: str, *, protect_unconfigured: bool = True) -> bool:
     if devenv_vars.get("TEST_MODE") != "1":
         return False
     items = [item.strip() for item in devenv_vars.get("PROTECTED_STATE_ROOTS", default="").split(os.pathsep)
              if item.strip()]
     if not items:
-        return True
+        return protect_unconfigured
     try:
         target = Path(value).resolve()
         lexical_target = Path(os.path.abspath(value))
