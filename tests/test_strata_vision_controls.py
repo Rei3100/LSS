@@ -1,27 +1,12 @@
 """Image-path calibration rejects bad embeddings and UNKNOWN/ABSENT conflation."""
-try:
-    from scripts.dev_state import dev_evidence_root
-except ModuleNotFoundError:  # Direct execution outside the checkout root.
-    from dev_state import dev_evidence_root
-
-import importlib.util
-from pathlib import Path
 import struct
 
 import pytest
 
-ARTIFACTS = dev_evidence_root(Path(__file__).resolve().parents[1]) / 'release-evidence/strata-matrix-20261029'
+from tests.strata_evidence_import import load_strata_evidence
 
-
-def load(name):
-    spec = importlib.util.spec_from_file_location(name, ARTIFACTS / (name + '.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-cpu = load('vision_cpu')
-language = load('vision_language')
+cpu = load_strata_evidence('vision_cpu')
+language = load_strata_evidence('vision_language')
 
 
 def test_complete_finite_embedding_is_accepted(tmp_path):

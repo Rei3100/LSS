@@ -173,7 +173,8 @@ def write_settings(tmp_path):
         path.write_bytes((ROOT / name).read_bytes())
 
 
-def test_env_check_missing_optional_and_no_values(tmp_path):
+def test_env_check_missing_optional_and_no_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(env_check, "GATE_HOME", tmp_path / "missing-gates")
     result = env_check.check(tmp_path, {})
     assert result["status"] == "UNKNOWN"
     write_settings(tmp_path)
@@ -184,6 +185,20 @@ def test_env_check_missing_optional_and_no_values(tmp_path):
     assert str(tmp_path) not in json.dumps(result)
     (tmp_path / ".codex/hooks.json").write_text("invalid")
     assert env_check.check(tmp_path, {})["status"] == "FAIL"
+
+
+def test_env_check_reports_an_unreadable_gate_manifest(tmp_path, monkeypatch):
+    manifest = tmp_path / "gates-manifest.json"
+    is_file = Path.is_file
+
+    def check_file(path):
+        if path == manifest:
+            raise PermissionError("gate manifest is unreadable")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check_file)
+    result = env_check.check(tmp_path, {"LSS_DEPLOY_GATE_HOME": str(tmp_path)})
+    assert result["checks"]["gate_manifest"] == result["status"] == "FAIL"
 
 
 def copy_rules(tmp_path, name="dev-gates.rules"):
