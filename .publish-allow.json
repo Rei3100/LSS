@@ -883,6 +883,7 @@
     "tests/test_strata_contract_trial.py",
     "tests/test_strata_dev.py",
     "tests/test_strata_evidence.py",
+    "tests/strata_evidence_import.py",
     "tests/test_strata_hardware_confirm.py",
     "tests/test_strata_hardware_tune.py",
     "tests/test_strata_ledger.py",
@@ -1604,7 +1605,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "2436be0c6026569f458930a3f665721c35d89316",
+      "blob_oid": "734114fd9bd59c42cdd9a8922b95a3e7f68ac47b",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
