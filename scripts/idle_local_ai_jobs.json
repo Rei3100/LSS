@@ -23,7 +23,8 @@
     "copy_files": [
       "scripts/idle_local_ai_checks.py",
       "scripts/dev_state.py",
-      "scripts/devenv_vars.py"
+      "scripts/devenv_vars.py",
+      "gates/protected_env.py"
     ],
     "max_tokens": 4096
   },
@@ -51,7 +52,8 @@
     "copy_files": [
       "scripts/idle_local_ai_checks.py",
       "scripts/dev_state.py",
-      "scripts/devenv_vars.py"
+      "scripts/devenv_vars.py",
+      "gates/protected_env.py"
     ],
     "max_tokens": 4096
   },
@@ -79,7 +81,8 @@
       ]
     },
     "copy_files": [
-      "scripts/idle_local_ai_checks.py"
+      "scripts/idle_local_ai_checks.py",
+      "gates/protected_env.py"
     ],
     "max_tokens": 4096
   },
@@ -193,7 +196,8 @@
       ]
     },
     "copy_files": [
-      "scripts/idle_local_ai_checks.py"
+      "scripts/idle_local_ai_checks.py",
+      "gates/protected_env.py"
     ],
     "max_tokens": 4096
   },
