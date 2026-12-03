@@ -924,6 +924,8 @@ def test_interrupted_discard_keeps_marker_and_can_be_retried(candidate, pending_
     removed = freeze.shutil.rmtree
 
     def locked(path, *args, **kwargs):
+        # Remove part of the copy first, as a real removal does before it reaches a locked file.
+        next(file for file in Path(path).rglob("*") if file.is_file()).unlink()
         raise PermissionError("locked by another process")
 
     monkeypatch.setattr(freeze.shutil, "rmtree", locked)
