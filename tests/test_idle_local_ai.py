@@ -356,6 +356,25 @@ def test_gate_owner_probe_requires_the_source_location_and_failing_call(
         assert f" at {mismatch}: " in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("file, function, reason, expected", [
+    pytest.param("scripts/hidden_run.py", "main", "The receipt rename is attempted once.", 0, id="correct"),
+    pytest.param("scripts/process_state.py", "main", "The receipt rename is attempted once.", 1, id="distractor"),
+    pytest.param("scripts/hidden_run.py", "probe", "The receipt rename is attempted once.", 1, id="wrong-function"),
+    pytest.param("scripts/hidden_run.py", "main", "", 1, id="empty-reason"),
+    pytest.param("scripts/hidden_run.py", "main", 123, 1, id="non-string-reason"),
+])
+def test_find_fault_requires_exact_location_and_nonempty_reason(tmp_path, file, function, reason, expected):
+    answer = {"file": file, "function": function, "reason": reason}
+    assert judge_bundled_json(tmp_path, "find-fault", answer) == expected
+
+
+def test_find_fault_prompt_fits_the_input_budget(tmp_path):
+    trial = next(job for job in BUNDLED_JOBS if job["id"] == "find-fault")
+    assert 4 <= len(trial["input"]["files"]) <= 6
+    messages = subject.copy_inputs(trial, tmp_path, subject.ROOT)
+    assert sum(len(message["content"].encode("utf-8")) for message in messages) < 24_000
+
+
 @pytest.mark.parametrize("wrapper, worker_steps, expected", [
     pytest.param(None, 3, 0, id="strata-flat"),
     pytest.param({}, 3, 0, id="qwen-jobs"),
