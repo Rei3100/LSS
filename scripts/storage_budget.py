@@ -278,7 +278,7 @@ def nudge(policy, *, reason, log=print):
             result = dict(status="requested", requested_at=time.time(), reason=reason)
             _write(path, result)
         # Never launch under the registry mutex: the task may immediately scan it.
-        completed = subprocess.run(["schtasks.exe", "/Run", "/TN", "LSS Storage Tiers"],
+        completed = subprocess.run(["schtasks.exe", "/Run", "/TN", policy["maintenance_task"]],
                                    capture_output=True, text=True, timeout=10,
                                    encoding="oem" if os.name == "nt" else "utf-8", errors="replace",
                                    creationflags=subprocess.CREATE_NO_WINDOW)
