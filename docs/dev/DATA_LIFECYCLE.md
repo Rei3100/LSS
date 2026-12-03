@@ -8,14 +8,14 @@
 ## Prepare a local release
 
 1. Build from a clean checkout of the exact integrated commit with `npm run tauri -- build` from the desktop package. Set `CARGO_TARGET_DIR` outside the checkout. Build the worker with `scripts/build_worker_runtime.ps1 -OutputDirectory <temporary-directory>`. Keep the build record with the full commit and the bundle identity produced below. Place copies of `audio-next.exe`, `runtime/worker-<12-hex>/` and `models/` in a private candidate directory outside the checkout and deployment root. Copy every model asset pinned by that commit, including file-backed configs and auxiliary files.
-2. Freeze the candidate and prepare a separate, empty temporary directory for acceptance. This example works for a first deployment. For an update, add `--rollback $env:AN_RELEASE_ROLLBACK` to the freeze command and set the variable to the full bundle identity from the deployment root's `current.txt`.
+2. Freeze the candidate and prepare a separate, empty temporary directory for acceptance. Set `AN_DEPLOY_ROOT` to the existing deployment directory. This example works for a first deployment. For an update, add `--rollback $env:AN_RELEASE_ROLLBACK` to the freeze command and set the variable to the full bundle identity from the deployment root's `current.txt`. The freeze stops if `--rollback` does not match the deployment root's `current.txt`.
 
    ```powershell
-   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --commit $env:AN_RELEASE_COMMIT --worker $env:AN_RELEASE_WORKER
+   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --commit $env:AN_RELEASE_COMMIT --worker $env:AN_RELEASE_WORKER --deploy-root $env:AN_DEPLOY_ROOT
    $acceptanceExe = python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --prepare-acceptance $env:AN_ACCEPT_COPY
    ```
 
-   Set `AN_EVIDENCE_DIR` to a directory outside the checkout and `AN_ACCEPT_REAL_INPUT` to an authorized local recording. Run this command from a standard (non-elevated) session:
+   Set `AN_EVIDENCE_DIR` to a directory outside the checkout and the acceptance copy. Set `AN_ACCEPT_REAL_INPUT` to an authorized local recording. Run this command from a standard (non-elevated) session:
 
    ```powershell
    python -B tests/acceptance/run_acceptance.py --exe $acceptanceExe --deployed-worker
@@ -30,8 +30,10 @@
    Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
 
    ```powershell
-   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance
+   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance --discard-acceptance-copy $env:AN_ACCEPT_COPY
    ```
+
+   The command discards the copy after recording the passing receipt. If acceptance fails, keep `result.json` and the logs in `AN_EVIDENCE_DIR` and run the same command with only `--discard-acceptance-copy $env:AN_ACCEPT_COPY` as the action. The discard action requires a matching ownership marker and refuses a copy that fails any validation check.
 
    If a stage fails once, use `--prepare-acceptance` to copy the same frozen candidate to a new empty directory and rerun the entire acceptance suite from the beginning. Record only the `result.json` from one complete run in which all required stages passed. Do not edit `result.json` or combine stages from different runs. The gate accepts a single acceptance receipt hash for the approved bundle. If two consecutive runs fail, stop deployment of that candidate and document the failures in an issue. Keep the evidence directories from the failed runs and list them in the build record and release Evidence alongside the directory for the recorded run, if there is one. Apply the same retry, stop and evidence rules to acceptance after step 5. For that retry, run the full suite again against the same deployed bundle and keep its evidence separately from the receipt already recorded for deployment.
 

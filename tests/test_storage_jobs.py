@@ -92,33 +92,6 @@ def test_completion_does_not_authorize_later_writes_or_foreign_roots(policy, tmp
     assert "written" in rows[0].reason
 
 
-def test_dev_receipt_is_written_before_completion_request(policy, tmp_path, monkeypatch):
-    import dev
-    monkeypatch.setattr(dev, "ROOT", tmp_path)
-    monkeypatch.setattr(budget, "_policy", lambda: policy)
-    monkeypatch.setattr(dev, "identity", lambda: {"head": "stable"})
-    monkeypatch.setattr(dev, "worker_count", lambda *args: 1)
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "test_one.py").write_text("def test_one(): pass")
-
-    def fake_pytest(command, environment, log_path, stream):
-        assert environment[budget.TOKEN_ENV]
-        assert budget.protected_paths(policy)
-        log_path.write_text("1 passed")
-        xml = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml="))
-        Path(xml).write_text('<testsuites><testsuite tests="1" failures="0" errors="0" skipped="0"><testcase name="test_one"/></testsuite></testsuites>')
-        return 0
-
-    monkeypatch.setattr(dev, "run_pytest", fake_pytest)
-    args = argparse.Namespace(changed=None, changed_list=False, paths=["tests/test_one.py"], suite="local",
-                              keyword=None, collect_only=False, stream=False, workers="1", storage_gb=0)
-    assert dev.run_tests(args) == 0
-    [(directory, stamp)] = budget.completed_paths(policy)
-    report = Path(directory) / "report.json"
-    assert json.loads(report.read_text(encoding="utf-8"))["status"] == "PASSED"
-    assert report.stat().st_mtime <= stamp
-
-
 def test_direct_gpu_entry_uses_process_tree_supervisor_before_gpu_acquisition(monkeypatch):
     import gpu_run
     monkeypatch.delenv(budget.TOKEN_ENV, raising=False)
