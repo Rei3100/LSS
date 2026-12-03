@@ -1,8 +1,10 @@
-"""Inspect approved development storage and optionally remove expired caches."""
+"""Inspect development storage, archive worktrees and explicitly remove old archives."""
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,7 @@ except ImportError:
     import devenv_vars
 
 POLICY = json.loads(Path(__file__).with_name("storage_policy.json").read_text(encoding="utf-8"))["development_sweep"]
+WORKTREE_ARCHIVES = ".retired"
 
 
 def linked(info):
@@ -40,7 +43,7 @@ def real_directory(path):
     return True
 
 
-def measure(path, *, allow_root_gitfile=False):
+def measure(path, *, allow_root_gitfile=False, fingerprint=None):
     def visit(directory, info, allow_gitfile=False):
         has_git = directory.name.casefold() == ".git"
         if linked(info):
@@ -49,10 +52,16 @@ def measure(path, *, allow_root_gitfile=False):
             return info.st_size, info.st_mtime, False, has_git
         size, newest, has_link = 0, info.st_mtime, False
         bare_entries = set()
-        for child in directory.iterdir():
+        children = directory.iterdir()
+        for child in children if fingerprint is None else sorted(children):
             child_info = child.lstat()
             name = os.path.normcase(child.name)
             regular = stat.S_ISREG(child_info.st_mode)
+            # Git can rewrite the linked worktree's own .git file during a move.
+            if fingerprint is not None and not (allow_gitfile and name == ".git" and regular):
+                record = (child.relative_to(path).as_posix(), child_info.st_ino, child_info.st_mode,
+                          child_info.st_size, child_info.st_mtime_ns)
+                fingerprint.update(json.dumps(record).encode("ascii") + b"\n")
             if name == os.path.normcase("HEAD") and regular:
                 bare_entries.add("HEAD")
             elif name in ("objects", "refs") and stat.S_ISDIR(child_info.st_mode):
@@ -95,9 +104,9 @@ def registered_worktrees():
     return protected
 
 
-def retirement_command(command, *, cwd=None, env=None, check=True):
+def retirement_command(command, *, cwd=None, env=None, check=True, timeout=30):
     return subprocess.run(
-        command, cwd=cwd, env=env, capture_output=True, check=check, timeout=30,
+        command, cwd=cwd, env=env, capture_output=True, check=check, timeout=timeout,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
 
@@ -176,7 +185,16 @@ def worktree_registration(path, listing):
 
 
 def retire_worktree(path, *, repo, github=False, check=False):
-    """Check a registered linked worktree and let Git remove it when eligible."""
+    """Move an eligible linked worktree to its archive with Git."""
+    return _manage_worktree(path, repo=repo, github=github, check=check, purge=False)
+
+
+def purge_retired_worktree(path, *, repo, github=False, check=False):
+    """Remove an eligible archive after its retention period."""
+    return _manage_worktree(path, repo=repo, github=github, check=check, purge=True)
+
+
+def _manage_worktree(path, *, repo, github, check, purge):
     path = Path(os.path.abspath(path))
     env = retirement_environment()
     errors = (OSError, subprocess.SubprocessError, ValueError)
@@ -187,31 +205,37 @@ def retire_worktree(path, *, repo, github=False, check=False):
     def failed(message, **details):
         return {"path": str(path), "status": "error", "error": message, **details}
 
-    def git(directory, *args, check=True):
-        return retirement_command(["git", "-C", str(directory), *args], env=env, check=check)
+    def git(directory, *args, check=True, timeout=30):
+        return retirement_command(["git", "-C", str(directory), *args], env=env, check=check, timeout=timeout)
 
-    def dirty(directory):
+    def registration_at_path():
+        listing = git(repo, "worktree", "list", "--porcelain", "-z").stdout
+        return worktree_registration(path, listing)
+
+    def dirty():
         try:
-            if git(directory, "status", "--porcelain", "--untracked-files=all").stdout:
+            if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
                 return kept("dirty")
         except errors:
             return kept("dirty", detail="status_unavailable")
         return None
 
-    def inspect(directory):
+    def inspect(fingerprint=None):
         try:
-            size, _, has_link, has_git = measure(directory, allow_root_gitfile=True)
+            size, newest, has_link, has_git = measure(
+                path, allow_root_gitfile=True, fingerprint=fingerprint,
+            )
         except (OSError, RecursionError):
-            return 0, kept("contains_link", detail="link_check_unavailable")
+            return None, kept("contains_link", detail="link_check_unavailable")
         if has_git:
-            return 0, kept("contains_nested_git")
+            return None, kept("contains_nested_git")
         if has_link:
-            return 0, kept("contains_link")
+            return None, kept("contains_link")
 
         try:
-            ignored = git(directory, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").stdout
+            ignored = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").stdout
         except errors:
-            return 0, kept("ignored_content", detail="ignored_list_unavailable")
+            return None, kept("ignored_content", detail="ignored_list_unavailable")
         names = set(POLICY["worktree_regenerable"])
         suffixes = tuple(POLICY["worktree_regenerable_suffixes"])
         items = []
@@ -224,33 +248,31 @@ def retire_worktree(path, *, repo, github=False, check=False):
                     if len(items) == 10:
                         break
         if items:
-            return 0, kept("ignored_content", items=items)
-        return size, None
+            return None, kept("ignored_content", items=items)
+        return (size, newest), None
 
-    def check_use(directory):
+    def check_use():
         try:
             processes = running_processes()
         except errors:
             return kept("process_list_unavailable")
-        targets = {os.path.normcase(str(candidate)).casefold() for candidate in (path, directory)}
+        target = os.path.normcase(str(path)).casefold()
         for process in processes:
             references = [process["ExecutablePath"]]
             # The current command already passed the working-directory check.
             if process["ProcessId"] != os.getpid():
                 references.append(process["CommandLine"])
-            if any(value and any(target in os.path.normcase(value).casefold() for target in targets)
-                   for value in references):
+            if any(value and target in os.path.normcase(value).casefold() for value in references):
                 return kept("in_use")
         try:
-            if worktree_paths_in_use(directory, env=env):
+            if worktree_paths_in_use(path, env=env):
                 return kept("in_use")
         except errors:
             return kept("process_paths_unavailable")
         return None
 
     try:
-        listing = git(repo, "worktree", "list", "--porcelain", "-z").stdout
-        registration, detail = worktree_registration(path, listing)
+        registration, detail = registration_at_path()
         if registration is None:
             return kept("not_registered", detail=detail) if detail else kept("not_registered")
         if Path.cwd().resolve().is_relative_to(path):
@@ -262,7 +284,29 @@ def retire_worktree(path, *, repo, github=False, check=False):
         return kept("not_registered", detail="registration_unavailable")
     branch, head = registration
 
-    if blocked := dirty(path):
+    if purge != (path.parent.name.casefold() == WORKTREE_ARCHIVES):
+        return kept("not_archived" if purge else "already_archived")
+
+    if purge:
+        receipt = archive_receipt(path)
+        try:
+            info = receipt.lstat()
+            if linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
+                raise ValueError("Invalid worktree archive record")
+            record = json.loads(receipt.read_text(encoding="utf-8"))
+            archived_at = record["archived_at_ns"]
+            if type(archived_at) is not int or archived_at <= 0:
+                raise ValueError("Invalid worktree archive time")
+            fingerprint_at_archive = record["fingerprint"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return kept("archive_record_unavailable")
+        days = POLICY.get("retired_worktree_days", 7)
+        if type(days) not in (int, float) or not 0 <= days < float("inf"):
+            return failed("retired_worktree_days must be a finite, nonnegative number")
+        if time.time_ns() - archived_at <= days * 86_400 * 10**9:
+            return kept("archive_too_recent")
+
+    if blocked := dirty():
         return blocked
 
     try:
@@ -276,78 +320,78 @@ def retire_worktree(path, *, repo, github=False, check=False):
     if not merged:
         return kept("not_merged_or_unchecked")
 
-    size, blocked = inspect(path)
+    _, blocked = inspect()
     if blocked:
         return blocked
-    if blocked := check_use(path):
+    if blocked := check_use():
         return blocked
-    if check:
-        return {"path": str(path), "status": "would_remove", "bytes": size}
-
-    # Rename on the same volume so writes through the old path cannot reach the
-    # directory being removed. Keep Git's path unchanged during the checks.
-    quarantine = path.with_name(f".worktree-retire-{uuid4().hex}")
+    if blocked := dirty():
+        return blocked
+    fingerprint = sha256()
     try:
-        path.rename(quarantine)
-    except PermissionError:
-        return kept("in_use", detail="quarantine_move_unavailable")
-    except OSError:
-        return failed("Could not move worktree before rechecking")
-
-    def restore(result, *, repair=False):
-        try:
-            # In particular, preserve a new directory a writer created at the old path.
-            if os.path.lexists(path):
-                raise FileExistsError(path)
-            quarantine.rename(path)
-        except OSError:
-            try:
-                if real_directory(quarantine):
-                    git(repo, "worktree", "repair", str(quarantine))
-            except errors:
-                return failed("Could not restore or register moved worktree", quarantine_path=str(quarantine))
-            return failed("Could not restore moved worktree", quarantine_path=str(quarantine))
-        if repair:
-            try:
-                git(repo, "worktree", "repair", str(path))
-            except errors:
-                return failed("Restored worktree directory but could not repair its Git registration")
-        return result
-
-    try:
-        if not real_directory(quarantine) or not os.path.samestat(original, quarantine.lstat()):
-            return restore(kept("not_registered", detail="worktree_directory_changed"))
-    except OSError:
-        return restore(kept("not_registered", detail="worktree_directory_changed"))
-    # Check for handles that survived the rename before reading the contents again.
-    if blocked := check_use(quarantine):
-        return restore(blocked)
-    if blocked := dirty(quarantine):
-        return restore(blocked)
-    size, blocked = inspect(quarantine)
-    if blocked:
-        return restore(blocked)
-
-    try:
-        git(repo, "worktree", "repair", str(quarantine))
-        listing = git(repo, "worktree", "list", "--porcelain", "-z").stdout
-        updated, detail = worktree_registration(quarantine, listing)
+        updated, detail = registration_at_path()
+        if updated is None:
+            return kept("not_registered", detail=detail or "registration_changed")
+        if updated != registration:
+            return kept("not_merged_or_unchecked", detail="registration_changed")
+        if not os.path.samestat(original, path.lstat()):
+            return kept("not_registered", detail="worktree_directory_changed")
     except errors:
-        return restore(failed("Could not register moved worktree"), repair=True)
-    if updated is None:
-        return restore(kept("not_registered", detail=detail or "registration_unavailable"), repair=True)
-    if updated != registration:
-        return restore(kept("not_merged_or_unchecked"), repair=True)
+        return kept("not_registered", detail="registration_unavailable")
+    fingerprint.update(f"{original.st_dev}:{original.st_ino}:{head}\n".encode("ascii"))
+    measured, blocked = inspect(fingerprint)
+    if blocked:
+        return blocked
+    size, newest = measured
+    fingerprint = fingerprint.hexdigest()
+    if purge and (fingerprint != fingerprint_at_archive or newest > archived_at / 10**9):
+        return kept("archive_changed")
+    if check:
+        return {"path": str(path), "status": "would_remove" if purge else "would_archive", "bytes": size}
+    result = {"path": str(path), "branch": branch, "head": head, "bytes": size}
 
+    if purge:
+        try:
+            with pinned_directory(path.parent):
+                retirement_command(["git", "-c", "core.longpaths=true", "-C", str(repo),
+                                    "worktree", "remove", str(path)], env=env)
+                receipt.unlink(missing_ok=True)
+        except errors as error:
+            remaining = {"remaining_path": str(path)} if os.path.lexists(path) else {}
+            return failed(worktree_error(error), **remaining)
+        return {**result, "status": "removed"}
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = path.parent / WORKTREE_ARCHIVES / f"{path.name}-{stamp}"
     try:
-        retirement_command(["git", "-c", "core.longpaths=true", "-C", str(repo),
-                            "worktree", "remove", str(quarantine)], env=env)
-    except subprocess.CalledProcessError as error:
+        archive.parent.mkdir(exist_ok=True)
+        with pinned_directory(archive.parent):
+            if os.path.lexists(archive):
+                raise FileExistsError(f"Archive path already exists: {archive}")
+            # Let Git finish updating its registration even if the move is slow.
+            git(repo, "worktree", "move", str(path), str(archive), timeout=None)
+            result.update(status="archived", archive_path=str(archive))
+            record = {"archived_at_ns": time.time_ns(), "fingerprint": fingerprint}
+            with archive_receipt(archive).open("x", encoding="utf-8") as handle:
+                json.dump(record, handle)
+    except errors as error:
+        if result.get("status") == "archived":
+            return {**result, "detail": "archive_record_unavailable"}
+        moved = {"archive_path": str(archive)} if not os.path.lexists(path) and os.path.lexists(archive) else {}
+        return kept("archive_move_failed", detail=worktree_error(error), **moved)
+    return result
+
+
+def archive_receipt(path):
+    return path.with_name(f"{path.name}.json")
+
+
+def worktree_error(error):
+    if isinstance(error, subprocess.CalledProcessError):
         lines = os.fsdecode(error.stderr or b"").splitlines()
-        return restore(failed(lines[0] if lines else "Git worktree remove failed"), repair=True)
-    except (OSError, subprocess.SubprocessError):
-        return restore(failed("Git worktree remove could not complete"), repair=True)
-    return {"path": str(path), "status": "removed", "branch": branch, "head": head, "bytes": size}
+        if lines:
+            return lines[0]
+    return str(error)
 
 
 OWNER_MARKER = ".storage-owner"
@@ -581,23 +625,28 @@ def main(argv=None):
     mode.add_argument("--run-pytest", nargs=argparse.REMAINDER, metavar="PYTEST_ARGS",
                       help="Run pytest with its own temporary output under the development root")
     mode.add_argument("--retire-worktree", action="append", metavar="PATH",
-                      help="Remove an unused worktree whose branch has been merged")
+                      help="Archive an unused worktree whose branch has been merged")
+    mode.add_argument("--purge-retired-worktree", action="append", metavar="PATH",
+                      help="Remove an unchanged worktree archive after its retention period")
     parser.add_argument("--github", action="store_true", help="Check merged pull requests on GitHub")
-    parser.add_argument("--check", action="store_true", help="Report eligible worktrees without removing them")
+    parser.add_argument("--check", action="store_true", help="Preview worktree archiving or removal")
     args = parser.parse_args(argv)
-    if (args.github or args.check) and not args.retire_worktree:
-        parser.error("--github and --check require --retire-worktree")
-    if args.retire_worktree:
+    paths = args.retire_worktree or args.purge_retired_worktree
+    if (args.github or args.check) and not paths:
+        parser.error("--github and --check require --retire-worktree or --purge-retired-worktree")
+    if paths:
         repo = Path(__file__).resolve().parent.parent
+        action = retire_worktree if args.retire_worktree else purge_retired_worktree
         failed = False
-        for path in args.retire_worktree:
-            row = retire_worktree(path, repo=repo, github=args.github, check=args.check)
+        for path in paths:
+            row = action(path, repo=repo, github=args.github, check=args.check)
             print(json.dumps(row))
             failed |= row["status"] == "error"
         return int(failed)
     if args.run_pytest is not None:
-        if any(arg.split("=", 1)[0] == "--retire-worktree" for arg in args.run_pytest):
-            parser.error("--run-pytest and --retire-worktree are mutually exclusive")
+        if any(arg.split("=", 1)[0] in {"--retire-worktree", "--purge-retired-worktree"}
+               for arg in args.run_pytest):
+            parser.error("--run-pytest cannot be combined with worktree archiving or removal")
         root = Path(devenv_vars.get(POLICY["root_env"], default=""))
         if os.name != "nt" or root.drive.upper() != "D:" or not root.is_absolute() or ".." in root.parts:
             parser.error("An absolute development root on drive D: is required")

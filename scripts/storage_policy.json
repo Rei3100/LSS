@@ -144,6 +144,7 @@
   "dependency_inventory_about": "Disabled in scheduled cleanup: machine-wide dependency inspection does not reclaim bytes and needlessly visits unrelated applications. Explicit read-only inventory remains available; historical errors are retained.",
   "development_sweep": {
     "root_env": "WORK_ROOT",
+    "retired_worktree_days": 7,
     "worktree_regenerable": [
       "target",
       "node_modules",
