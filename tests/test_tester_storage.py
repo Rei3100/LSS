@@ -389,7 +389,7 @@ def test_retire_keeps_unmerged_branch_offline(retirement_repo):
     assert worktree.is_dir()
 
 
-@pytest.mark.parametrize("response", ["match", "different_head", "empty", "multiple", "unavailable"])
+@pytest.mark.parametrize("response", ["match", "different_head", "other_base", "empty", "multiple", "unavailable"])
 def test_retire_checks_exact_squash_merge_head(retirement_repo, monkeypatch, response):
     repo, worktree = retirement_repo
     head = commit_topic(worktree)
@@ -404,11 +404,12 @@ def test_retire_checks_exact_squash_merge_head(retirement_repo, monkeypatch, res
     def fake_gh(args, **kwargs):
         if args[0] != "gh":
             return command(args, **kwargs)
-        assert args == ["gh", "pr", "list", "--state", "merged", "--head", "topic",
-                        "--json", "number,headRefOid,headRefName", "--limit", "5"]
+        assert args == ["gh", "pr", "list", "--state", "merged", "--base", "main", "--head", "topic",
+                        "--json", "number,headRefOid,headRefName,baseRefName", "--limit", "5"]
         assert kwargs["cwd"] == repo
         github_calls.append(args)
-        pull = {"number": 1, "headRefOid": head, "headRefName": "topic"}
+        pull = {"number": 1, "headRefOid": head, "headRefName": "topic",
+                "baseRefName": "release" if response == "other_base" else "main"}
         if response == "unavailable":
             raise subprocess.TimeoutExpired(args, 30)
         pulls = [] if response == "empty" else [pull]
@@ -439,6 +440,20 @@ def test_retire_reports_error_when_archive_config_names_old_path(retirement_repo
     assert result["status"] == "error", result
     assert result["error"] == "Git cannot use the archived worktree"
     assert result["head"] == head and Path(result["archive_path"]).is_dir()
+
+
+def test_retire_keeps_worktree_whose_config_points_git_elsewhere(retirement_repo, tmp_path):
+    repo, worktree = retirement_repo
+    commit_topic(worktree)
+    git_in(repo, "merge", "--ff-only", "topic")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    git_in(repo, "config", "extensions.worktreeConfig", "true")
+    git_in(worktree, "config", "--worktree", "core.worktree", str(elsewhere))
+    (worktree / "topic.txt").write_text("uncommitted", encoding="utf-8")
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert (result["status"], result.get("detail")) == ("kept", "worktree_root_mismatch"), result
+    assert (worktree / "topic.txt").read_text(encoding="utf-8") == "uncommitted"
 
 
 @pytest.mark.parametrize("relative", ["target/output", ".state/output", "private.log"])

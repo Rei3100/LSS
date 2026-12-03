@@ -118,8 +118,8 @@ def retirement_environment():
 
 def merged_pull_requests(repo, branch):
     result = retirement_command(
-        ["gh", "pr", "list", "--state", "merged", "--head", branch,
-         "--json", "number,headRefOid,headRefName", "--limit", "5"],
+        ["gh", "pr", "list", "--state", "merged", "--base", "main", "--head", branch,
+         "--json", "number,headRefOid,headRefName,baseRefName", "--limit", "5"],
         cwd=repo, env=retirement_environment(),
     )
     return json.loads(result.stdout)
@@ -207,7 +207,17 @@ def retire_worktree(path, *, repo, github=False, check=False):
         listing = git(repo, "worktree", "list", "--porcelain", "-z").stdout
         return worktree_registration(path, listing)
 
+    def git_root_is(directory):
+        # Per-worktree config such as core.worktree can point Git at another directory.
+        try:
+            top = os.fsdecode(git(directory, "rev-parse", "--show-toplevel").stdout).strip()
+            return bool(top) and os.path.samestat(os.stat(top), os.stat(directory))
+        except errors:
+            return False
+
     def dirty():
+        if not git_root_is(path):
+            return kept("dirty", detail="worktree_root_mismatch")
         try:
             if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
                 return kept("dirty")
@@ -296,7 +306,7 @@ def retire_worktree(path, *, repo, github=False, check=False):
         if not merged and github:
             pulls = merged_pull_requests(repo, branch)
             merged = (isinstance(pulls, list) and len(pulls) == 1 and isinstance(pulls[0], dict)
-                      and pulls[0].get("headRefOid") == head)
+                      and pulls[0].get("headRefOid") == head and pulls[0].get("baseRefName") == "main")
     except errors:
         merged = False
     if not merged:
@@ -380,12 +390,9 @@ def retire_worktree(path, *, repo, github=False, check=False):
                         "error": "Git worktree links are inconsistent after archiving",
                         "registration_path": str(gitdir), "inconsistencies": issues}
             # Per-worktree config such as core.worktree can still name the old path.
-            try:
-                git(archive, "status", "--porcelain")
-            except errors as error:
+            if not git_root_is(archive):
                 return {**result, **move_errors, "status": "error",
-                        "error": "Git cannot use the archived worktree",
-                        "detail": worktree_error(error)}
+                        "error": "Git cannot use the archived worktree"}
     except errors as error:
         return kept("archive_move_failed", detail=worktree_error(error))
     return {**result, "status": "archived"}
