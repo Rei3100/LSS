@@ -2,6 +2,7 @@
 
 Pass --worker-runtime and --rust-exe for a deployed release, and use a matching
 frontend checkout's node_modules with --node-modules. JSON goes to stdout.
+Exit status is 1 for missing notices and 2 for unchecked coverage alone.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tomllib
 from urllib.parse import unquote, urlsplit
 
@@ -22,6 +24,7 @@ SECTIONS = {
     "python": "Python runtime packages",
     "vendor": "Vendored worker code",
 }
+DESKTOP_MANIFEST = Path("apps/desktop/src-tauri/Cargo.toml")
 TEXT_NAME = re.compile(
     r"(?i)(?:licen[cs]es?|unlicen[cs]e|notices?|copying|copyright|authors|third[-_ ]?party)"
     r"(?:$|[._ -])|(?i:.*[_-]licen[cs]e(?:$|[._ -]))"
@@ -85,24 +88,78 @@ def entry(ecosystem, name, version, source, licence, texts, scope):
     }
 
 
-def rust_inventory(root, registry, executable):
+def cargo_package_key(package):
+    return package["name"], package["version"], package.get("source")
+
+
+def rust_production_packages(root):
+    manifest = root / DESKTOP_MANIFEST
+    command = ["cargo", "metadata", "--offline", "--locked", "--format-version", "1",
+               "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", str(manifest)]
+    result = subprocess.run(
+        command, cwd=root, capture_output=True, check=True, encoding="utf-8", timeout=60,
+        env={**os.environ, "RUSTUP_AUTO_INSTALL": "0"},
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    metadata = json.loads(result.stdout)
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    desktop, = (package_id for package_id, package in packages.items()
+                if Path(package["manifest_path"]) == manifest)
+    pending = [desktop]
+    visited = set()
+    shipped = set()
+    while pending:
+        package_id = pending.pop()
+        if package_id in visited:
+            continue
+        visited.add(package_id)
+        package = packages[package_id]
+        if package["source"] is not None:
+            shipped.add(cargo_package_key(package))
+        pending.extend(dep["pkg"] for dep in nodes[package_id]["deps"]
+                       if any(kind["kind"] is None for kind in dep["dep_kinds"]))
+    return shipped
+
+
+def rust_inventory(root, registry, executable, unchecked):
     lock = root / "Cargo.lock"
-    if not lock.is_file():
+    if not lock.exists() and not (root / DESKTOP_MANIFEST).exists() and executable is None:
         return
+    try:
+        packages = [cargo_package_key(item) for item in toml(lock)["package"]]
+        if not packages:
+            raise ValueError("Cargo.lock contains no packages")
+    except (OSError, KeyError, TypeError, ValueError):
+        unchecked.append({"ecosystem": "rust", "reason": "Cannot read packages from Cargo.lock"})
+        return
+
+    production = None
+    try:
+        resolved = rust_production_packages(root)
+        if not resolved.issubset(packages):
+            raise ValueError("Resolved packages are missing from Cargo.lock")
+        production = resolved
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        unchecked.append({"ecosystem": "rust", "reason":
+                          "Cannot resolve desktop dependencies with offline Windows cargo metadata"})
+
     indexes = sorted(registry.glob("index.crates.io-*"))
     # A source path in the executable is positive evidence only. Crates can
     # contribute linked code without leaving their paths in a release build.
     embedded = set()
-    if executable:
-        embedded = set(re.findall(
-            rb"registry[/\\]src[/\\][\w.-]+[/\\]([\w.+-]+)[/\\]",
-            executable.read_bytes(),
-        ))
-    for item in toml(lock).get("package", ()):
-        source = item.get("source")
+    if executable is not None:
+        try:
+            embedded = {match.decode() for match in re.findall(
+                rb"registry[/\\]src[/\\][\w.-]+[/\\]([\w.+-]+)[/\\]",
+                executable.read_bytes(),
+            )}
+        except OSError:
+            unchecked.append({"ecosystem": "rust", "reason": "Cannot read the supplied Rust executable"})
+    unmatched_embedded = embedded.copy()
+    for name, version, source in packages:
         if not source:
             continue
-        name, version = item["name"], item["version"]
         stem = f"{name}-{version}"
         metadata, texts = {}, []
         if source.startswith("registry+") and "crates.io" in source:
@@ -121,8 +178,19 @@ def rust_inventory(root, registry, executable):
                     if path.is_file():
                         texts.append(path)
                 break
-        scope = "desktop-executable" if stem.encode() in embedded else "cargo-lock"
+        if stem in embedded:
+            unmatched_embedded.discard(stem)
+            scope = "desktop-executable"
+        elif production is None:
+            scope = "unchecked"
+        elif (name, version, source) in production:
+            scope = "desktop-production"
+        else:
+            scope = "cargo-lock"
         yield entry("rust", name, version, source, metadata.get("license"), texts, scope)
+    if unmatched_embedded:
+        unchecked.append({"ecosystem": "rust", "reason": "Executable crate paths missing from Cargo.lock",
+                          "crates": sorted(unmatched_embedded)})
 
 
 def npm_inventory(root, modules):
@@ -259,7 +327,7 @@ def missing_notices(items, notices):
             name, version = match.groups()
             documented.add((section, name.casefold(), version))
     return [item for item in items
-            if item["scope"] != "cargo-lock" and item["notice_required"] is not False
+            if item["scope"] not in {"cargo-lock", "unchecked"} and item["notice_required"] is not False
             and (item["ecosystem"], item["name"].casefold(), item["version"]) not in documented]
 
 
@@ -277,16 +345,20 @@ def main():
             parser.error(f"not a directory: {path}")
     root = args.root.resolve()
     modules = args.node_modules or root / "apps/desktop/node_modules"
+    unchecked = []
     items = [
-        *rust_inventory(root, args.cargo_registry, args.rust_exe),
+        *rust_inventory(root, args.cargo_registry, args.rust_exe, unchecked),
         *npm_inventory(root, modules),
         *python_inventory(root, args.worker_runtime),
         *vendor_inventory(root, args.worker_runtime),
     ]
     notices = root / "THIRD_PARTY_NOTICES.md"
     missing = missing_notices(items, notices.read_text(encoding="utf-8") if notices.is_file() else "")
-    print(json.dumps({"inventory": items, "missing_notices": missing}, indent=2))
+    print(json.dumps({"inventory": items, "missing_notices": missing, "unchecked": unchecked}, indent=2))
+    if missing:
+        return 1
+    return 2 if unchecked else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
