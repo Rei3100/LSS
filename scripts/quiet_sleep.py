@@ -207,7 +207,7 @@ class Policy:
     fancontrol_exe: Path
     quiet_config: str
     normal_config: str
-    nvidia_smi: str = "nvidia-smi"
+    nvidia_smi: str
     graphics_clocks_mhz: tuple[int, int] | None = None
     idle_seconds: float = 900
     poll_seconds: float = 1
@@ -217,15 +217,17 @@ class Policy:
     def load(cls, path):
         values = json.loads(path.read_text(encoding="utf-8-sig"))
         for key in ("fancontrol_exe", "quiet_config", "normal_config", "nvidia_smi"):
-            if key == "nvidia_smi" and key not in values:
-                continue
             if not isinstance(values.get(key), str) or not values[key].strip():
                 raise ValueError(f"{key} must be a nonempty string")
         # {ProgramFilesX86} and {System} come from Windows known folders, not from the
         # environment, which a standard process of the same account could change.
-        values["fancontrol_exe"] = (path.parent / known_folders(values["fancontrol_exe"])).resolve()
-        if "nvidia_smi" in values:
-            values["nvidia_smi"] = known_folders(values["nvidia_smi"])
+        # The elevated task runs these programs, so a bare name or relative path (searched or resolved
+        # in places another account may write) is refused.
+        for key in ("fancontrol_exe", "nvidia_smi"):
+            if not Path(known_folders(values[key])).is_absolute():
+                raise ValueError(f"{key} must be an absolute path or start with a known folder")
+        values["fancontrol_exe"] = Path(known_folders(values["fancontrol_exe"])).resolve()
+        values["nvidia_smi"] = known_folders(values["nvidia_smi"])
         clocks = values.get("graphics_clocks_mhz")
         if clocks is not None:
             if (not isinstance(clocks, list) or len(clocks) != 2
@@ -329,6 +331,8 @@ class QuietSleep:
         self.gpu_state_path = state_directory / GPU_STATE_FILE
         # Commands that succeeded in this process take precedence over a failed state write.
         self.clock_locks = {}
+        # GPUs whose power limit is already back; a retry must never set it again.
+        self.power_restored = set()
         self.previous_tick = None
         self.previous_sample_at = None
         self.silent_since = None
@@ -383,8 +387,12 @@ class QuietSleep:
             limit = record.get("power_limit")
             if (not GPU_UUID.fullmatch(uuid) or not isinstance(limit, str)
                     or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", limit) or Decimal(limit) <= 0
-                    or type(record.get("locked")) is not bool):
+                    or type(record.get("locked")) is not bool
+                    or type(record.get("power_restored", False)) is not bool):
                 raise ValueError("Invalid quiet sleep GPU state")
+            if uuid in self.power_restored and not record.get("power_restored"):
+                record["power_restored"] = True
+                changed = True
             locked = self.clock_locks.get(uuid, record["locked"])
             if locked != record["locked"]:
                 record["locked"] = locked
@@ -422,10 +430,17 @@ class QuietSleep:
                 # Power limits first: they outlast the session, while clocks and fans matter less.
                 restored = set()
                 for uuid, record in originals.items():
-                    power = record["power_limit"]
-                    if attempt(f"gpu_power_{uuid}", power, self.gpu, "-i", uuid, "-pl", power,
-                               deadline=deadline) is not None or f"gpu_power_{uuid}" in actions:
+                    if record.get("power_restored"):
                         restored.add(uuid)
+                        continue
+                    power = record["power_limit"]
+                    attempt(f"gpu_power_{uuid}", power, self.gpu, "-i", uuid, "-pl", power,
+                            deadline=deadline)
+                    if f"gpu_power_{uuid}" in actions:
+                        restored.add(uuid)
+                        self.power_restored.add(uuid)
+                        record["power_restored"] = True
+                        state_changed = True
                 for uuid, record in originals.items():
                     if record["locked"]:
                         action = f"gpu_clocks_{uuid}"
@@ -472,8 +487,12 @@ class QuietSleep:
                 raise ValueError("Cannot re-enter quiet mode while recorded GPU limits are unavailable")
             for uuid, limit in limits.items():
                 # Limits are only changed after this record is written, so the current limit is the owner's.
-                originals.setdefault(uuid, {"power_limit": limit.current, "locked": False})
+                record = originals.setdefault(uuid, {"power_limit": limit.current, "locked": False})
+                if record.pop("power_restored", False) or uuid in self.power_restored:
+                    # Its limit was already returned, so the current limit is the owner's again.
+                    record["power_limit"] = limit.current
             pc_state.write_state(self.gpu_state_path, originals)
+            self.power_restored.difference_update(limits)
         self.fan(self.policy.quiet_config)
         actions["fancontrol"] = self.policy.quiet_config
         if self.elevated:
