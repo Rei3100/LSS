@@ -919,6 +919,22 @@ def test_record_acceptance_failure_leaves_copy(candidate, acceptance_copy, capsy
     assert (root / gate.MANIFEST).read_bytes() == manifest
 
 
+def test_interrupted_discard_keeps_marker_and_can_be_retried(candidate, pending_acceptance, acceptance_copy,
+                                                             monkeypatch):
+    removed = freeze.shutil.rmtree
+
+    def locked(path, *args, **kwargs):
+        raise PermissionError("locked by another process")
+
+    monkeypatch.setattr(freeze.shutil, "rmtree", locked)
+    with pytest.raises(SystemExit):
+        discard(candidate, acceptance_copy)
+    assert (acceptance_copy / freeze.STORAGE_OWNER).is_file()
+    monkeypatch.setattr(freeze.shutil, "rmtree", removed)
+    discard(candidate, acceptance_copy)
+    assert not acceptance_copy.exists()
+
+
 def test_discard_pending_copy_keeps_failed_acceptance_evidence(candidate, acceptance_copy, tmp_path):
     _, root, _, _ = candidate
     evidence = tmp_path / "evidence"

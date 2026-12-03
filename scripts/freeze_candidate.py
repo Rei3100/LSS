@@ -160,7 +160,12 @@ def discard_acceptance_copy(repo, root, copy):
     location = comparable_path(copy)
     gate.require(not any(comparable_path(exe).is_relative_to(location) for exe in gate.running_executables()),
                  f"An executable is running from the acceptance copy: {copy}")
-    shutil.rmtree(copy)
+    # Remove the payload first and the ownership marker last, so an interrupted removal (for example a
+    # file locked by another process) leaves a copy that a later run still recognises and can discard.
+    if "releases" in entries:
+        shutil.rmtree(copy / "releases")
+    (copy / STORAGE_OWNER).unlink()
+    copy.rmdir()
     print(json.dumps({"discarded": str(copy), "bundle_id": identity, "bytes": size}))
 
 
