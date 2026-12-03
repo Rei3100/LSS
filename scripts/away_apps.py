@@ -1,6 +1,6 @@
 """Free physical RAM by gracefully closing restorable apps in the owner's desktop."""
 from collections import defaultdict, deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import ctypes as C
 from ctypes import wintypes as W
 from dataclasses import asdict, dataclass, replace
@@ -21,7 +21,8 @@ POLICY_FILE = "idle-local-ai-away-apps-policy.json"
 RESTORE_FILE = "idle-local-ai-away-apps-restore.json"
 IO_SECONDS = 60
 CLOSE_SECONDS = 20
-RESTORE_SECONDS = 10 * 60
+RELAUNCH_SECONDS = 10
+RELAUNCH_ATTEMPTS = 3
 DEFAULT_IO_BYTES_PER_MINUTE = 256 * 1024
 GAME_LAUNCHERS = frozenset({
     "steam.exe", "epicgameslauncher.exe",
@@ -75,6 +76,18 @@ def is_local_path(value):
     return path.is_absolute() and len(path.drive) == 2 and path.drive.endswith(":")
 
 
+def matches(exe, patterns):
+    path = exe.replace("/", "\\").casefold()
+    name = PureWindowsPath(path).name
+    return any(fnmatchcase(name, pattern) or fnmatchcase(path, pattern) for pattern in patterns)
+
+
+def matches_closable(app, patterns):
+    path = app.exe.replace("/", "\\").casefold()
+    return (app.name.casefold() in patterns
+            or any(fnmatchcase(path, pattern) for pattern in patterns if "\\" in pattern))
+
+
 @dataclass(frozen=True)
 class App:
     pid: int
@@ -98,6 +111,8 @@ class Restart:
     cwd: str
     owner: str
     requested_at: float = 0
+    attempts: int = 0
+    relaunched: tuple[int, int, float] | None = None
 
     def __post_init__(self):
         if (type(self.pid) is not int or self.pid <= 0 or type(self.created) is not int
@@ -106,8 +121,15 @@ class Restart:
                            for path in (self.exe, self.cwd))
                 or not isinstance(self.args, list)
                 or not all(isinstance(arg, str) and "\0" not in arg for arg in self.args)
-                or type(self.requested_at) not in (int, float) or not math.isfinite(self.requested_at)):
+                or type(self.requested_at) not in (int, float) or not math.isfinite(self.requested_at)
+                or type(self.attempts) is not int or not 0 <= self.attempts <= RELAUNCH_ATTEMPTS):
             raise ValueError("Invalid app restore entry")
+        if self.relaunched is not None:
+            if (not self.attempts or not isinstance(self.relaunched, (tuple, list)) or len(self.relaunched) != 3
+                    or not all(type(value) is int and value > 0 for value in self.relaunched[:2])
+                    or type(self.relaunched[2]) not in (int, float) or not math.isfinite(self.relaunched[2])):
+                raise ValueError("Invalid app relaunch identity")
+            object.__setattr__(self, "relaunched", tuple(self.relaunched))
 
 
 def unsaved(titles):
@@ -122,22 +144,28 @@ class AwayApps:
         self.log = log
         self.clock = clock
         self.sleep = sleep
-        self.launched = set()
+        self.unwritten_launches = {}
 
     def policy_settings(self):
         policy = read_json(self.policy, None)
         if policy is None and not self.policy.exists():
-            policy = {"protected": list(REQUIRED_PROTECTION),
+            policy = {"protected": list(REQUIRED_PROTECTION), "closable": [],
                       "read_bytes_per_minute": DEFAULT_IO_BYTES_PER_MINUTE}
             pc_state.write_state(self.policy, policy)
-        if (not isinstance(policy, dict) or not isinstance(policy.get("protected"), list)
-                or not all(isinstance(name, str) and name.strip() for name in policy["protected"])
-                or type(policy.get("read_bytes_per_minute")) is not int
-                or policy["read_bytes_per_minute"] < 0):
+        if not isinstance(policy, dict):
             raise ValueError("Invalid away-app policy")
-        patterns = set(REQUIRED_PROTECTION)
-        patterns.update(name.strip().replace("/", "\\").casefold() for name in policy["protected"])
-        return patterns, policy["read_bytes_per_minute"]
+        threshold = policy.get("read_bytes_per_minute")
+        if type(threshold) is not int or threshold < 0:
+            raise ValueError("Invalid away-app I/O threshold")
+
+        def patterns(values):
+            if not isinstance(values, list) or not all(isinstance(name, str) and name.strip() for name in values):
+                raise ValueError("Invalid away-app executable patterns")
+            return {name.strip().replace("/", "\\").casefold() for name in values}
+
+        protected = set(REQUIRED_PROTECTION) | patterns(policy.get("protected"))
+        closable = patterns(policy.get("closable", []))
+        return protected, closable, min(threshold, DEFAULT_IO_BYTES_PER_MINUTE)
 
     def read_journal(self):
         rows = read_json(self.journal, [])
@@ -151,37 +179,68 @@ class AwayApps:
     def save(self, records):
         pc_state.write_state(self.journal, [asdict(record) for record in records])
 
-    def restore(self, reason):
+    def restore(self, reason, *, owner_away):
         """Return whether all entries for this user have been resolved."""
         records = self.read_journal()
-        for record in list(records):
+        for index, record in enumerate(records):
             if record.owner != self.desktop.owner:
                 continue
             app = PureWindowsPath(record.exe).name
             key = (record.pid, record.created)
-            try:
-                already_launched = key in self.launched
-                still_running = not already_launched and self.desktop.running(record)
-                if still_running and 0 <= self.clock() - record.requested_at < RESTORE_SECONDS:
-                    continue  # A restarted runner may find a recent WM_CLOSE in flight.
-                if not still_running and not already_launched:
-                    self.desktop.launch(record)
-                    self.launched.add(key)
-                    self.log("relaunched", app=app, reason=reason)
-            except OSError:
-                self.log("relaunch_failed", app=app, reason=reason)
-                continue
-            remaining = [entry for entry in records if entry is not record]
-            try:
-                self.save(remaining)
-            except OSError:
-                self.log("restore_failed", app=app, reason="could not update app restore journal")
-                continue
-            records = remaining
-            self.launched.discard(key)
-        return not any(record.owner == self.desktop.owner for record in records)
 
-    def reclaim(self, need_ram, min_commit, checkpoint, log, *, before_post=lambda: True):
+            def update(entry):
+                updated = records.copy()
+                updated[index] = entry
+                self.save([row for row in updated if row is not None])
+                records[index] = entry
+
+            try:
+                record = self.unwritten_launches.get(key, record)
+                if self.desktop.running(record):
+                    if not owner_away:
+                        update(None)
+                        self.log("restore_dropped", app=app, reason="original process still running")
+                else:
+                    self.restore_exited(record, key, app, reason, update)
+            except OSError:
+                self.log("restore_failed", app=app, reason="could not check process or update restore journal")
+        return not any(record is not None and record.owner == self.desktop.owner for record in records)
+
+    def restore_exited(self, record, key, app, reason, update):
+        failure = "relaunch attempt did not finish"
+        if record.relaunched is None and record.attempts < RELAUNCH_ATTEMPTS:
+            record = replace(record, attempts=record.attempts + 1)
+            update(record)
+            try:
+                pid, created = self.desktop.launch(record)
+            except OSError:
+                failure = "could not start a running process"
+            else:
+                record = replace(record, relaunched=(pid, created, self.clock()))
+                self.unwritten_launches[key] = record
+                update(record)
+                self.unwritten_launches.pop(key, None)
+        if record.relaunched is not None:
+            pid, created, started = record.relaunched
+            remaining = RELAUNCH_SECONDS - (self.clock() - started)
+            if remaining > 0:
+                self.sleep(min(remaining, RELAUNCH_SECONDS))
+            if self.desktop.running(replace(record, pid=pid, created=created)):
+                update(None)
+                self.unwritten_launches.pop(key, None)
+                self.log("relaunched", app=app, reason=reason)
+                return
+            record = replace(record, relaunched=None)
+            failure = "relaunched process exited before verification"
+        if record.attempts >= RELAUNCH_ATTEMPTS:
+            update(None)
+            self.log("restore_dropped", app=app, reason=f"{failure} (attempt limit reached)")
+        else:
+            update(record)
+            self.log("relaunch_failed", app=app, reason=failure, attempt=record.attempts)
+        self.unwritten_launches.pop(key, None)
+
+    def reclaim(self, need_ram, min_commit, checkpoint, log, *, before_post=lambda: True, allow_close=True):
         """Try each eligible app once and measure available RAM after every close."""
         def memory_status():
             checkpoint()
@@ -202,20 +261,19 @@ class AwayApps:
                 return "blocked"
             return "ready" if ram >= need_ram else "shortfall"
 
-        patterns, threshold = self.policy_settings()
+        protected, closable, threshold = self.policy_settings()
         records = self.read_journal()
         status = memory_status()
-        if status != "shortfall":
-            return status == "ready"
-        if self.desktop.total_ram() < need_ram:
-            log("skipped", reason="model needs more RAM than the PC has installed")
+        if status == "blocked":
             return False
+        if allow_close and status == "shortfall" and self.desktop.total_ram() < need_ram:
+            log("skipped", reason="model needs more RAM than the PC has installed")
+            allow_close = False
         candidates = []
+        unlisted = []
         for app in sorted(self.desktop.apps(), key=lambda app: -app.working_set):
             reason = app.protected
-            if not reason and any(fnmatchcase(value, pattern)
-                                  for value in (app.name.casefold(), app.exe.casefold())
-                                  for pattern in patterns):
+            if not reason and matches(app.exe, protected):
                 reason = "protected executable"
             if not reason and unsaved(app.titles):
                 reason = "unsaved window title"
@@ -223,10 +281,13 @@ class AwayApps:
                 reason = "close already requested"
             if reason:
                 log("skipped", app=app.name, reason=reason)
-            else:
+            elif not matches_closable(app, closable):
+                unlisted.append(app)
+            elif allow_close:
                 candidates.append(app)
-        if not candidates:
-            return False
+        observed = candidates + unlisted
+        if not observed or (status == "ready" and not unlisted):
+            return status == "ready"
 
         # Sample the process tree while waiting and closing. Use the latest sample
         # at least a minute old as a baseline, including browser network helpers.
@@ -235,7 +296,7 @@ class AwayApps:
         def sample():
             now = self.clock()
             if not history or now - history[-1][0] >= 1:
-                history.append((now, self.desktop.io_snapshot(candidates)))
+                history.append((now, self.desktop.io_snapshot(observed)))
                 while len(history) > 1 and now - history[1][0] >= IO_SECONDS:
                     history.popleft()
 
@@ -259,23 +320,41 @@ class AwayApps:
         while self.clock() - history[0][0] < IO_SECONDS:
             self.sleep(1)
             status = memory_status()
-            if status != "shortfall":
+            if status == "blocked" or (status == "ready" and not unlisted):
                 return status == "ready"
             sample()
+
+        def skip_reason(app):
+            return self.desktop.tree_protection(app, protected) or io_skip_reason(app)
+
+        def restart_candidate(app):
+            try:
+                reason = skip_reason(app)
+            except OSError:
+                reason = "process tree information unavailable"
+            if reason:
+                log("skipped", app=app.name, reason=reason)
+                return None
+            try:
+                return self.desktop.restart_info(app)
+            except (OSError, ValueError):
+                log("skipped", app=app.name, reason="restart information unavailable")
+                return None
+
+        for app in unlisted:
+            checkpoint()
+            sample()
+            if restart_candidate(app) is not None:
+                log("would_close", app=app.name, working_set_bytes=app.working_set,
+                    reason="not on the closable list")
 
         for app in candidates:
             status = memory_status()
             if status != "shortfall":
                 return status == "ready"
             sample()
-            reason = io_skip_reason(app)
-            if reason:
-                log("skipped", app=app.name, reason=reason)
-                continue
-            try:
-                record = self.desktop.restart_info(app)
-            except (OSError, ValueError):
-                log("skipped", app=app.name, reason="restart information unavailable")
+            record = restart_candidate(app)
+            if record is None:
                 continue
             status = memory_status()
             if status != "shortfall":
@@ -296,7 +375,7 @@ class AwayApps:
                 try:
                     if memory_status() != "shortfall":
                         return False
-                    reason = io_skip_reason(app)
+                    reason = skip_reason(app)
                     checkpoint()
                     return reason is None
                 except Exception:
@@ -304,6 +383,7 @@ class AwayApps:
                     discard_unposted()
                     raise
 
+            reason = None
             try:
                 closed = self.desktop.close(app, observe_close, timeout=CLOSE_SECONDS, confirm=confirm,
                                             before_post=before_post)
@@ -504,11 +584,7 @@ class WindowsDesktop:
             exe = f"PID {pid}"
             try:
                 with self.process(pid) as handle:
-                    path = C.create_unicode_buffer(32768)
-                    size = W.DWORD(len(path))
-                    if not self.image(handle, 0, path, C.byref(size)):
-                        raise OSError("Process image unavailable")
-                    exe = path.value
+                    exe = self.image_path(handle)
                     if self.sid(handle) != self.owner:
                         yield App(pid, 0, exe, 0, protected="different Windows user")
                         continue
@@ -544,6 +620,13 @@ class WindowsDesktop:
                 return True
         return False
 
+    def image_path(self, handle):
+        path = C.create_unicode_buffer(32768)
+        size = W.DWORD(len(path))
+        if not self.image(handle, 0, path, C.byref(size)):
+            raise OSError("Process image unavailable")
+        return path.value
+
     def fullscreen(self, hwnd):
         if self.iconic(hwnd):
             return False
@@ -560,34 +643,58 @@ class WindowsDesktop:
         return (bounds.left <= screen.left and bounds.top <= screen.top
                 and bounds.right >= screen.right and bounds.bottom >= screen.bottom)
 
+    @staticmethod
+    def process_children(table):
+        children = defaultdict(list)
+        for pid, (parent, _) in table.items():
+            children[parent].append(pid)
+        return children
+
+    def process_tree(self, app, table, children):
+        seen, pending = set(), [app.pid]
+        while pending:
+            pid = pending.pop()
+            if pid in seen or pid not in table:
+                raise OSError("Process tree changed")
+            seen.add(pid)
+            with self.process(pid) as handle:
+                created = self.created(handle)
+                if pid == app.pid and created != app.created:
+                    raise OSError("Process identity changed")
+                # Toolhelp can retain a parent PID after its original process exits.
+                if pid != app.pid and created < app.created:
+                    continue
+                yield pid, created, handle
+            pending.extend(children[pid])
+
+    def tree_protection(self, app, protected):
+        from .local_llm import process_table
+
+        table = process_table()
+        if self.has_game_launcher(app.pid, table):
+            return "game launcher or descendant"
+        with closing(self.process_tree(app, table, self.process_children(table))) as processes:
+            for pid, _, handle in processes:
+                if matches(table[pid][1], protected) or matches(self.image_path(handle), protected):
+                    return "protected executable" if pid == app.pid else "protected descendant"
+        return None
+
     def io_snapshot(self, apps):
         from .local_llm import process_table
 
         table = process_table()
-        children = defaultdict(list)
-        for pid, (parent, _) in table.items():
-            children[parent].append(pid)
+        children = self.process_children(table)
         result = {}
         for app in apps:
-            counters, seen, pending = {}, set(), [app.pid]
+            counters = {}
             try:
-                while pending:
-                    pid = pending.pop()
-                    if pid in seen or pid not in table:
-                        raise OSError("Process tree changed")
-                    seen.add(pid)
-                    with self.process(pid) as handle:
-                        created = self.created(handle)
-                        # Toolhelp can retain a parent PID after its original process exits.
-                        if pid != app.pid and created < app.created:
-                            continue
+                with closing(self.process_tree(app, table, children)) as processes:
+                    for pid, created, handle in processes:
                         io = IoCounters()
-                        if ((pid == app.pid and created != app.created)
-                                or not self.io(handle, C.byref(io))):
+                        if not self.io(handle, C.byref(io)):
                             raise OSError("Process I/O counters unavailable")
                         # A download writes what it receives, so count writes as well as reads.
                         counters[pid, created] = io.read_bytes + io.write_bytes
-                    pending.extend(children[pid])
             except OSError:
                 continue
             result[app.pid] = counters
@@ -660,13 +767,13 @@ class WindowsDesktop:
         with self.process(app.pid, self.QUERY | self.SYNCHRONIZE) as handle:
             if self.created(handle) != app.created or self.sid(handle) != self.owner:
                 raise CloseNotSent("process identity changed")
-            if not confirm():
-                raise CloseNotSent("admission conditions changed")
             windows = self.windows().get(app.pid, [])
             if unsaved(title for _, title, _, _ in windows):
                 raise CloseNotSent("unsaved window title")
             if any(main and self.fullscreen(hwnd) for hwnd, _, _, main in windows):
                 raise CloseNotSent("fullscreen window")
+            if not confirm():
+                raise CloseNotSent("admission conditions changed")
             posted = False
             for hwnd, _, _, main in windows:
                 pid = W.DWORD()
@@ -709,6 +816,11 @@ class WindowsDesktop:
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 1  # SW_SHOWNORMAL
-        subprocess.Popen([record.exe, *record.args], executable=record.exe, cwd=record.cwd,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         startupinfo=startup)
+        process = subprocess.Popen([record.exe, *record.args], executable=record.exe, cwd=record.cwd,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   startupinfo=startup)
+        with self.process(process.pid) as handle:
+            created = self.created(handle)
+        if process.poll() is not None:
+            raise OSError("Relaunched process exited at startup")
+        return process.pid, created

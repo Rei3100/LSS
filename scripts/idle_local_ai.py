@@ -13,9 +13,11 @@ Re-add a job with a new engine or model to measure it again. The first use of
 the queue adds the bundled trials once. Only passing patches enter the patch
 directory. The latest 200 attempts are saved in idle-local-ai-records.json
 next to the queue, including failed patches for diagnosis.
-The console runner restores away apps before processing its queue at startup.
+The console runner checks pending app restores at startup and while polling input.
 Its development state holds idle-local-ai-away-apps-policy.json, with protected
-executable names or path patterns and read_bytes_per_minute (default 256 KiB per 60 s).
+and closable executable names or path patterns. Closable defaults to an empty list,
+and protected patterns take precedence. The I/O limit is at most 256 KiB per 60 s.
+The report includes eligible apps omitted from the closable list.
 Windows read and write I/O counters include disk and device I/O as well as network I/O.
 """
 from __future__ import annotations
@@ -364,9 +366,23 @@ def report(queue, ledger):
         for model in sorted({row["model"] for row in trials}):
             runs = [row for row in trials if row["model"] == model]
             print(f"  {model}: {sum(row['status'] == 'PASS' for row in runs)}/{len(runs)} passed")
+    would_close = defaultdict(list)
     for row in idle_rows:
-        if "event" in row:
-            print(" ".join(str(row[key]) for key in ("at", "trial", "event", "app", "reason") if key in row))
+        if row.get("event") == "would_close":
+            would_close[row["app"].casefold()].append(row["working_set_bytes"])
+        elif "event" in row:
+            fields = ("at", "trial", "event", "app", "reason")
+            line = " ".join(str(row[key]) for key in fields if key in row)
+            if "attempt" in row:
+                line += f" (attempt {row['attempt']})"
+            if row["event"] == "would_close_total":
+                line += f" {row['working_set_bytes']:,} bytes total working set"
+            print(line)
+    if would_close:
+        print("Eligible unlisted apps by peak working set:")
+        for app, sizes in sorted(would_close.items(), key=lambda item: (-max(item[1]), item[0])):
+            count = len(sizes)
+            print(f"  {app}: {max(sizes):,} bytes peak, {count} {'observation' if count == 1 else 'observations'}")
     untried = set(KINDS) | {job["kind"] for job in queue.jobs()}
     print("Untried kinds: " + (", ".join(sorted(untried - {row["kind"] for row in rows})) or "none"))
 
@@ -399,8 +415,11 @@ class Runner:
         self.next_restore = time.monotonic() + RETRY_SECONDS
         try:
             # A fresh reading also confirms that this is still the interactive console.
-            self.last_input = (reading if reading is not None else self.read_input()).tick
-            if self.apps.restore(reason):
+            if reading is None:
+                reading = self.read_input()
+            self.last_input = reading.tick
+            owner_away = reading.seconds >= AWAY_APPS_IDLE_SECONDS and reason != "owner returned"
+            if self.apps.restore(reason, owner_away=owner_away):
                 self.restore_reason = None
                 return True
         except (OSError, ValueError) as exc:
@@ -430,7 +449,7 @@ class Runner:
             self.log(event, trial=trial, **details)
 
         def reclaim_checkpoint():
-            checkpoint()
+            checkpoint(AWAY_APPS_IDLE_SECONDS)
             self.admit()
 
         def before_post():
@@ -444,11 +463,15 @@ class Runner:
         for attempt in range(2):
             checkpoint()
             code = self.model(work, checkpoint)
-            if code != DEFERRED or not refusal.is_file():
+            if code != DEFERRED:
                 return code
-            result = json_read(refusal)
+            try:
+                result = json_read(refusal)
+            except OSError:
+                log("admission_deferred", reason="could not read the admission receipt")
+                return code
             log("admission_deferred", reason=result["reason"])
-            if attempt or self.apps is None or self.restore_reason is not None or "need_ram" not in result:
+            if self.apps is None or "need_ram" not in result:
                 return code
             # Close the owner's apps only in a long absence such as sleep, not a short break.
             try:
@@ -458,15 +481,29 @@ class Runner:
             if idle < AWAY_APPS_IDLE_SECONDS:
                 log("skipped", reason="owner idle too briefly to close apps")
                 return code
+            working_set = 0
+
+            def log_reclaim(event, **details):
+                nonlocal working_set
+                if event == "would_close":
+                    working_set += details["working_set_bytes"]
+                    details["attempt"] = attempt + 1
+                log(event, **details)
+
             try:
-                retry = self.apps.reclaim(result["need_ram"], result["min_commit"], reclaim_checkpoint, log,
-                                          before_post=before_post)
+                retry = self.apps.reclaim(result["need_ram"], result["min_commit"], reclaim_checkpoint, log_reclaim,
+                                          before_post=before_post, allow_close=attempt == 0)
             except away_apps.CloseInterrupted as exc:
                 raise OwnerReturned from exc
             except (OSError, ValueError) as exc:
                 log("skipped", reason=f"app reclaim unavailable ({type(exc).__name__})")
                 return code
-            if not retry:
+            finally:
+                log("would_close_total", working_set_bytes=working_set, attempt=attempt + 1)
+                if attempt == 0 and self.restore_reason is None:
+                    self.restore_reason = "away restore"
+                    self.next_restore = time.monotonic() + RETRY_SECONDS
+            if attempt or not retry:
                 return code
             try:
                 refusal.unlink(missing_ok=True)
@@ -505,6 +542,11 @@ class Runner:
                 json_write(work / "job.json", job)
                 return self._attempt(work, job, checkpoint)
         except (GPUDeferred, LeaseBusy):
+            return "deferred"
+        except OSError as exc:
+            if exc.filename is None or Path(exc.filename).name != "admission.json":
+                raise
+            self.log("admission_deferred", trial=trial, reason="could not remove the admission receipt during cleanup")
             return "deferred"
 
     def _attempt(self, work, job, checkpoint):
@@ -753,7 +795,8 @@ def model_worker(work):
         details = {"reason": str(exc)}
         if isinstance(exc, PhysicalRamRefused):
             details.update(need_ram=exc.need_ram, min_commit=exc.min_commit)
-        json_write(work / "admission.json", details)
+        with suppress(OSError):
+            json_write(work / "admission.json", details)
         return DEFERRED
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         cause = exc.__cause__ or exc

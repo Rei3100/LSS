@@ -26,6 +26,9 @@ class Desktop:
         self.launches = []
         self.refuse_close = set()
         self.refuse_launch = set()
+        self.crash_launch = set()
+        self.launch_checks = []
+        self.restarted = {}
         self.events = []
         self.on_close_wait = lambda: None
 
@@ -55,6 +58,14 @@ class Desktop:
         return {app.pid: {(app.pid, app.created): 300, (app.pid + 100, 1): elapsed * self.received.get(app.pid, 0)}
                 for app in apps}
 
+    def tree_protection(self, app, protected):
+        return None
+
+    def allow(self, *patterns, protected=(), threshold=away_apps.DEFAULT_IO_BYTES_PER_MINUTE):
+        idle_local_ai.json_write(self.state / away_apps.POLICY_FILE, {
+            "closable": list(patterns), "protected": list(protected), "read_bytes_per_minute": threshold,
+        })
+
     def restart_info(self, app):
         return away_apps.Restart(app.pid, app.created, app.exe, ["file with spaces", ""], r"C:\work", self.owner)
 
@@ -82,12 +93,19 @@ class Desktop:
         return True
 
     def running(self, record):
+        if record.pid in self.restarted:
+            original, started = self.restarted[record.pid]
+            self.launch_checks.append(self.now - started)
+            return original not in self.crash_launch
         return record.pid in self.running_pids
 
     def launch(self, record):
         if record.pid in self.refuse_launch:
             raise OSError("fake start failure")
         self.launches.append((record.exe, record.args, record.cwd))
+        pid = 1000 + len(self.launches)
+        self.restarted[pid] = record.pid, self.now
+        return pid, record.created + 1
 
     def controller(self, log=None):
         return away_apps.AwayApps(self.state, self, log or self.log, clock=self.clock, sleep=self.sleep)
@@ -112,7 +130,8 @@ def test_filters_protected_apps_and_orders_the_remaining_apps(tmp_path):
     default = manager.policy_settings()
     assert "fancontrol*.exe" in default[0]
     assert json.loads(manager.policy.read_text())["read_bytes_per_minute"] > 0
-    manager.policy.write_text(json.dumps({"protected": ["CUSTOM.EXE"], "read_bytes_per_minute": 10_000}))
+    desktop.allow(*names, "asterisk.exe", "dot.exe", "download.exe", "small.exe", "C:/APPs/larg?.exe",
+                  protected=["CUSTOM.EXE"], threshold=10_000)
 
     assert manager.reclaim(5, 4, lambda: None, desktop.log)
 
@@ -125,9 +144,31 @@ def test_filters_protected_apps_and_orders_the_remaining_apps(tmp_path):
     assert ("closed", {"app": "large.exe"}) in desktop.events
 
 
+@pytest.mark.parametrize("legacy_policy", [False, True])
+def test_unlisted_apps_are_observed_but_never_closed(tmp_path, legacy_policy):
+    desktop = Desktop(tmp_path, [app(1, "browser.exe", 500), app(2, "game.exe", 400),
+                                app(3, "codex.exe"), app(4, "transfer.exe")])
+    desktop.received[4] = 20_000
+    manager = desktop.controller()
+    if legacy_policy:
+        idle_local_ai.json_write(manager.policy, {"protected": [], "read_bytes_per_minute": 1024 * 1024})
+    else:
+        manager.policy_settings()
+        assert idle_local_ai.json_read(manager.policy)["closable"] == []
+
+    assert not manager.reclaim(5, 4, lambda: None, desktop.log)
+    assert desktop.close_attempts == []
+    assert not manager.journal.exists()
+    assert [details for event, details in desktop.events if event == "would_close"] == [
+        {"app": "browser.exe", "working_set_bytes": 500, "reason": "not on the closable list"},
+        {"app": "game.exe", "working_set_bytes": 400, "reason": "not on the closable list"},
+    ]
+
+
 @pytest.mark.parametrize("active_at", [100, 130])
 def test_audio_prevents_close_at_start_and_during_sampling(tmp_path, active_at):
     desktop = Desktop(tmp_path, [app(1, "player.exe")])
+    desktop.allow("player.exe")
     desktop.audio_active = lambda: desktop.now >= active_at
     manager = desktop.controller()
 
@@ -140,6 +181,7 @@ def test_audio_prevents_close_at_start_and_during_sampling(tmp_path, active_at):
 
 def test_unavailable_audio_status_blocks_closing(tmp_path):
     desktop = Desktop(tmp_path, [app(1, "player.exe")])
+    desktop.allow("player.exe")
     desktop.audio = None
 
     assert not desktop.controller().reclaim(5, 4, lambda: None, desktop.log)
@@ -149,6 +191,7 @@ def test_unavailable_audio_status_blocks_closing(tmp_path):
 
 def test_download_started_between_sampling_and_close_is_protected(tmp_path, monkeypatch):
     desktop = Desktop(tmp_path, [app(1, "browser.exe")])
+    desktop.allow("browser.exe")
     manager = desktop.controller()
     restart_info = desktop.restart_info
 
@@ -163,19 +206,23 @@ def test_download_started_between_sampling_and_close_is_protected(tmp_path, monk
     assert ("skipped", {"app": "browser.exe", "reason": "recent download or other disk I/O"}) in desktop.events
 
 
-def test_default_policy_skips_a_steady_16_kib_per_second_download(tmp_path):
+@pytest.mark.parametrize(("threshold", "bytes_per_second"), [(256 * 1024, 16 * 1024),
+                                                            (1024 * 1024, 16 * 1024),
+                                                            (128 * 1024, 4 * 1024)])
+def test_io_limit_uses_the_lower_of_policy_and_default(tmp_path, threshold, bytes_per_second):
     desktop = Desktop(tmp_path, [app(1, "downloader.exe")])
-    desktop.received[1] = 16 * 1024
+    desktop.allow("downloader.exe", threshold=threshold)
+    desktop.received[1] = bytes_per_second
     manager = desktop.controller()
 
     assert not manager.reclaim(5, 4, lambda: None, desktop.log)
-    assert json.loads(manager.policy.read_text())["read_bytes_per_minute"] == 256 * 1024
     assert not desktop.close_attempts
     assert ("skipped", {"app": "downloader.exe", "reason": "recent download or other disk I/O"}) in desktop.events
 
 
 def test_timeout_keeps_app_running_and_uses_measured_ram(tmp_path):
     desktop = Desktop(tmp_path, [app(1, "stays-open.exe", 900), app(2, "exits.exe", 100)])
+    desktop.allow("stays-open.exe", "exits.exe")
     desktop.refuse_close.add(1)
     manager = desktop.controller()
 
@@ -184,25 +231,24 @@ def test_timeout_keeps_app_running_and_uses_measured_ram(tmp_path):
     assert desktop.close_attempts == ["stays-open.exe", "exits.exe"]
     assert desktop.running_pids == {1}
     assert ("skipped", {"app": "stays-open.exe", "reason": "still running after WM_CLOSE"}) in desktop.events
-    assert not manager.restore("owner returned")
+    assert manager.restore("owner returned", owner_away=False)
     assert desktop.launches == [(r"C:\apps\exits.exe", ["file with spaces", ""], r"C:\work")]
-    assert [entry.pid for entry in manager.read_journal()] == [1]
-    desktop.now = manager.read_journal()[0].requested_at + 600
-    assert desktop.controller().restore("startup")
     assert manager.read_journal() == []
-    desktop.running_pids.clear()
-    assert desktop.controller().restore("startup")
-    assert len(desktop.launches) == 1
+    assert ("restore_dropped", {"app": "stays-open.exe", "reason": "original process still running"}) in desktop.events
 
 
 def test_impossible_ram_requirement_does_not_close_any_apps(tmp_path):
-    desktop = Desktop(tmp_path, [app(1, "example.exe")])
+    desktop = Desktop(tmp_path, [app(1, "example.exe"), app(2, "unlisted.exe")])
+    desktop.allow("example.exe")
     assert not desktop.controller().reclaim(17, 4, lambda: None, desktop.log)
     assert not desktop.close_attempts
+    assert ("would_close", {"app": "unlisted.exe", "working_set_bytes": 100,
+                            "reason": "not on the closable list"}) in desktop.events
 
 
 def test_app_is_left_running_if_recovery_record_cannot_be_written(tmp_path, monkeypatch):
     desktop = Desktop(tmp_path, [app(1, "example.exe")])
+    desktop.allow("example.exe")
     manager = desktop.controller()
 
     def fail_save(_):
@@ -217,18 +263,20 @@ def test_app_is_left_running_if_recovery_record_cannot_be_written(tmp_path, monk
 
 def test_restart_restores_all_apps_and_keeps_failed_starts(tmp_path):
     desktop = Desktop(tmp_path, [app(1, "first.exe"), app(2, "second.exe")])
+    desktop.allow("first.exe", "second.exe")
     manager = desktop.controller()
     manager.reclaim(8, 4, lambda: None, desktop.log)
     desktop.refuse_launch.add(1)
 
     restarted = desktop.controller()
-    assert not restarted.restore("startup")
-    assert [entry.pid for entry in restarted.read_journal()] == [1]
-    assert ("relaunch_failed", {"app": "first.exe", "reason": "startup"}) in desktop.events
+    assert not restarted.restore("startup", owner_away=True)
+    assert [(entry.pid, entry.attempts) for entry in restarted.read_journal()] == [(1, 1)]
+    assert ("relaunch_failed", {"app": "first.exe", "reason": "could not start a running process",
+                                "attempt": 1}) in desktop.events
     assert ("relaunched", {"app": "second.exe", "reason": "startup"}) in desktop.events
 
     desktop.refuse_launch.clear()
-    assert restarted.restore("startup")
+    assert desktop.controller().restore("startup", owner_away=True)
     assert restarted.read_journal() == []
     assert len(desktop.launches) == 2
 
@@ -237,15 +285,79 @@ def test_restart_keeps_an_in_flight_close_until_it_can_check_the_outcome(tmp_pat
     desktop = Desktop(tmp_path, [app(1, "interrupted.exe")])
     manager = desktop.controller()
     entry = desktop.restart_info(desktop.candidates[0])
-    manager.save([replace(entry, requested_at=desktop.clock())])
+    # Journals written before attempt tracking do not have the new fields.
+    idle_local_ai.json_write(manager.journal, [{
+        "pid": entry.pid, "created": entry.created, "exe": entry.exe, "args": entry.args,
+        "cwd": entry.cwd, "owner": entry.owner, "requested_at": desktop.clock(),
+    }])
 
-    desktop.sleep(599)
+    desktop.sleep(601)
     restarted = desktop.controller()
-    assert not restarted.restore("startup")
+    assert not restarted.restore("startup", owner_away=True)
     assert [saved.pid for saved in restarted.read_journal()] == [1]
     assert not desktop.launches
     desktop.running_pids.clear()
-    assert restarted.restore("startup")
+    assert restarted.restore("startup", owner_away=True)
+    assert len(desktop.launches) == 1
+    assert desktop.launch_checks == [10]
+
+
+def test_relaunch_that_exits_is_retried_at_most_three_times_across_restarts(tmp_path):
+    desktop = Desktop(tmp_path)
+    desktop.crash_launch.add(1)
+    desktop.controller().save([desktop.restart_info(app(1, "failing.exe"))])
+
+    for attempt in (1, 2):
+        manager = desktop.controller()
+        assert not manager.restore("startup", owner_away=True)
+        record, = manager.read_journal()
+        assert record.attempts == attempt and record.relaunched is None
+        assert len(desktop.launches) == attempt
+    manager = desktop.controller()
+    assert manager.restore("owner returned", owner_away=False)
+    assert manager.read_journal() == []
+    assert manager.restore("startup", owner_away=False)
+    assert desktop.launch_checks == [10, 10, 10]
+    assert len(desktop.launches) == 3
+    assert not any(event == "relaunched" for event, _ in desktop.events)
+    assert ("restore_dropped", {"app": "failing.exe",
+                               "reason": "relaunched process exited before verification (attempt limit reached)"}
+            ) in desktop.events
+
+
+def test_runner_restart_resumes_a_relaunch_that_is_already_in_progress(tmp_path):
+    desktop = Desktop(tmp_path)
+    manager = desktop.controller()
+    record = desktop.restart_info(app(1, "starting.exe"))
+    pid, created = desktop.launch(record)
+    manager.save([replace(record, attempts=1, relaunched=(pid, created, desktop.clock()))])
+    desktop.sleep(3)
+
+    assert desktop.controller().restore("startup", owner_away=True)
+    assert desktop.launch_checks == [10]
+    assert len(desktop.launches) == 1
+    assert manager.read_journal() == []
+
+
+def test_restore_journal_write_failure_does_not_launch_a_duplicate(tmp_path, monkeypatch):
+    desktop = Desktop(tmp_path)
+    manager = desktop.controller()
+    manager.save([desktop.restart_info(app(1, "starting.exe"))])
+    save = manager.save
+
+    def unavailable_after_launch(records):
+        if desktop.launches:
+            raise PermissionError("sharing violation")
+        save(records)
+
+    monkeypatch.setattr(manager, "save", unavailable_after_launch)
+    assert not manager.restore("startup", owner_away=True)
+    assert len(desktop.launches) == 1
+
+    monkeypatch.setattr(manager, "save", save)
+    assert manager.restore("startup", owner_away=True)
+    assert manager.read_journal() == []
+    assert desktop.launch_checks == [10]
     assert len(desktop.launches) == 1
 
 
@@ -304,6 +416,7 @@ def test_detects_game_launchers_in_process_ancestry(launcher):
 def test_reclaim_protects_a_game_in_a_custom_folder_and_a_fullscreen_app(tmp_path, monkeypatch):
     game, fullscreen, editor = (app(1, "game.exe"), app(2, "presentation.exe"), app(3, "editor.exe"))
     desktop = Desktop(tmp_path, [game, fullscreen, editor])
+    desktop.allow("game.exe", "presentation.exe", "editor.exe")
     windows = object.__new__(away_apps.WindowsDesktop)
     windows.owner = desktop.owner
     windows.system = PureWindowsPath(r"C:\Windows")
@@ -344,6 +457,40 @@ def test_reclaim_protects_a_game_in_a_custom_folder_and_a_fullscreen_app(tmp_pat
     assert ("skipped", {"app": "presentation.exe", "reason": "fullscreen window"}) in desktop.events
 
 
+@pytest.mark.parametrize(("child_path", "protected"), [
+    (r"C:\tools\codex.exe", ()),
+    (r"C:\tools\private\helper.exe", ("C:/tools/private/*",)),
+])
+@pytest.mark.parametrize("appears_during_close", [False, True])
+def test_protected_descendant_blocks_close_even_after_initial_sampling(
+        tmp_path, monkeypatch, child_path, protected, appears_during_close):
+    editor = app(1, "Code.exe")
+    desktop = Desktop(tmp_path, [editor])
+    desktop.allow("CODE.EXE", protected=protected)
+    windows = object.__new__(away_apps.WindowsDesktop)
+    paths = {1: editor.exe, 2: r"C:\apps\helper.exe", 3: child_path}
+    processes = {pid: (pid - 1, PureWindowsPath(path).name) for pid, path in paths.items()}
+    child_present = not appears_during_close
+    monkeypatch.setattr(local_llm, "process_table",
+                        lambda: processes if child_present else {1: processes[1], 2: processes[2]})
+    windows.process = nullcontext
+    windows.created = lambda pid: pid
+    windows.image = lambda pid, _, path, size: setattr(path, "value", paths[pid]) or True
+    desktop.tree_protection = windows.tree_protection
+    restart = desktop.restart_info
+
+    def restart_info(candidate):
+        nonlocal child_present
+        child_present = True
+        return restart(candidate)
+
+    monkeypatch.setattr(desktop, "restart_info", restart_info)
+
+    assert not desktop.controller().reclaim(5, 4, lambda: None, desktop.log)
+    assert desktop.close_attempts == []
+    assert ("skipped", {"app": "Code.exe", "reason": "protected descendant"}) in desktop.events
+
+
 def test_fullscreen_window_is_checked_again_before_posting(monkeypatch, fake_windows_close):
     desktop, calls = fake_windows_close
     monkeypatch.setattr(desktop, "fullscreen", lambda hwnd: hwnd == 12)
@@ -357,12 +504,18 @@ def test_windows_launch_uses_exact_arguments_and_normal_window(monkeypatch):
     desktop = object.__new__(away_apps.WindowsDesktop)
     monkeypatch.setattr(desktop, "check_local", lambda _: None)
     calls = []
-    monkeypatch.setattr(away_apps.subprocess, "Popen", lambda argv, **options: calls.append((argv, options)))
+    def popen(argv, **options):
+        calls.append((argv, options))
+        return SimpleNamespace(pid=10, poll=lambda: None)
+
+    monkeypatch.setattr(away_apps.subprocess, "Popen", popen)
+    monkeypatch.setattr(desktop, "process", nullcontext)
+    monkeypatch.setattr(desktop, "created", lambda pid: pid + 5)
     monkeypatch.setattr(away_apps.subprocess, "STARTUPINFO", lambda: SimpleNamespace(dwFlags=0), raising=False)
     monkeypatch.setattr(away_apps.subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
     record = away_apps.Restart(1, 1, r"C:\app\example.exe", ["path with spaces", ""], r"C:\work", "owner")
 
-    desktop.launch(record)
+    assert desktop.launch(record) == (10, 15)
 
     (argv, options), = calls
     assert argv == [record.exe, *record.args]
@@ -405,6 +558,7 @@ def make_runner(tmp_path, desktop, model, read_input):
 def test_retries_only_ram_admission_once_and_reports_deferrals(tmp_path, capsys, reason, idle, audio,
                                                              need_ram, calls, closes):
     desktop = Desktop(tmp_path, [app(1, "browser.exe")])
+    desktop.allow("browser.exe")
     desktop.audio = audio
     attempts = []
 
@@ -428,23 +582,69 @@ def test_retries_only_ram_admission_once_and_reports_deferrals(tmp_path, capsys,
     assert ("closed browser.exe" in output) == bool(closes)
 
 
-def test_admission_receipt_sharing_violation_leaves_trial_queued(tmp_path, monkeypatch, capsys):
-    desktop = Desktop(tmp_path, [app(1, "browser.exe")])
+def test_report_summarizes_unlisted_apps_on_each_ram_refusal_including_retry(tmp_path, capsys):
+    desktop = Desktop(tmp_path, [app(1, "Editor.exe", 100), app(2, "Browser.exe", 600),
+                                app(3, "Widget.exe", 300)])
+    desktop.allow("Editor.exe")
     attempts = []
 
     def model(work, checkpoint):
-        attempts.append(work)
+        attempts.append(None)
+        if len(attempts) == 2:
+            assert desktop.ram == 5
+            desktop.candidates = [app(2, "browser.exe", 800)]
         idle_local_ai.json_write(work / "admission.json", {"reason": "RAM", "need_ram": 5, "min_commit": 4})
         return idle_local_ai.DEFERRED
 
-    unlink = Path.unlink
+    runner = make_runner(tmp_path, desktop, model, lambda: idle_local_ai.InputReading(1, 300))
+    trial, = runner.queue.jobs()
+    assert runner.run_job(trial) == "deferred"
+    assert len(attempts) == 2
+    assert desktop.close_attempts == ["Editor.exe"]
+    rows = list(strata_ledger._rows(runner.ledger))
+    assert [(row["attempt"], row["app"], row["working_set_bytes"], row["reason"]) for row in rows
+            if row["event"] == "would_close"] == [
+        (1, "Browser.exe", 600, "not on the closable list"), (1, "Widget.exe", 300, "not on the closable list"),
+        (2, "browser.exe", 800, "not on the closable list"),
+    ]
+    assert [(row["attempt"], row["working_set_bytes"]) for row in rows
+            if row["event"] == "would_close_total"] == [(1, 900), (2, 800)]
+    idle_local_ai.report(runner.queue, runner.ledger)
+    output = capsys.readouterr().out
+    assert "would_close_total (attempt 1) 900 bytes total working set" in output
+    assert 0 <= output.find("browser.exe: 800 bytes peak, 2 observations") < output.index(
+        "widget.exe: 300 bytes peak, 1 observation")
+
+
+@pytest.mark.parametrize("operation", ["read", "write", "remove", "cleanup"])
+def test_admission_receipt_sharing_violation_leaves_trial_queued(tmp_path, monkeypatch, capsys, operation):
+    desktop = Desktop(tmp_path, [app(1, "browser.exe")])
+    desktop.allow("browser.exe")
+    attempts = []
+
+    def refuse(_):
+        raise local_llm.PhysicalRamRefused("RAM", 5, 4)
+
+    monkeypatch.setattr(idle_local_ai.devenv_vars, "get", lambda _: "fake-owned-worker")
+    monkeypatch.setattr(strata_process_job, "job_members", lambda _: {idle_local_ai.os.getpid()})
+    monkeypatch.setattr(local_llm, "_lease_holder_is_ancestor", lambda: True)
+    monkeypatch.setattr(idle_local_ai, "require_gpu_allowed", lambda: None)
+    monkeypatch.setattr(idle_local_ai, "model_session", refuse)
+
+    def model(work, checkpoint):
+        attempts.append(work)
+        return idle_local_ai.model_worker(work)
+
+    target, name = {"read": (Path, "read_text"), "write": (idle_local_ai, "json_write"),
+                    "remove": (Path, "unlink"), "cleanup": (idle_local_ai.os, "unlink")}[operation]
+    original = getattr(target, name)
 
     def locked_receipt(path, *args, **kwargs):
-        if path.name == "admission.json":
-            raise PermissionError("sharing violation")
-        return unlink(path, *args, **kwargs)
+        if Path(path).name == "admission.json":
+            raise PermissionError(13, "sharing violation", str(path))
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "unlink", locked_receipt)
+    monkeypatch.setattr(target, name, locked_receipt)
     runner = make_runner(tmp_path, desktop, model, lambda: idle_local_ai.InputReading(1, 300))
     trial, = runner.queue.jobs()
 
@@ -454,8 +654,9 @@ def test_admission_receipt_sharing_violation_leaves_trial_queued(tmp_path, monke
     assert runner.queue.records() == []
     idle_local_ai.report(runner.queue, runner.ledger)
     output = capsys.readouterr().out
-    assert "could not remove the admission receipt before retry" in output
-    assert "failed" not in output
+    assert f"could not {'remove' if operation in ('remove', 'cleanup') else 'read'} the admission receipt" in output
+    assert ("during cleanup" in output) == (operation == "cleanup")
+    assert "FAIL" not in output
 
 
 @pytest.mark.parametrize(("when", "returned"), [
@@ -469,6 +670,7 @@ def test_owner_input_at_post_time_stops_closing_and_restores_apps(
     monkeypatch.setattr(idle_local_ai, "AWAY_APPS_IDLE_SECONDS", 1800)
     windows, posts = fake_windows_close
     desktop = Desktop(tmp_path, [app(2, "first.exe", 400), app(1, "second.exe", 300)])
+    desktop.allow("first.exe", "second.exe")
     reading = idle_local_ai.InputReading(1, 1800)
     enumerate_windows = windows.windows
 
@@ -506,7 +708,7 @@ def test_owner_input_at_post_time_stops_closing_and_restores_apps(
 
     assert runner.run_job(trial) == "requeued"
     assert posts == ([(10, 0x0010, 0, 0)] if when == "post" else [])
-    assert [entry.pid for entry in runner.apps.read_journal()] == ([1] if when == "post" else [])
+    assert runner.apps.read_journal() == []
     assert [launch[0] for launch in desktop.launches] == [r"C:\apps\first.exe"]
     assert runner.queue.jobs() == [trial]
 
@@ -514,6 +716,7 @@ def test_owner_input_at_post_time_stops_closing_and_restores_apps(
 @pytest.mark.parametrize("return_during_trial", [True, False])
 def test_runner_restores_on_owner_return_and_when_polling_an_empty_queue(tmp_path, return_during_trial):
     desktop = Desktop(tmp_path, [app(1, "browser.exe")])
+    desktop.allow("browser.exe")
     reading = idle_local_ai.InputReading(1, 300)
     attempts = []
 
@@ -545,6 +748,7 @@ def test_runner_restores_on_owner_return_and_when_polling_an_empty_queue(tmp_pat
 
 def test_new_runner_restores_before_doing_any_work(tmp_path):
     desktop = Desktop(tmp_path, [app(1, "app.exe")])
+    desktop.allow("app.exe")
     desktop.controller().reclaim(5, 4, lambda: None, desktop.log)
     runner = make_runner(tmp_path, desktop, lambda *_: pytest.fail("unexpected model start"),
                          lambda: idle_local_ai.InputReading(1, 300))
@@ -556,8 +760,9 @@ def test_new_runner_restores_before_doing_any_work(tmp_path):
     assert any(row.get("reason") == "startup" for row in strata_ledger._rows(runner.ledger))
 
 
-def test_owner_return_interrupts_close_wait_and_restores_late_exit(tmp_path, monkeypatch):
+def test_owner_return_interrupts_close_wait_and_drops_the_running_app(tmp_path, monkeypatch):
     desktop = Desktop(tmp_path, [app(1, "first.exe", 400), app(2, "second.exe", 300), app(3, "third.exe")])
+    desktop.allow("first.exe", "second.exe", "third.exe")
     desktop.refuse_close.add(2)
     reading = idle_local_ai.InputReading(1, 300)
 
@@ -575,33 +780,60 @@ def test_owner_return_interrupts_close_wait_and_restores_late_exit(tmp_path, mon
     trial, = runner.queue.jobs()
 
     assert runner.run_job(trial) == "requeued"
-    assert desktop.now == 161
+    assert desktop.now == 171
     assert desktop.close_attempts == ["first.exe", "second.exe"]
-    assert [entry.pid for entry in runner.apps.read_journal()] == [2]
+    assert runner.apps.read_journal() == []
     assert [launch[0] for launch in desktop.launches] == [r"C:\apps\first.exe"]
 
     desktop.running_pids.remove(2)
     desktop.sleep(idle_local_ai.RETRY_SECONDS)
     runner.poll_owner()
 
-    assert [launch[0] for launch in desktop.launches] == [r"C:\apps\first.exe", r"C:\apps\second.exe"]
+    assert [launch[0] for launch in desktop.launches] == [r"C:\apps\first.exe"]
+    assert runner.apps.read_journal() == []
+    assert any(row.get("event") == "restore_dropped" and row.get("app") == "second.exe"
+               for row in strata_ledger._rows(runner.ledger))
+
+
+def test_runner_polls_late_exit_while_owner_remains_away(tmp_path, monkeypatch):
+    desktop = Desktop(tmp_path, [app(1, "slow.exe")])
+    desktop.allow("slow.exe")
+    desktop.refuse_close.add(1)
+
+    def model(work, checkpoint):
+        idle_local_ai.json_write(work / "admission.json", {"reason": "RAM", "need_ram": 5, "min_commit": 4})
+        return idle_local_ai.DEFERRED
+
+    runner = make_runner(tmp_path, desktop, model, lambda: idle_local_ai.InputReading(1, 300))
+    monkeypatch.setattr(idle_local_ai.time, "monotonic", desktop.clock)
+    trial, = runner.queue.jobs()
+    assert runner.run_job(trial) == "deferred"
+
+    desktop.sleep(601)
+    runner.poll_owner()
+    assert [entry.pid for entry in runner.apps.read_journal()] == [1]
+    desktop.running_pids.clear()
+    desktop.sleep(idle_local_ai.RETRY_SECONDS)
+    runner.poll_owner()
+    assert desktop.launch_checks == [10]
     assert runner.apps.read_journal() == []
 
 
-@pytest.mark.parametrize(("elapsed", "setup_available", "expected"), [
-    (21, True, 2),
-    (600, True, 0),
-    (21, False, 2),
+@pytest.mark.parametrize(("idle", "setup_available", "expected"), [
+    (300, True, 2),
+    (0, True, 0),
+    (0, False, 2),
 ])
 def test_once_reports_pending_restores_with_a_nonzero_exit(
-        tmp_path, monkeypatch, capsys, elapsed, setup_available, expected):
+        tmp_path, monkeypatch, capsys, idle, setup_available, expected):
     desktop = Desktop(tmp_path, [app(1, "slow.exe")])
     runner = make_runner(tmp_path, desktop, lambda *_: pytest.fail("unexpected model start"),
-                         lambda: idle_local_ai.InputReading(1, 0))
+                         lambda: idle_local_ai.InputReading(1, idle))
+    idle_local_ai.json_write(runner.queue.path, [])
     entry = replace(desktop.restart_info(desktop.candidates[0]), requested_at=desktop.clock())
     controller = runner.apps
     controller.save([entry])
-    desktop.sleep(elapsed)
+    desktop.sleep(601)
     runner.apps = None
 
     def open_desktop():
@@ -694,6 +926,7 @@ def test_worker_reports_ram_only_refusal_and_can_retry_same_work(tmp_path, monke
 def test_apps_are_closed_only_after_a_long_absence(tmp_path, monkeypatch):
     monkeypatch.setattr(idle_local_ai, "AWAY_APPS_IDLE_SECONDS", 1800)
     desktop = Desktop(tmp_path, [app(1, "browser.exe")])
+    desktop.allow("browser.exe")
     desktop.audio = False
 
     def model(work, checkpoint):
