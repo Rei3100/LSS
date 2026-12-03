@@ -633,6 +633,12 @@ class Lease:
 
 
 @pytest.fixture(autouse=True)
+def closing_enabled(monkeypatch):
+    # The closing path is tested as it will run once enabled; the shipped default is off.
+    monkeypatch.setattr(away_apps, "CLOSING_ENABLED", True)
+
+
+@pytest.fixture(autouse=True)
 def short_absence_threshold(monkeypatch):
     # Most tests use the runner's 300-second idle threshold; the long-absence rule has its own test.
     monkeypatch.setattr(idle_local_ai, "AWAY_APPS_IDLE_SECONDS", 300)
@@ -1098,3 +1104,14 @@ def test_apps_are_closed_only_after_a_long_absence(tmp_path, monkeypatch):
     trial, = runner.queue.jobs()
     assert runner.run_job(trial) == "deferred"
     assert desktop.close_attempts == []
+
+
+def test_closing_is_off_by_default_even_for_listed_apps(tmp_path, monkeypatch):
+    monkeypatch.setattr(away_apps, "CLOSING_ENABLED", False)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / away_apps.POLICY_FILE).write_text(json.dumps({"protected": [], "closable": ["browser.exe"],
+                                                      "read_bytes_per_minute": 0}), encoding="utf-8")
+    apps = away_apps.AwayApps(state, None, lambda *a, **k: None)
+    _, closable, _ = apps.policy_settings()
+    assert closable == set()

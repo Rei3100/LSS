@@ -32,6 +32,10 @@ RESTORE_MAX_AGE = 7 * 24 * 3600
 CLOSABLE_RULES = ("Never add browsers, editors with in-memory drafts, or games to the closable list. "
                   "Unsaved state cannot be detected reliably.")
 DEFAULT_IO_BYTES_PER_MINUTE = 256 * 1024
+# Closing stays off until the open review findings on listed apps are resolved (the restore journal after a long
+# close, error-dialog relaunches, the 7-day cut-off, a closable list changed during observation, audio starting
+# just before WM_CLOSE). Until then the runner only records would_close events.
+CLOSING_ENABLED = False
 GAME_LAUNCHERS = frozenset({
     "steam.exe", "epicgameslauncher.exe",
     "galaxyclient.exe", "galaxyclientservice.exe", "galaxyclient helper.exe",
@@ -179,6 +183,8 @@ class AwayApps:
 
         protected = set(REQUIRED_PROTECTION) | patterns(policy.get("protected"))
         closable = patterns(policy.get("closable", []))
+        if not CLOSING_ENABLED:
+            closable = set()
         return protected, closable, min(threshold, DEFAULT_IO_BYTES_PER_MINUTE)
 
     def read_journal(self):
