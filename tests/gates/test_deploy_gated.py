@@ -198,6 +198,24 @@ def next_candidate(candidate, tmp_path, name):
     return (repo, root, deployed, commands), identity
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process image lookup")
+def test_running_executables_uses_windows_process_images(monkeypatch, tmp_path):
+    def unexpected_subprocess(*args, **kwargs):
+        pytest.fail("Process image lookup must not start a subprocess")
+
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setattr(gate.subprocess, "Popen", unexpected_subprocess)
+    monkeypatch.setattr(gate.subprocess, "run", unexpected_subprocess)
+    monkeypatch.setattr(gate.subprocess, "check_output", unexpected_subprocess)
+
+    # A virtual environment's Python launcher runs the base interpreter.
+    expected = Path(sys._base_executable).resolve()
+    images = gate.running_executables(os.getpid())
+    assert [path.resolve() for path in images] == [expected]
+    assert images[0] in gate.running_executables()
+    assert gate.running_executables(0) == []
+
+
 def test_launch_does_not_read_models(candidate, monkeypatch):
     assert run(candidate) == 0
     original = Path.open
@@ -650,6 +668,73 @@ def test_commit_outside_recorded_main_blocks(candidate, monkeypatch, capsys):
         freeze.freeze(repo, root, COMMIT, WORKER, None)
 
 
+@pytest.mark.parametrize("rollback", [None, "1" * 64])
+def test_freeze_checks_first_deployment(candidate, rollback):
+    repo, root, deployed, _ = candidate
+    manifest_path = root / gate.MANIFEST
+    manifest_path.unlink()
+    if rollback is None:
+        freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+        assert gate.load(manifest_path)["rollback_version"] is None
+    else:
+        with pytest.raises(ValueError, match="First deployment: omit --rollback"):
+            freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+        assert not manifest_path.exists()
+
+
+def test_freeze_checks_update_without_writing_to_deployment(candidate, tmp_path):
+    assert run(candidate) == 0
+    repo, source, deployed, _ = candidate
+    identity = gate.current(deployed)
+    root = tmp_path / "next candidate"
+    shutil.copytree(source, root, ignore=shutil.ignore_patterns(gate.MANIFEST, gate.RECEIPT))
+    (root / "audio-next.exe").write_bytes(b"next executable")
+    manifest_path = root / gate.MANIFEST
+
+    before = {path: path.stat().st_mtime_ns for path in deployed.rglob("*")}
+    for rollback in (None, "1" * 64):
+        with pytest.raises(ValueError, match=f"Update: pass --rollback {identity}"):
+            freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+        assert not manifest_path.exists()
+    freeze.freeze(repo, root, COMMIT, WORKER, identity, deploy_root=deployed)
+    assert gate.load(manifest_path)["rollback_version"] == identity
+    assert {path: path.stat().st_mtime_ns for path in deployed.rglob("*")} == before
+
+
+@pytest.mark.parametrize("identity", [COMMIT[:7], "2" * 64])
+@pytest.mark.parametrize("rollback", [None, "2" * 64])
+def test_freeze_rejects_current_without_bundle(candidate, identity, rollback):
+    repo, root, deployed, _ = candidate
+    manifest_path = root / gate.MANIFEST
+    manifest_path.unlink()
+    (deployed / "current.txt").write_text(identity, encoding="utf-8")
+    release = deployed / "releases" / identity
+    release.mkdir(parents=True)
+    (release / "audio-next.exe").write_bytes(b"synthetic application")
+    with pytest.raises(ValueError, match="fresh deployment root"):
+        freeze.freeze(repo, root, COMMIT, WORKER, rollback, deploy_root=deployed)
+    assert not manifest_path.exists()
+
+
+def test_freeze_rejects_hardlinked_current(candidate, tmp_path):
+    repo, root, deployed, _ = candidate
+    external = tmp_path / "external-current.txt"
+    external.write_text("1" * 64, encoding="utf-8")
+    (deployed / "current.txt").hardlink_to(external)
+    with pytest.raises(ValueError, match="Expected regular independent file: .*current\\.txt"):
+        freeze.freeze(repo, root, COMMIT, WORKER, None, deploy_root=deployed)
+
+
+@pytest.mark.parametrize("action", [("--record-acceptance",), ("--prepare-acceptance", "copy")])
+def test_freeze_deploy_root_is_only_for_freezing(monkeypatch, tmp_path, capsys, action):
+    monkeypatch.setattr(sys, "argv", ["freeze_candidate.py", "--candidate", str(tmp_path),
+                                     *action, "--deploy-root", str(tmp_path)])
+    with pytest.raises(SystemExit) as error:
+        freeze.main()
+    assert error.value.code == 2
+    assert "Supply freeze identities or one acceptance action" in capsys.readouterr().err
+
+
 def test_freeze_uses_source_commit_layout(candidate, tmp_path, monkeypatch):
     repo, root, _, commands = candidate
     checkout_layout = Path(gate.__file__).with_name("deploy-layout.json")
@@ -772,7 +857,20 @@ def test_candidate_rejects_external_hardlink(candidate, tmp_path, capsys, name):
     path.replace(outside)
     path.hardlink_to(outside)
     assert run(candidate, "--check-only") == 1
-    assert "independent file" in json.loads(capsys.readouterr().out)["reason"]
+    reason = json.loads(capsys.readouterr().out)["reason"]
+    assert "independent file" in reason
+    assert "2 hard links" in reason
+    assert "copy it instead of linking" in reason
+
+
+def test_freeze_rejects_external_model_hardlink(candidate, tmp_path):
+    repo, root, _, _ = candidate
+    path = root / "models" / "model.bin"
+    outside = path.replace(tmp_path / "external")
+    path.hardlink_to(outside)
+    (root / gate.MANIFEST).unlink()
+    with pytest.raises(ValueError, match="hard links"):
+        freeze.freeze(repo, root, COMMIT, WORKER, None)
 
 
 def test_candidate_junction_rejected(candidate, tmp_path, capsys):
