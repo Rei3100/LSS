@@ -33,7 +33,11 @@ TOKEN_ENV = "LSS_STORAGE_RESERVATION"   # former name; devenv_vars "STORAGE_RESE
 
 
 class BudgetError(RuntimeError):
-    """Capacity unavailable or reservation state cannot safely establish ownership."""
+    """Storage admission failed."""
+
+
+class CapacityUnavailable(BudgetError):
+    """Free space after existing reservations is below the job's requirement."""
 
 
 def _tiers():
@@ -360,10 +364,11 @@ def reserve(required_gb=None, paths=(), purpose="", policy=None, wait=True, poll
                         admitted = Reservation(token, required, explicit, False, policy)
                     else:
                         volume, free, outstanding, limit = next(c for c in checks if c[1] - c[2] < c[3] + required)
-                        why = (f"SSD admission waiting on {volume}: free {free:.2f} GB - reserved {outstanding:.2f} GB "
+                        action = "waiting on" if wait else "blocked on"
+                        why = (f"SSD admission {action} {volume}: free {free:.2f} GB - reserved {outstanding:.2f} GB "
                                f"< floor {limit:g} + estimate {required:g} GB ({purpose})")
                         if not wait:
-                            raise BudgetError(why)
+                            raise CapacityUnavailable(why)
             if admitted is None:
                 if why != last_wait:
                     log(why)
@@ -527,11 +532,13 @@ def _policy():
     return _tiers().load_policy(Path(path)) if path else _tiers().load_policy()
 
 
-def command(command, *, paths=(), archive_paths=(), purpose="", required_gb=None):
+def command(command, *, paths=(), archive_paths=(), purpose="", required_gb=None, wait=True):
     """Build the persistent supervisor command; paths protect, archives are explicit ownership."""
     result = [sys.executable, str(Path(__file__).resolve()), "run", "--purpose", purpose]
     if required_gb is not None:
         result += ["--required-gb", str(required_gb)]
+    if not wait:
+        result.append("--no-wait")
     for path in paths:
         result += ["--protect", str(path)]
     for path in archive_paths:
@@ -548,7 +555,7 @@ def main(argv=None):
     runner.add_argument("--archive", action="append", default=[])
     runner.add_argument("--purpose", default="development job")
     runner.add_argument("--policy", type=Path)
-    runner.add_argument("--no-wait", action="store_true")
+    runner.add_argument("--no-wait", action="store_true", help="return exit 3 if SSD capacity is insufficient")
     runner.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -568,6 +575,9 @@ def main(argv=None):
             if code:
                 raise SystemExit(code)
         return 0
+    except CapacityUnavailable as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
     except (BudgetError, devenv_vars.ConflictError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
