@@ -8,19 +8,28 @@ paths are resolved beside the policy. nvidia_smi may be an
 absolute path or a command on PATH. Set graphics_clocks_mhz to [min, max] to
 lock the graphics clock in quiet mode, or leave it null.
 
-Register from an elevated PowerShell in the checkout, as the Windows owner:
+The task runs with administrator rights, so it must not run code, policy or
+Python that a standard user can change. Install a copy into a folder only
+administrators can write (C:\ProgramData\DevEnv inherits that ACL) and use the
+installed Python there. From an elevated PowerShell in the checkout:
 
+    $target = 'C:\ProgramData\DevEnv\quiet-sleep\scripts'
+    New-Item -ItemType Directory -Force $target | Out-Null
+    'quiet_sleep.py', 'quiet_sleep.json', 'away_recorder.py', 'pc_state.py',
+        'dev_state.py', 'devenv_vars.py' | ForEach-Object { Copy-Item "scripts\$_" $target }
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $pythonw = (Get-Command pythonw.exe -CommandType Application).Source
-    $script = (Resolve-Path scripts/quiet_sleep.py).Path
-    $action = New-ScheduledTaskAction -Execute $pythonw -Argument ('"{0}"' -f $script)
+    $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\DevEnv\python311\pythonw.exe' `
+        -Argument "-I -B `"$target\quiet_sleep.py`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $owner
     $principal = New-ScheduledTaskPrincipal -UserId $owner -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
-        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName 'PC Quiet Sleep' -Action $action -Trigger $trigger `
-        -Principal $principal -Settings $settings
+        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+    Register-ScheduledTask -TaskPath '\DevEnv\' -TaskName 'DevEnv Quiet Sleep' -Action $action `
+        -Trigger $trigger -Principal $principal -Settings $settings
+
+Repeat the copy after each change to these files. The FanControl executable
+named in the policy must also be writable only by administrators.
 
 Normal settings are restored on a handled stop signal or Windows session end.
 A forced process termination or power loss can bypass cleanup. The next start
@@ -49,6 +58,9 @@ if __package__:
     from . import pc_state
     from .away_recorder import InputReading, WindowsSignals
 else:
+    import sys
+    # -I leaves the script folder off sys.path; the installed folder is administrator-only.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pc_state
     from away_recorder import InputReading, WindowsSignals
 
