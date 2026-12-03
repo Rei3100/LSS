@@ -95,8 +95,8 @@ attempts restoration again before monitoring. The elevated task stores
 quiet-sleep-gpu.json in the state folder beside the installed scripts folder.
 That folder inherits the administrators-only write ACL of C:\ProgramData\DevEnv.
 The file records each GPU's original power limit and whether quiet mode locked
-its graphics clocks. The quiet-sleep-YYYY-MM.jsonl logs live in the pc-load
-state directory.
+its graphics clocks. The quiet-sleep-YYYY-MM.jsonl logs live in the same
+state folder.
 """
 from __future__ import annotations
 
@@ -265,7 +265,6 @@ class QuietSleep:
         self.gpu_state_path = state_directory / GPU_STATE_FILE
         # Commands that succeeded in this process take precedence over a failed state write.
         self.clock_locks = {}
-        self.restore_defaults = False
         self.previous_tick = None
         self.previous_sample_at = None
         self.silent_since = None
@@ -335,9 +334,8 @@ class QuietSleep:
             details["stderr"] = exc.stderr.strip()
         self.log("failure", **details)
 
-    def restore(self, reason, *, discover=False, deadline=None):
+    def restore(self, reason, *, deadline=None):
         actions, failures = {}, []
-        self.restore_defaults |= discover
 
         def attempt(action, value, apply, *args, **kwargs):
             try:
@@ -371,14 +369,6 @@ class QuietSleep:
                 if state_changed:
                     attempt("write_gpu_state", self.gpu_state_path.name, pc_state.write_state,
                             self.gpu_state_path, originals)
-            elif saved is not None and self.restore_defaults:
-                limits = attempt("query_gpu_limits", list(LIMIT_QUERY),
-                                 lambda: gpu_limits(self.gpu(*LIMIT_QUERY, deadline=deadline)))
-                if limits is not None:
-                    for uuid, limit in limits.items():
-                        power = limit.default
-                        attempt(f"gpu_power_{uuid}", power, self.gpu, "-i", uuid, "-pl", power,
-                                deadline=deadline)
         else:
             self.log("gpu_skipped", reason=reason, detail="not elevated")
         if reason == "session_end":
@@ -390,7 +380,7 @@ class QuietSleep:
         if failures:
             self.retry_at = _monotonic() + RETRY_SECONDS
         else:
-            self.quiet = self.restore_defaults = False
+            self.quiet = False
             self.retry_at = None
             self.clock_locks.clear()
         self.log(event, reason=reason, ok=not failures, actions=actions)
@@ -408,9 +398,8 @@ class QuietSleep:
             if originals.keys() - limits.keys():
                 raise ValueError("Cannot re-enter quiet mode while recorded GPU limits are unavailable")
             for uuid, limit in limits.items():
-                # Until a startup restore succeeds, the current limit may be a leftover quiet limit.
-                original = limit.default if self.restore_defaults else limit.current
-                originals.setdefault(uuid, {"power_limit": original, "locked": False})
+                # Limits are only changed after this record is written, so the current limit is the owner's.
+                originals.setdefault(uuid, {"power_limit": limit.current, "locked": False})
             pc_state.write_state(self.gpu_state_path, originals)
         self.fan(self.policy.quiet_config)
         actions["fancontrol"] = self.policy.quiet_config
@@ -431,7 +420,6 @@ class QuietSleep:
             self.log("gpu_skipped", reason="silent_idle", detail="not elevated")
         self.log("enter", reason="silent_idle", actions=actions)
         self.retry_at = None
-        self.restore_defaults = False
 
     def observe(self, sample, now, *, allow_quiet=True):
         reading = sample.input
@@ -514,7 +502,7 @@ def monitor(controller):
                 if hasattr(signal, name):
                     number = getattr(signal, name)
                     resources.callback(signal.signal, number, signal.signal(number, stop))
-            controller.restore("startup", discover=True)
+            controller.restore("startup")
             signals = WindowsSignals(resources, on_end_session=end_session, gpu=False)
             while not stopping:
                 sample = signals.sample()
@@ -541,7 +529,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--policy", type=Path, default=DEFAULT_POLICY)
     args = parser.parse_args(argv)
-    log = partial(log_event, pc_state.state_directory())
+    # Logs and the GPU record share the folder beside the installed scripts, which only administrators can
+    # write when installed under C:\ProgramData\DevEnv; no other account can redirect or block them.
+    state_directory = Path(__file__).resolve().parent.parent / "state"
+    log = partial(log_event, state_directory)
     try:
         policy = Policy.load(args.policy)
     except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -556,7 +547,7 @@ def main(argv=None):
         log("failure", action="check_elevation", reason="startup", error=str(exc))
         elevated = False
     return monitor(QuietSleep(policy, elevated=elevated, command=run_hidden, log=log,
-                              state_directory=Path(__file__).resolve().parent.parent / "state"))
+                              state_directory=state_directory))
 
 
 if __name__ == "__main__":
