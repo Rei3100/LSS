@@ -8,7 +8,16 @@ import struct
 import subprocess
 import sys
 
+import pytest
+
 from gate_support import GUARD, ROOT, RepoTest
+
+
+def test_gate_environment_rejects_unknown_names():
+    import runpy
+    environment = runpy.run_path(str(GUARD))["environment"]
+    with pytest.raises(ValueError, match="Unknown gate environment setting"):
+        environment("UNKNOWN", {})
 
 
 class PublicGuardTests(RepoTest):
@@ -54,6 +63,16 @@ class PublicGuardTests(RepoTest):
         proc, result = self.blocked("DENYLIST")
         self.assertEqual(result["findings"][0]["line"], 2)
         self.assertNotIn(self.literal, (proc.stdout + proc.stderr).decode().casefold())
+
+    def test_denylist_uses_new_override_before_old(self):
+        self.env["DEVENV_PUBLISH_DENYLIST"] = str(self.deny)
+        self.write("VERSION", (self.literal + "\n").encode())
+        for former in (None, self.base / "missing-denylist.txt"):
+            with self.subTest(former=former):
+                self.env.pop("LSS_PUBLISH_DENYLIST", None)
+                if former:
+                    self.env["LSS_PUBLISH_DENYLIST"] = str(former)
+                self.blocked("DENYLIST")
 
     def test_denylist_path_masked(self):
         # Do not put the denied path into the policy: exercise path scanning itself.

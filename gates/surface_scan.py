@@ -5,7 +5,6 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -211,8 +210,8 @@ def collect(api, checker, repo, since, until):
 
 def main(argv=None, *, runner=run):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--repo", default=os.environ.get("LSS_GITHUB_REPOSITORY", ""),
-                        help="owner/name; default: LSS_GITHUB_REPOSITORY, set on the machine (an unset value is a failed scan)")
+    parser.add_argument("--repo", default=guard.environment("GITHUB_REPOSITORY") or "",
+                        help="owner/name; default: DEVENV_GITHUB_REPOSITORY (falls back to LSS_GITHUB_REPOSITORY)")
     parser.add_argument("--since", help="ISO timestamp with timezone; default: three days ago")
     parser.add_argument("--denylist", type=Path)
     parser.add_argument("--out-dir", type=Path)
@@ -224,8 +223,8 @@ def main(argv=None, *, runner=run):
     try:
         out = args.out_dir
         if out is None:
-            out = Path(os.environ["LSS_PRIVATE_ROOT"]) / "run" / "scan"
-        denylist = args.denylist or Path(os.environ.get("LSS_PUBLISH_DENYLIST", guard.DEFAULT_DENYLIST))
+            out = Path(guard.required_environment("PRIVATE_ROOT")) / "run" / "scan"
+        denylist = args.denylist or Path(guard.environment("PUBLISH_DENYLIST") or guard.DEFAULT_DENYLIST)
         checker = Checker(guard.load_denylist(denylist), result)
         if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", args.repo):
             raise ScanError()

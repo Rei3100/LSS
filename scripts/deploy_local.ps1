@@ -10,14 +10,15 @@ param(
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
-$gateHome = $env:LSS_DEPLOY_GATE_HOME
-if (-not $gateHome) { $gateHome = 'C:\ProgramData\DevEnv\gates' }
+$gateHome = $env:DEVENV_DEPLOY_GATE_HOME
+if (-not $gateHome) { $gateHome = [Environment]::GetEnvironmentVariable('LSS_DEPLOY_GATE_HOME') }
+$checkOwner = -not $gateHome
+if ($checkOwner) { $gateHome = 'C:\ProgramData\DevEnv\gates' }
 $gate = Join-Path $gateHome 'deploy-gated.cmd'
 if (-not (Test-Path -LiteralPath $gate -PathType Leaf)) { throw 'Install the protected deployment gate first.' }
 # At the fixed path, run only a gate that an ordinary user cannot have placed or replaced: the gate
 # directory, its parent and the entry point must be owned by and writable only by Administrators, SYSTEM or
-# TrustedInstaller. An explicit LSS_DEPLOY_GATE_HOME is the caller's own test installation.
-$checkOwner = -not $env:LSS_DEPLOY_GATE_HOME
+# TrustedInstaller. An explicit DEVENV_DEPLOY_GATE_HOME (LSS_DEPLOY_GATE_HOME) selects a test installation.
 $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $writeRights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, CreateDirectories, CreateFiles'
 foreach ($path in @(if ($checkOwner) { $gate, $gateHome, [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($gateHome)) })) {
