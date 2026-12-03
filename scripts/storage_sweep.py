@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import json
 import os
@@ -346,10 +346,12 @@ def retire_worktree(path, *, repo, github=False, check=False):
     if not gitdir.is_absolute() or not worktree_link_matches(registration_gitdir, path / ".git"):
         return kept("not_registered", detail="registration_unavailable")
     # Git rewrites both link files during the move; a read-only one breaks it halfway.
+    # Opening for append (without writing) also detects an ACL that denies writes.
     for link in (path / ".git", registration_gitdir):
         try:
-            if not os.lstat(link).st_mode & stat.S_IWRITE:
-                return kept("dirty", detail="link_file_read_only")
+            os.close(os.open(link, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)))
+        except PermissionError:
+            return kept("dirty", detail="link_file_read_only")
         except OSError:
             return kept("dirty", detail="link_file_unavailable")
     if check:
@@ -402,6 +404,21 @@ def retire_worktree(path, *, repo, github=False, check=False):
                 return {**result, **move_errors, "status": "error",
                         "error": "Could not find the original worktree at the archive path"}
 
+            def failed(error, **details):
+                # Put the worktree back where it was rather than leave an unusable archive.
+                restored = False
+                try:
+                    if not os.path.lexists(path):
+                        os.rename(archive, path)
+                        with suppress(*errors):
+                            git(repo, "worktree", "repair", str(path))
+                        restored = (worktree_link_matches(registration_gitdir, path / ".git")
+                                    and git_root_is(path))
+                except OSError as rename_error:
+                    details["restore_error"] = str(rename_error)
+                return {**result, **move_errors, **details, "status": "error", "error": error,
+                        "restored": restored}
+
             issues = inconsistent_links()
             if issues:
                 try:
@@ -410,13 +427,11 @@ def retire_worktree(path, *, repo, github=False, check=False):
                     move_errors["repair_error"] = worktree_error(error)
                 issues = inconsistent_links()
             if issues:
-                return {**result, **move_errors, "status": "error",
-                        "error": "Git worktree links are inconsistent after archiving",
-                        "registration_path": str(gitdir), "inconsistencies": issues}
+                return failed("Git worktree links are inconsistent after archiving",
+                              registration_path=str(gitdir), inconsistencies=issues)
             # Per-worktree config such as core.worktree can still name the old path.
             if not git_root_is(archive):
-                return {**result, **move_errors, "status": "error",
-                        "error": "Git cannot use the archived worktree"}
+                return failed("Git cannot use the archived worktree")
     except errors as error:
         return kept("archive_move_failed", detail=worktree_error(error))
     return {**result, "status": "archived"}

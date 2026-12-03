@@ -496,6 +496,25 @@ def test_retire_keeps_worktree_with_read_only_git_file(retirement_repo):
         gitfile.chmod(0o644)
 
 
+def test_retire_puts_worktree_back_when_git_fails_in_the_archive(retirement_repo, monkeypatch):
+    repo, worktree = retirement_repo
+    head = commit_topic(worktree)
+    git_in(repo, "merge", "--ff-only", "topic")
+    command = storage_sweep.retirement_command
+
+    def broken_archive(args, **kwargs):
+        if args[:2] == ["git", "-C"] and ".retired" in args[2] and "--show-toplevel" in args:
+            raise subprocess.CalledProcessError(128, args, stderr=b"fatal: simulated")
+        return command(args, **kwargs)
+
+    monkeypatch.setattr(storage_sweep, "retirement_command", broken_archive)
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert (result["status"], result["restored"]) == ("error", True), result
+    assert git_in(worktree, "rev-parse", "HEAD").decode().strip() == head
+    assert git_in(worktree, "status", "--porcelain") == b""
+    assert not Path(result["archive_path"]).exists()
+
+
 @pytest.mark.parametrize("relative", ["target/output", ".state/output", "private.log"])
 def test_retire_only_archives_regenerable_ignored_content(retirement_repo, relative):
     repo, worktree = retirement_repo
@@ -687,10 +706,12 @@ def test_retire_verifies_and_repairs_partial_move(
     assert storage_sweep.main(["--retire-worktree", str(worktree)]) == int(repair_fails)
     row = json.loads(capsys.readouterr().out)
     archive = Path(row["archive_path"])
-    assert repairs == [str(archive)]
-    assert row["path"] == str(worktree) and not worktree.exists()
-    assert (archive / ".gitignore").read_text(encoding="utf-8") == "target/\n.state/\n*.log\n"
     if repair_fails:
+        # The worktree is moved back to its original path.
+        assert repairs == [str(archive), str(worktree)]
+        assert worktree.exists() and not archive.exists()
+        assert (worktree / ".gitignore").read_text(encoding="utf-8") == "target/\n.state/\n*.log\n"
+        assert row["restored"] is (broken == "registration")
         assert row["status"] == "error"
         assert row["registration_path"] == str(gitdir)
         assert row["repair_error"] == "repair failed"
@@ -698,6 +719,8 @@ def test_retire_verifies_and_repairs_partial_move(
         issue = "The registration's gitdir" if broken == "registration" else "The archive's .git"
         assert len(row["inconsistencies"]) == 1 and row["inconsistencies"][0].startswith(issue)
     else:
+        assert repairs == [str(archive)]
+        assert row["path"] == str(worktree) and not worktree.exists()
         assert row["status"] == "archived"
         assert git_in(archive, "status", "--porcelain") == b""
         listing = git_in(repo, "worktree", "list", "--porcelain", "-z")
