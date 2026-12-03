@@ -10,6 +10,9 @@ LSS GPU lease and the recorded process duty (10% default) until the owned server
 is local-only, text-only, one slot, 8K context. No Product/provider configuration
 or user PATH changes. Public downloads are pinned and SHA256 verified; curl is
 used because the upstream Python acquisition stalled on this host.
+
+To reuse existing weights, set model_dirs.<profile> in strata-development.json
+to the absolute directory containing all the pinned GGUF files for the profile.
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ except ModuleNotFoundError:  # Direct execution outside the checkout root.
     from dev_state import dev_state_root, dev_evidence_root, require_evidence_writable
 
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -209,11 +213,40 @@ def admission_requirements(profile):
     return PROFILES[profile].get('ram_gb', minimum), PROFILES[profile].get('commit_gb', minimum)
 
 
-def paths(profile='coder'):
+def model_dir_override(profile, development):
+    directories = development.get('model_dirs', {})
+    if not isinstance(directories, dict):
+        raise RuntimeError('model_dirs in strata-development.json must be a JSON object')
+    if profile not in directories:
+        return None
+    directory = directories[profile]
+    if not isinstance(directory, str) or not Path(directory).is_absolute():
+        raise RuntimeError(f'model_dirs.{profile} in strata-development.json must be an absolute directory path')
+    return Path(directory)
+
+
+def paths(profile='coder', *, development=None):
     policy = load_policy()
     home = Path(policy['llama_runtime_root']).parent / 'strata'
-    model = Path(policy['local_ai_hot_models']) / 'strata' / profile / PROFILES[profile]['files'][0][0]
-    return home, model
+    if development is None:
+        development = development_policy()
+    directory = model_dir_override(profile, development) or Path(policy['local_ai_hot_models']) / 'strata' / profile
+    return home, directory / PROFILES[profile]['files'][0][0]
+
+
+def require_model_files(model, profile):
+    for filename, _digest, size in PROFILES[profile]['files']:
+        path = model.parent / filename
+        try:
+            info = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            raise RuntimeError(f'Strata {profile} weight file is missing: {path}. '
+                               f'Set model_dirs.{profile} in strata-development.json to the directory '
+                               'containing the pinned model files. For the default location, run '
+                               f'python scripts/strata_dev.py install --profile {profile}.') from None
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise RuntimeError(f'Strata {profile} requires a regular weight file of {size} bytes: '
+                               f'{path} (found {info.st_size} bytes)')
 
 
 def environment(home):
@@ -311,7 +344,7 @@ def download(url, path, expected):
     print(f'Verified {path.name}: {expected}', flush=True)
 
 
-def install(home, model, profile):
+def install(home, model, profile, *, reuse_weights=False):
     from dev_hot_paths import require_hot
     require_hot(home, 'Strata runtime')
     require_hot(model.parent, 'Strata model')
@@ -333,19 +366,23 @@ def install(home, model, profile):
         download(urllib.parse.urljoin(f'{engine_release}/', PIN['engine_archive']), engine, ENGINE_HASH)
         cli(home, 'components', 'install-file', str(engine), '--feed', engine_release, '--output', 'json')
     selected = PROFILES[profile]
-    for filename, digest, _size in selected['files']:
-        subdir = 'IQ1_M/' if profile == 'coder' else selected.get('subdir', '')
-        target = model.parent / filename
-        twin = paths('coder')[1].parent / filename.replace(selected['quant'], 'IQ1_M')
-        if not target.exists() and filename.endswith('-00002-of-00002.gguf') and twin.exists()                 and twin.stat().st_size == _size:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.link(twin, target)   # same n-gram table bytes; the SHA256 check below still runs
-        download(f"https://huggingface.co/{selected['repo']}/resolve/{selected['revision']}/{subdir}{filename}",
-                 model.parent / filename, digest)
+    if not reuse_weights:
+        for filename, digest, size in selected['files']:
+            subdir = 'IQ1_M/' if profile == 'coder' else selected.get('subdir', '')
+            target = model.parent / filename
+            twin = paths('coder')[1].parent / filename.replace(selected['quant'], 'IQ1_M')
+            if (not target.exists() and filename.endswith('-00002-of-00002.gguf')
+                    and twin.exists() and twin.stat().st_size == size):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(twin, target)   # same n-gram table bytes; the SHA256 check below still runs
+            download(f"https://huggingface.co/{selected['repo']}/resolve/{selected['revision']}/{subdir}{filename}",
+                     target, digest)
     receipt = {'release': PIN['release_tag'], 'control_build': PIN['control'], 'engine': ENGINE_NAME,
                'engine_sha256': ENGINE_HASH, 'model': str(model), 'profile': profile,
                'model_files': selected['files'], 'model_revision': selected['revision'],
                'scope': 'development only', 'installed_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+    if reuse_weights:
+        receipt['model_verification'] = 'size'
     (home / f'lss-install-{profile}.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
     cli(home, '--version')
 
@@ -410,6 +447,7 @@ def prepared_profile(home, model, profile):
 
 
 def start_ready(home, model, profile):
+    require_model_files(model, profile)
     name = prepared_profile(home, model, profile)
     if name is None:
         # launch prepares/imports the model and writes the official private profile.
@@ -595,24 +633,28 @@ def main():
     parser.add_argument('--variant', choices=['standard', 'quiet-exact', 'quiet-bounded', 'hardware-max'])
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    ACTIVE_VARIANT = args.variant or (preferred_variant() if args.profile in FLASH_NEXT and development_policy().get('preferred_variant')
+    development = development_policy()
+    ACTIVE_VARIANT = args.variant or (preferred_variant() if args.profile in FLASH_NEXT and development.get('preferred_variant')
                                      else ('quiet-exact' if args.command == 'trial' else 'standard'))
-    allowed_duty = study_duty()
+    allowed_duty = development['process_duty']
     args.duty = allowed_duty if args.duty is None else args.duty
     if not 0 < args.duty <= allowed_duty:
         parser.error('--duty exceeds the recorded development load authorization')
     if args.command == 'trial' and args.profile != 'coder':
         parser.error('the frozen trial matrix currently uses the Coder profile')
-    home, model = paths(args.profile)
+    home, model = paths(args.profile, development=development)
     if args.command == 'install':
         import storage_budget
+        reuse_weights = model_dir_override(args.profile, development) is not None
+        if reuse_weights:
+            require_model_files(model, args.profile)
         if not devenv_vars.get('STORAGE_RESERVATION'):
             managed = storage_budget.command([sys.executable, str(Path(__file__).resolve()), 'install',
                                               '--profile', args.profile], required_gb=90 if args.profile == 'coder' else 27,
                                               paths=[str(home), str(model.parent)], purpose='Strata installation')
             return subprocess.run(managed, creationflags=FLAGS, stdin=subprocess.DEVNULL,
                                   stdout=sys.stdout, stderr=sys.stderr).returncode
-        install(home, model, args.profile)
+        install(home, model, args.profile, reuse_weights=reuse_weights)
     elif args.command == 'stop':
         cli(home, 'launch', '--stop')
         recover_stale(home)
@@ -624,8 +666,9 @@ def main():
             path = model.parent / name
             partial = path.with_name(path.name + '.partial')
             present = path if path.exists() else partial
-            files.append({'path': str(path), 'complete': path.exists(), 'expected_bytes': size,
-                          'present_bytes': present.stat().st_size if present.exists() else 0})
+            present_size = present.stat().st_size if present.exists() else 0
+            files.append({'path': str(path), 'complete': path.is_file() and present_size == size,
+                          'expected_bytes': size, 'present_bytes': present_size})
         pack_progress = None
         if args.profile == 'coder':
             pack = home / 'Strata-data' / 'packs' / 'coder-iq1_m'
@@ -646,10 +689,7 @@ def main():
     elif args.worker:
         worker(home, model, args)
     else:
-        for filename, _digest, size in PROFILES[args.profile]['files']:
-            path = model.parent / filename
-            if not path.exists() or path.stat().st_size != size:
-                raise RuntimeError('Install the pinned Strata model first: python scripts/strata_dev.py install')
+        require_model_files(model, args.profile)
         from dev_hot_paths import require_hot
         require_hot(home, 'Strata runtime')
         require_hot(model, 'Strata model')

@@ -288,7 +288,7 @@ def test_gate_copy_manifest_detects_drift(tmp_path):
 @pytest.mark.parametrize(("new", "old", "expected"), [
     ("new", None, "new"),
     (None, "old", "old"),
-    ("new", "old", "new"),
+    ("same", "same", "same"),
     ("", "old", "old"),
     ("", "", None),
 ])
@@ -300,6 +300,33 @@ def test_gate_home_resolves_environment_names(tmp_path, new, old, expected):
         env["LSS_DEPLOY_GATE_HOME"] = str(tmp_path / old) if old else ""
     default = env_check.GATE_HOME if os.name == "nt" else None
     assert env_check.gate_home(env) == (tmp_path / expected if expected else default)
+
+
+@pytest.mark.parametrize("name", ["PRIVATE_ROOT", "DEPLOY_GATE_HOME"])
+def test_environment_status_refuses_conflicting_locations(name, tmp_path, monkeypatch):
+    env = {"DEVENV_" + name: str(tmp_path / "new"), "LSS_" + name: str(tmp_path / "old")}
+    monkeypatch.setattr(env_check, "gate_home_owner", lambda *a: pytest.fail("checked gate ownership"))
+    monkeypatch.setattr(whatsnext, "command", lambda *a: pytest.fail("ran a command"))
+    assert env_check.check(tmp_path, env)["status"] == "FAIL"
+    with pytest.raises(env_check.devenv_vars.ConflictError) as error:
+        whatsnext.snapshot(tmp_path, env)
+    assert str(tmp_path) not in str(error.value)
+
+
+@pytest.mark.parametrize(("script", "command", "name"), [
+    ("ci.py", "classify", "CI_REPO"),
+    ("ci.py", "fetch-review", "GITHUB_REPOSITORY"),
+    ("product_checks.py", "list", "CI_REPO"),
+])
+def test_ci_entry_points_report_conflicting_locations(script, command, name, tmp_path):
+    new, old = "example-owner/new", "example-owner/old"
+    env = dict(os.environ, GITHUB_EVENT_PATH=str(tmp_path / "absent.json"))
+    env.update({"DEVENV_" + name: new, "LSS_" + name: old})
+    result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts" / script), command],
+                            env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and not result.stdout
+    assert "DEVENV_" + name in result.stderr and "LSS_" + name in result.stderr
+    assert new not in result.stderr and old not in result.stderr
 
 
 @pytest.mark.parametrize("schema_version", [1, 2])
@@ -397,7 +424,7 @@ def test_pr_event_reads_shell_characters_as_literal_text(tmp_path, monkeypatch):
     received_events = []
     received_metadata = []
 
-    def record_event(value):
+    def record_event(value, _root):
         received_events.append(value)
         return {"bootstrap": False, "base_sha": base, "head_sha": head}
 

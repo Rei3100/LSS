@@ -210,12 +210,19 @@ def collect(api, checker, repo, since, until):
 
 def main(argv=None, *, runner=run):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--repo", default=guard.environment("GITHUB_REPOSITORY") or "",
+    parser.add_argument("--repo",
                         help="owner/name; default: DEVENV_GITHUB_REPOSITORY (falls back to LSS_GITHUB_REPOSITORY)")
     parser.add_argument("--since", help="ISO timestamp with timezone; default: three days ago")
     parser.add_argument("--denylist", type=Path)
     parser.add_argument("--out-dir", type=Path)
     args = parser.parse_args(argv)
+    try:
+        guard.check_publication_environment()
+    except guard.protected_env.ConflictError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if args.repo is None:
+        args.repo = guard.environment("GITHUB_REPOSITORY") or ""
     now = datetime.now(timezone.utc)
     result = {"repo": "<unverified>", "window": {"since": None, "until": iso(now)},
               "status": "unknown", "alerts": "unknown",
@@ -224,7 +231,7 @@ def main(argv=None, *, runner=run):
         out = args.out_dir
         if out is None:
             out = Path(guard.required_environment("PRIVATE_ROOT")) / "run" / "scan"
-        denylist = args.denylist or Path(guard.environment("PUBLISH_DENYLIST") or guard.DEFAULT_DENYLIST)
+        denylist = args.denylist or guard.denylist_path()
         checker = Checker(guard.load_denylist(denylist), result)
         if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", args.repo):
             raise ScanError()

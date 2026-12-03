@@ -53,6 +53,7 @@
     "gates/deploy-layout.json",
     "tests/gates/*.py",
     "scripts/storage_policy.json",
+    "scripts/quiet_sleep.json",
     "scripts/local_llm_models.json",
     "scripts/idle_local_ai_jobs.json",
     "constraints.txt",
@@ -110,6 +111,9 @@
     "tests/test_pc_state.py",
     "scripts/away_recorder.py",
     "tests/test_away_recorder.py",
+    "scripts/quiet_sleep.py",
+    "scripts/quiet_sleep.json",
+    "tests/test_quiet_sleep.py",
     "tests/test_whatsnext_checks.py",
     "tests/test_whatsnext_storage.py",
     "scripts/dev_launch.py",
@@ -1001,6 +1005,8 @@
     "gates/deploy_gated.py",
     "gates/deploy-gated.cmd",
     "gates/install_gates.ps1",
+    "gates/protected_env.ps1",
+    "gates/protected_env.py",
     "gates/ENTRY_POINTS.md",
     "tests/gates/test_entry_points.py",
     "scripts/machine_config.py",
@@ -1627,7 +1633,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "539f37907826546936bda561b2cd23055909e74b",
+      "blob_oid": "7f7b8e0891054aa2ed1cfc90f18e5fc1e6eb1027",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
