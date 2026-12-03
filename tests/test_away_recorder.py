@@ -37,24 +37,29 @@ def test_input_tick_wraps_and_failure_remains_unknown():
     assert away.available(away.last_input, user, kernel) == away.UNKNOWN
 
 
-def test_display_uses_initial_notification_and_message_only_handle(monkeypatch):
+@pytest.mark.parametrize(("session_end", "power_notification"), [(False, True), (True, True), (True, False)])
+def test_display_uses_initial_notification_and_hidden_handle(monkeypatch, session_end, power_notification):
     if not hasattr(away.C, "WINFUNCTYPE"):
         monkeypatch.setattr(away.C, "WINFUNCTYPE", away.C.CFUNCTYPE, raising=False)
     notifications = []
     calls = []
+    session_ended = []
 
     def register(window_class):
         calls.append(window_class._obj.procedure)
         return 1
 
     def create(*args):
-        assert args[8].value == away.W.HWND(-3).value
+        if session_end:
+            assert args[8] is None
+        else:
+            assert args[8].value == away.W.HWND(-3).value
         assert args[3] == 0
         return 2
 
     def register_power(hwnd, setting, flags):
         assert hwnd == 2 and bytes(setting._obj) == bytes(away.CONSOLE_DISPLAY) and flags == 0
-        return 3
+        return 3 if power_notification else 0
 
     def peek(*_):
         for value in notifications:
@@ -76,14 +81,24 @@ def test_display_uses_initial_notification_and_message_only_handle(monkeypatch):
     }
     monkeypatch.setattr(away, "api", lambda _dll, name, *_: functions[name])
     with ExitStack() as stack:
-        display = away.ConsoleDisplay(stack, None, None)
+        callback = (lambda: session_ended.append(True)) if session_end else None
+        display = away.ConsoleDisplay(stack, None, None, callback)
         assert display.state == away.UNKNOWN
-        assert display.read() is True
-        notifications.append(2)
-        assert display.read() is False
-        notifications.append(3)
-        assert display.read() == away.UNKNOWN
-    assert calls[1:] == ["unregister", "destroy", "unregister_class"]
+        if power_notification:
+            assert display.read() is True
+            notifications.append(2)
+            assert display.read() is False
+            notifications.append(3)
+            assert display.read() == away.UNKNOWN
+        else:
+            assert display.read() == away.UNKNOWN
+        if session_end:
+            assert calls[0](1, 0x0011, 0, 0) == 1
+            calls[0](1, 0x0016, 0, 0)
+            assert session_ended == []
+            calls[0](1, 0x0016, 1, 0)
+            assert session_ended == [True]
+    assert calls[1:] == (["unregister"] if power_notification else []) + ["destroy", "unregister_class"]
 
 
 def test_failed_windows_probes_are_independent(monkeypatch, capsys):

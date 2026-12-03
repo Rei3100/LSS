@@ -103,7 +103,7 @@ class ConsoleDisplay:
     MESSAGE = 0x0218  # WM_POWERBROADCAST
     SETTING_CHANGE = 0x8013  # PBT_POWERSETTINGCHANGE
 
-    def __init__(self, resources, user32, kernel32):
+    def __init__(self, resources, user32, kernel32, on_end_session=None):
         self.state = UNKNOWN
         self.initial = True
         self.message = W.MSG()
@@ -117,6 +117,12 @@ class ConsoleDisplay:
 
         @procedure
         def receive(hwnd, message, wparam, lparam):
+            if on_end_session:
+                if message == 0x0011:  # WM_QUERYENDSESSION
+                    return 1
+                if message == 0x0016 and wparam:  # WM_ENDSESSION, session is ending.
+                    on_end_session()
+                    return 0
             if message == self.MESSAGE and wparam == self.SETTING_CHANGE and lparam:
                 notification = C.cast(lparam, C.POINTER(PowerSetting)).contents
                 if bytes(notification.setting) == bytes(CONSOLE_DISPLAY) and notification.length == 4:
@@ -132,7 +138,7 @@ class ConsoleDisplay:
 
         self.receive = receive  # Keep the callback alive through DestroyWindow.
         instance = api(kernel32, "GetModuleHandleW", W.HMODULE, W.LPCWSTR)(None)
-        name = "AwayRecorderDisplayNotification"
+        name = "QuietSleepNotification" if on_end_session else "AwayRecorderDisplayNotification"
         register = api(user32, "RegisterClassW", W.ATOM, C.POINTER(WindowClass))
         unregister = api(user32, "UnregisterClassW", W.BOOL, W.LPCWSTR, W.HINSTANCE)
         if not register(C.byref(WindowClass(procedure=receive, instance=instance, name=name))):
@@ -141,7 +147,9 @@ class ConsoleDisplay:
         create = api(user32, "CreateWindowExW", W.HWND, W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
                      C.c_int, C.c_int, C.c_int, C.c_int, W.HWND, W.HMENU, W.HINSTANCE, C.c_void_p)
         destroy = api(user32, "DestroyWindow", W.BOOL, W.HWND)
-        self.hwnd = create(0, name, None, 0, 0, 0, 0, 0, W.HWND(-3), None, instance, None)
+        # Only a top-level window receives end-session broadcasts. It stays hidden.
+        parent = None if on_end_session else W.HWND(-3)
+        self.hwnd = create(0, name, None, 0, 0, 0, 0, 0, parent, None, instance, None)
         if not self.hwnd:
             raise OSError("CreateWindowExW failed")
         resources.callback(destroy, self.hwnd)
@@ -149,9 +157,12 @@ class ConsoleDisplay:
                              W.HANDLE, C.POINTER(Guid), W.DWORD)
         unregister_power = api(user32, "UnregisterPowerSettingNotification", W.BOOL, W.HANDLE)
         notify = register_power(self.hwnd, C.byref(CONSOLE_DISPLAY), 0)
-        if not notify:
+        if notify:
+            resources.callback(unregister_power, notify)
+        elif not on_end_session:
             raise OSError("RegisterPowerSettingNotification failed")
-        resources.callback(unregister_power, notify)
+        else:
+            self.initial = False
 
     def pump(self):
         while self.peek(C.byref(self.message), self.hwnd, 0, 0, 1):  # PM_REMOVE
@@ -325,8 +336,9 @@ class NvidiaGpu:
 
 
 class WindowsSignals:
-    def __init__(self, resources):
+    def __init__(self, resources, *, on_end_session=None):
         self.session_resources = resources.enter_context(ExitStack())
+        self.on_end_session = on_end_session
         self.display = self.audio = self.gpu = UNKNOWN
         self.session = self.input = self.console_session = UNKNOWN
         self.interactive = False
@@ -367,7 +379,10 @@ class WindowsSignals:
             self.session_resources.close()
             self.display = self.audio = UNKNOWN
         if active and self.display == UNKNOWN:
-            self.display = self.open(ConsoleDisplay, self.session_resources, self.user, self.kernel)
+            self.display = self.open(ConsoleDisplay, self.session_resources, self.user, self.kernel,
+                                     self.on_end_session)
+            if self.on_end_session and self.display == UNKNOWN:
+                raise OSError("Cannot receive Windows session-end notifications")
         if active and self.audio == UNKNOWN:
             self.audio = self.open(CoreAudio, self.session_resources)
         self.interactive = active
