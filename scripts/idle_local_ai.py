@@ -66,6 +66,9 @@ AWAY_APPS_IDLE_SECONDS = 1800
 RECORD_LIMIT = 200
 RAW_OUTPUT_LIMIT = 64 * 1024
 JUDGE_TAIL_LINES = 200
+SCHEMA_TEXT_LIMIT = 160
+JSON_TYPES = {dict: "object", list: "array", str: "string", bool: "boolean",
+              int: "number", float: "number", type(None): "null"}
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 WINDOWS_DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
 
@@ -832,15 +835,99 @@ def model_worker(work):
     return 0
 
 
+def bounded_schema_text(text):
+    if len(text) > SCHEMA_TEXT_LIMIT:
+        return text[:SCHEMA_TEXT_LIMIT - 3] + "..."
+    return text
+
+
+def schema_failure(output, path, reason, code):
+    location = "$"
+    for part in path:
+        if isinstance(part, int):
+            location += f"[{part}]"
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part):
+            location += f".{part}"
+        else:
+            location += f"[{json.dumps(part)}]"
+    print(f"{output} at {bounded_schema_text(location)}: {reason}", file=sys.stderr)
+    return code
+
+
+def const_difference(validator, expected, actual, path):
+    # The validator reports the entire const as unequal. Keep its equality rules
+    # when finding the first differing child (for example, true differs from 1).
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key, value in expected.items():
+            child_path = (*path, key)
+            if key not in actual:
+                return child_path, "missing key"
+            if not validator.evolve(schema={"const": value}).is_valid(actual[key]):
+                return const_difference(validator, value, actual[key], child_path)
+        extra = next(key for key in actual if key not in expected)
+        return (*path, extra), "unexpected key"
+    if isinstance(expected, list) and isinstance(actual, list):
+        for index, (value, item) in enumerate(zip(expected, actual)):
+            if not validator.evolve(schema={"const": value}).is_valid(item):
+                return const_difference(validator, value, item, (*path, index))
+        if len(actual) < len(expected):
+            return (*path, len(actual)), "missing array item"
+        return (*path, len(expected)), "unexpected array item"
+
+    expected_type, actual_type = JSON_TYPES[type(expected)], JSON_TYPES[type(actual)]
+    if expected_type != actual_type:
+        return path, f"wrong type (expected {expected_type}, got {actual_type})"
+    wanted = bounded_schema_text(ascii(expected))
+    found = bounded_schema_text(ascii(actual))
+    return path, f"unexpected value (expected {wanted}, got {found})"
+
+
+def schema_mismatch(validator, error):
+    path = tuple(error.absolute_path)
+    if error.validator == "const":
+        return const_difference(validator, error.validator_value, error.instance, path)
+    if error.validator == "required":
+        missing = next(key for key in error.validator_value if key not in error.instance)
+        return (*path, missing), "missing key"
+    if error.validator == "type":
+        expected = bounded_schema_text(str(error.validator_value))
+        actual = JSON_TYPES[type(error.instance)]
+        return path, f"wrong type (expected {expected}, got {actual})"
+    if error.validator == "enum":
+        expected = bounded_schema_text(ascii(error.validator_value))
+        return path, f"unexpected value (expected one of {expected})"
+    return path, bounded_schema_text(error.message)
+
+
 def schema_worker(work):
     sys.path.insert(0, str(ROOT / "scripts"))
     import strata_queue
 
     job = json_read(work / "job.json")
+    output = job["outputs"][0]
     schema = job["check"]["schema"]
-    strata_queue.check_schemas([{"schema": schema}])
-    data = json_read(work / "copy" / job["outputs"][0])
-    return 0 if strata_queue.schema_validator(schema)(schema).is_valid(data) else 1
+    try:
+        strata_queue.check_schemas([{"schema": schema}])
+    except ValueError as exc:
+        return schema_failure(output, (), bounded_schema_text(str(exc)), 2)
+    try:
+        data = json_read(work / "copy" / output)
+    except json.JSONDecodeError as exc:
+        reason = f"not JSON (line {exc.lineno}, column {exc.colno}: {exc.msg})"
+        return schema_failure(output, (), reason, 2)
+    except UnicodeDecodeError:
+        return schema_failure(output, (), "not JSON (invalid UTF-8)", 2)
+    except (ValueError, RecursionError) as exc:
+        return schema_failure(output, (), f"cannot parse JSON ({bounded_schema_text(str(exc))})", 2)
+    except OSError as exc:
+        return schema_failure(output, (), f"cannot read output file ({exc.strerror})", 2)
+
+    validator = strata_queue.schema_validator(schema)(schema)
+    error = next(validator.iter_errors(data), None)
+    if error is None:
+        return 0
+    path, reason = schema_mismatch(validator, error)
+    return schema_failure(output, path, reason, 1)
 
 
 def main(argv=None):
