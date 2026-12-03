@@ -98,7 +98,11 @@ class PowerSetting(C.Structure):
 
 
 class ConsoleDisplay:
-    """Receive GUID_CONSOLE_DISPLAY_STATE including the initial notification."""
+    """Receive the initial display state and subsequent changes.
+
+    An end-session callback receives None for the query, True for confirmation
+    and False for cancellation.
+    """
 
     MESSAGE = 0x0218  # WM_POWERBROADCAST
     SETTING_CHANGE = 0x8013  # PBT_POWERSETTINGCHANGE
@@ -119,9 +123,10 @@ class ConsoleDisplay:
         def receive(hwnd, message, wparam, lparam):
             if on_end_session:
                 if message == 0x0011:  # WM_QUERYENDSESSION
+                    on_end_session(None)
                     return 1
-                if message == 0x0016 and wparam:  # WM_ENDSESSION, session is ending.
-                    on_end_session()
+                if message == 0x0016:  # WM_ENDSESSION confirms or cancels the query.
+                    on_end_session(bool(wparam))
                     return 0
             if message == self.MESSAGE and wparam == self.SETTING_CHANGE and lparam:
                 notification = C.cast(lparam, C.POINTER(PowerSetting)).contents
@@ -338,6 +343,8 @@ class NvidiaGpu:
 class WindowsSignals:
     def __init__(self, resources, *, on_end_session=None, gpu=True):
         self.session_resources = resources.enter_context(ExitStack())
+        # Session notifications can arrive while this session is off the console.
+        self.display_resources = resources if on_end_session else self.session_resources
         self.on_end_session = on_end_session
         self.display = self.audio = self.gpu = UNKNOWN
         self.session = self.input = self.console_session = UNKNOWN
@@ -377,9 +384,11 @@ class WindowsSignals:
                   and self.session not in (0, UNKNOWN))
         if self.interactive and not active:
             self.session_resources.close()
-            self.display = self.audio = UNKNOWN
-        if active and self.display == UNKNOWN:
-            self.display = self.open(ConsoleDisplay, self.session_resources, self.user, self.kernel,
+            self.audio = UNKNOWN
+            if not self.on_end_session:
+                self.display = UNKNOWN
+        if self.display == UNKNOWN and (active or (self.on_end_session and self.session not in (0, UNKNOWN))):
+            self.display = self.open(ConsoleDisplay, self.display_resources, self.user, self.kernel,
                                      self.on_end_session)
             if self.on_end_session and self.display == UNKNOWN:
                 raise OSError("Cannot receive Windows session-end notifications")
@@ -389,7 +398,12 @@ class WindowsSignals:
 
     def sample(self):
         self.check_session()
-        display_off = available(self.display.read) if self.display != UNKNOWN else UNKNOWN
+        display_off = UNKNOWN
+        if self.display != UNKNOWN:
+            if self.interactive:
+                display_off = available(self.display.read)
+            else:
+                available(self.display.pump)
         reading = available(self.input) if self.interactive and self.input != UNKNOWN else UNKNOWN
         at = datetime.now(timezone.utc)
         return Sample(at, reading, display_off,

@@ -1,4 +1,4 @@
-"""Restore normal cooling at startup and quiet the PC during silent idle time.
+r"""Restore normal cooling at startup and quiet the PC during silent idle time.
 
 quiet_sleep.json names the FanControl and nvidia-smi executables; {ProgramFilesX86} and
 {System} are Windows known folders (never environment variables).
@@ -11,29 +11,70 @@ lock the graphics clock in quiet mode, or leave it null.
 
 The task runs with administrator rights, so it must not run code, policy or
 Python that another account can change. Codex runs as a separate Windows account
-that can write this checkout's Git metadata, so Git runs only without elevation.
-Step 1, in a normal (not elevated) PowerShell in the checkout, after the change
-is merged and reviewed:
+that can write this checkout's Git metadata. After the change is merged and reviewed,
+run step 1 in a normal (not elevated) PowerShell. Use the trusted repository URL
+and a clone under your own LocalAppData:
 
+    $ErrorActionPreference = 'Stop'
+    Set-Location -LiteralPath $env:LOCALAPPDATA
+    $source = Join-Path $env:LOCALAPPDATA 'quiet-sleep-src'
     $stage = Join-Path $env:LOCALAPPDATA 'quiet-sleep-stage'
+    if (Test-Path -LiteralPath $source) {
+        git -C $source fetch origin
+    } else {
+        git clone --no-checkout --filter=blob:none '<origin URL>' $source
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot update the private source clone' }
+    $commit = git -C $source rev-parse --verify origin/main
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve origin/main' }
     New-Item -ItemType Directory -Force $stage | Out-Null
-    git fetch origin
-    $commit = git rev-parse origin/main
-    'quiet_sleep.py', 'quiet_sleep.json', 'away_recorder.py', 'pc_state.py',
-        'dev_state.py', 'devenv_vars.py' | ForEach-Object {
-            # cmd.exe /d skips AutoRun; its redirection keeps Git's bytes exactly.
-            cmd /d /c "git show ${commit}:scripts/$_ > `"$stage\$_`"" }
+    $files = 'quiet_sleep.py', 'quiet_sleep.json', 'away_recorder.py', 'pc_state.py',
+        'dev_state.py', 'devenv_vars.py'
+    foreach ($file in $files) {
+        # cmd.exe /d skips AutoRun and its redirection preserves Git's bytes.
+        cmd /d /c "git -C `"$source`" show ${commit}:scripts/$file > `"$stage\$file`""
+        if ($LASTEXITCODE -ne 0) { throw "Cannot stage $file" }
+    }
 
-Before step 2, read the staged files' difference from the installed copy (for
-example with git diff --no-index) and check it against the reviewed pull request.
+Read the staged files' diff against the installed copy (for example, with
+git -C $source diff --no-index) and check it against the reviewed pull request.
+For a first installation, review the staged files themselves. Then print the hashes:
 
-Step 2, in an elevated PowerShell (no Git, only a copy into a folder that only
-administrators can write; C:\ProgramData\DevEnv inherits that ACL):
+    foreach ($file in $files) {
+        Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stage $file)
+    }
 
+Run step 2 in an elevated PowerShell under the same Windows account. Paste the
+six SHA256 values from step 1 as literals. Any mismatch stops the installation
+before copying. C:\ProgramData\DevEnv must be writable only by administrators.
+
+    $ErrorActionPreference = 'Stop'
     $stage = Join-Path $env:LOCALAPPDATA 'quiet-sleep-stage'
     $target = 'C:\ProgramData\DevEnv\quiet-sleep\scripts'
+    $expected = @{
+        'quiet_sleep.py'   = '<SHA256 of quiet_sleep.py>'
+        'quiet_sleep.json' = '<SHA256 of quiet_sleep.json>'
+        'away_recorder.py' = '<SHA256 of away_recorder.py>'
+        'pc_state.py'      = '<SHA256 of pc_state.py>'
+        'dev_state.py'     = '<SHA256 of dev_state.py>'
+        'devenv_vars.py'   = '<SHA256 of devenv_vars.py>'
+    }
+    $verified = @{}
+    foreach ($file in $expected.Keys) {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $stage $file))
+        $stream = [IO.MemoryStream]::new($bytes)
+        try {
+            $actual = (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash
+        } finally {
+            $stream.Dispose()
+        }
+        if ($actual -ne $expected[$file]) { throw "SHA256 mismatch for $file" }
+        $verified[$file] = $bytes
+    }
     New-Item -ItemType Directory -Force $target | Out-Null
-    Copy-Item "$stage\*" $target -Force
+    foreach ($file in $verified.Keys) {
+        [IO.File]::WriteAllBytes((Join-Path $target $file), $verified[$file])
+    }
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\DevEnv\python311\pythonw.exe' `
         -Argument "-I -B `"$target\quiet_sleep.py`""
@@ -50,8 +91,9 @@ named in the policy must also be writable only by administrators.
 
 Normal settings are restored on a handled stop signal or Windows session end.
 A forced process termination or power loss can bypass cleanup. The next start
-attempts restoration again before monitoring. See quiet-sleep-YYYY-MM.jsonl in
-the pc-load state directory for transitions and command failures.
+attempts restoration again before monitoring, using quiet-sleep-gpu.json for
+any GPU limits saved before entering quiet mode. Both that file and the
+quiet-sleep-YYYY-MM.jsonl logs live in the pc-load state directory.
 """
 from __future__ import annotations
 
@@ -66,6 +108,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import time
@@ -84,8 +127,12 @@ else:
 
 DEFAULT_POLICY = Path(__file__).with_suffix(".json")
 RETRY_SECONDS = 30
-LIMIT_QUERY = ("--query-gpu=index,power.min_limit,power.default_limit",
+SESSION_RESTORE_SECONDS = 5
+SESSION_RESTORE_ATTEMPTS = 3
+LIMIT_QUERY = ("--query-gpu=uuid,power.min_limit,power.default_limit,power.limit",
                "--format=csv,noheader,nounits")
+GPU_STATE_FILE = "quiet-sleep-gpu.json"
+GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 @dataclass(frozen=True)
@@ -160,14 +207,21 @@ def known_folders(value):
     return value
 
 
-def run_hidden(args, *, cwd=None):
+def run_hidden(args, *, cwd=None, timeout=5):
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = subprocess.SW_HIDE
     return subprocess.run(args, cwd=cwd, startupinfo=startup,
                           creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
                           capture_output=True, encoding="utf-8", errors="replace",
-                          check=True, timeout=5).stdout
+                          check=True, timeout=timeout).stdout
+
+
+@dataclass(frozen=True)
+class GpuLimits:
+    minimum: str
+    default: str
+    current: str
 
 
 def gpu_limits(output):
@@ -175,16 +229,16 @@ def gpu_limits(output):
     for line in output.splitlines():
         if not line.strip():
             continue
-        # A GPU without readable limits is skipped so the others can still be restored.
         try:
-            index, minimum, default = (field.strip() for field in line.split(","))
-            low, normal = Decimal(minimum), Decimal(default)
+            uuid, minimum, default, current = (field.strip() for field in line.split(","))
+            low, normal, original = Decimal(minimum), Decimal(default), Decimal(current)
         except (ValueError, InvalidOperation):
             continue
-        if (not index.isascii() or not index.isdecimal() or index in limits
-                or not low.is_finite() or not normal.is_finite() or not 0 < low <= normal):
+        if (not GPU_UUID.fullmatch(uuid) or uuid in limits
+                or not all(value.is_finite() for value in (low, normal, original))
+                or not 0 < low <= min(normal, original)):
             continue
-        limits[index] = (format(low, "f"), format(normal, "f"))
+        limits[uuid] = GpuLimits(format(low, "f"), format(normal, "f"), format(original, "f"))
     if not limits:
         raise ValueError("nvidia-smi reported no power limits")
     return limits
@@ -198,24 +252,35 @@ def log_event(directory, event, **fields):
 
 
 class QuietSleep:
-    def __init__(self, policy, *, elevated, command, log):
+    def __init__(self, policy, *, elevated, command, log, state_directory):
         self.policy = policy
         self.elevated = elevated
         self.command = command
         self.log = log
-        self.limits = {}
+        self.gpu_state_path = state_directory / GPU_STATE_FILE
+        self.restore_defaults = False
         self.previous_tick = None
         self.previous_sample_at = None
         self.silent_since = None
         self.quiet = False
-        self.retry_at = 0
+        self.retry_at = None
 
-    def fan(self, config):
+    def run(self, args, *, deadline=None, **options):
+        if deadline is not None:
+            remaining = deadline - _monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Session restore deadline expired")
+            options["timeout"] = remaining
+        return self.command(args, **options)
+
+    def fan(self, config, *, deadline=None):
         exe = self.policy.fancontrol_exe
-        self.command((str(exe), "-c", config), cwd=exe.parent)
+        self.run((str(exe), "-c", config), cwd=exe.parent, deadline=deadline)
         # The command's exit code alone does not show that FanControl loaded the file.
         state = exe.parent / "Configurations" / "CACHE"
-        deadline = _monotonic() + self.policy.confirm_seconds
+        confirm_by = _monotonic() + self.policy.confirm_seconds
+        if deadline is not None:
+            confirm_by = min(confirm_by, deadline)
         while True:
             try:
                 current = json.loads(state.read_text(encoding="utf-8-sig")).get("CurrentConfigFileName")
@@ -223,12 +288,26 @@ class QuietSleep:
                 current = None
             if current == config:
                 return
-            if _monotonic() >= deadline:
+            remaining = confirm_by - _monotonic()
+            if remaining <= 0:
                 raise RuntimeError(f"FanControl reports {current!r} instead of {config!r}")
-            _sleep(0.2)
+            _sleep(min(0.2, remaining))
 
-    def gpu(self, *args):
-        return self.command((self.policy.nvidia_smi, *args))
+    def gpu(self, *args, deadline=None):
+        return self.run((self.policy.nvidia_smi, *args), deadline=deadline)
+
+    def read_gpu_state(self):
+        try:
+            state = json.loads(self.gpu_state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(state, dict) or not state or any(
+            not GPU_UUID.fullmatch(uuid) or not isinstance(limit, str)
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", limit) or Decimal(limit) <= 0
+            for uuid, limit in state.items()
+        ):
+            raise ValueError("Invalid quiet sleep GPU state")
+        return state
 
     def failure(self, action, exc, *, reason):
         details = {"action": action, "reason": reason, "error": str(exc)}
@@ -236,36 +315,49 @@ class QuietSleep:
             details["stderr"] = exc.stderr.strip()
         self.log("failure", **details)
 
-    def restore(self, reason, *, discover=False):
+    def restore(self, reason, *, discover=False, deadline=None):
         actions, failures = {}, []
+        self.restore_defaults |= discover
 
-        def attempt(action, value, apply, *args):
+        def attempt(action, value, apply, *args, **kwargs):
             try:
-                result = apply(*args)
+                result = apply(*args, **kwargs)
             except Exception as exc:
                 failures.append((action, exc))
                 return None
             actions[action] = value
             return result
 
-        attempt("fancontrol", self.policy.normal_config, self.fan, self.policy.normal_config)
+        attempt("fancontrol", self.policy.normal_config, self.fan, self.policy.normal_config,
+                deadline=deadline)
         if self.elevated:
-            if discover or not self.limits:
-                self.limits = attempt("query_gpu_limits", list(LIMIT_QUERY),
-                                      lambda: gpu_limits(self.gpu(*LIMIT_QUERY))) or {}
-            if self.limits:
-                for index, (_, default) in self.limits.items():
-                    attempt(f"gpu_power_{index}", default, self.gpu, "-i", index, "-pl", default)
-                    attempt(f"gpu_clocks_{index}", "reset", self.gpu, "-i", index, "-rgc")
-            else:
-                attempt("gpu_clocks", "reset", self.gpu, "-rgc")
+            originals = attempt("read_gpu_state", self.gpu_state_path.name, self.read_gpu_state)
+            if originals is not None and (originals or self.restore_defaults):
+                limits = attempt("query_gpu_limits", list(LIMIT_QUERY),
+                                 lambda: gpu_limits(self.gpu(*LIMIT_QUERY, deadline=deadline)))
+                if limits is not None:
+                    targets = originals or {uuid: limit.default for uuid, limit in limits.items()}
+                    for uuid, power in targets.items():
+                        if uuid not in limits:
+                            failures.append((f"gpu_read_{uuid}", ValueError("GPU limits unavailable")))
+                            continue
+                        attempt(f"gpu_power_{uuid}", power, self.gpu, "-i", uuid, "-pl", power,
+                                deadline=deadline)
+                        attempt(f"gpu_clocks_{uuid}", "reset", self.gpu, "-i", uuid, "-rgc",
+                                deadline=deadline)
+                elif not originals:
+                    attempt("gpu_clocks", "reset", self.gpu, "-rgc", deadline=deadline)
+                if originals and not failures:
+                    attempt("delete_gpu_state", self.gpu_state_path.name, self.gpu_state_path.unlink)
         else:
             self.log("gpu_skipped", reason=reason, detail="not elevated")
 
         event = "exit" if self.quiet else "restore"
-        # A failed restore stays pending: the monitor retries it instead of leaving quiet settings.
-        self.quiet = bool(failures)
-        self.retry_at = _monotonic() + RETRY_SECONDS if failures else 0
+        if failures:
+            self.retry_at = _monotonic() + RETRY_SECONDS
+        else:
+            self.quiet = self.restore_defaults = False
+            self.retry_at = None
         self.log(event, reason=reason, ok=not failures, actions=actions)
         for action, exc in failures:
             self.failure(action, exc, reason=reason)
@@ -275,22 +367,32 @@ class QuietSleep:
         actions = {}
         # Mark the transition before the first command so partial entry restores as an exit.
         self.quiet = True
+        if self.elevated:
+            originals = self.read_gpu_state()
+            limits = gpu_limits(self.gpu(*LIMIT_QUERY))
+            if originals.keys() - limits.keys():
+                raise ValueError("Cannot re-enter quiet mode while recorded GPU limits are unavailable")
+            for uuid, limit in limits.items():
+                originals.setdefault(uuid, limit.current)
+            pc_state.write_state(self.gpu_state_path, originals)
         self.fan(self.policy.quiet_config)
         actions["fancontrol"] = self.policy.quiet_config
         if self.elevated:
-            for index, (minimum, _) in self.limits.items():
-                self.gpu("-i", index, "-pl", minimum)
-                actions[f"gpu_power_{index}"] = minimum
+            for uuid, limit in limits.items():
+                self.gpu("-i", uuid, "-pl", limit.minimum)
+                actions[f"gpu_power_{uuid}"] = limit.minimum
                 if self.policy.graphics_clocks_mhz:
                     low, high = self.policy.graphics_clocks_mhz
                     clocks = f"{low},{high}"
-                    self.gpu("-i", index, "-lgc", clocks)
-                    actions[f"gpu_clocks_{index}"] = clocks
+                    self.gpu("-i", uuid, "-lgc", clocks)
+                    actions[f"gpu_clocks_{uuid}"] = clocks
         else:
             self.log("gpu_skipped", reason="silent_idle", detail="not elevated")
         self.log("enter", reason="silent_idle", actions=actions)
+        self.retry_at = None
+        self.restore_defaults = False
 
-    def observe(self, sample, now):
+    def observe(self, sample, now, *, allow_quiet=True):
         reading = sample.input
         valid_input = isinstance(reading, InputReading)
         tick = reading.tick if valid_input else None
@@ -300,7 +402,9 @@ class QuietSleep:
         self.previous_tick, self.previous_sample_at = tick, now
 
         reason = None
-        if new_input or (valid_input and reading.seconds < self.policy.idle_seconds and self.quiet):
+        if not allow_quiet:
+            reason = "session_end"
+        elif new_input or (valid_input and reading.seconds < self.policy.idle_seconds and self.quiet):
             reason = "input"
         elif sample.audio_playing is True:
             reason = "audio"
@@ -310,53 +414,76 @@ class QuietSleep:
             reason = "sample_gap"
         if reason:
             self.silent_since = None
-            if self.quiet:
-                if _monotonic() < self.retry_at:
-                    return False
+            if self.quiet and self.retry_at is None:
                 return self.restore(reason)
 
-        if valid_input and sample.audio_playing is False:
+        wants_quiet = False
+        if allow_quiet and valid_input and sample.audio_playing is False:
             if self.silent_since is None:
                 self.silent_since = now
-            if (not self.quiet and reading.seconds >= self.policy.idle_seconds
-                    and now - self.silent_since >= self.policy.idle_seconds):
+            wants_quiet = (reason is None and reading.seconds >= self.policy.idle_seconds
+                           and now - self.silent_since >= self.policy.idle_seconds)
+
+        if self.retry_at is not None:
+            if _monotonic() < self.retry_at:
+                return False
+            if not wants_quiet:
+                return self.restore(reason or "retry")
+            try:
                 self.enter()
+            except Exception as exc:
+                self.failure("enter", exc, reason="silent_idle")
+                self.retry_at = _monotonic() + RETRY_SECONDS
+                return False
+        elif not self.quiet and wants_quiet:
+            self.enter()
         return True
 
 
 def monitor(controller):
     stopping = False
-    session_result = None
+    session_requested = False
+    session_confirmed = False
+    session_restored = False
 
     def stop(*_):
         nonlocal stopping
         stopping = True
 
-    def end_session():
-        nonlocal session_result
-        stop()
-        # Restore before returning to Windows, which can end the process after this broadcast.
-        if session_result is None:
-            session_result = False
-            session_result = controller.restore("session_end")
+    def end_session(ending):
+        nonlocal session_requested, session_confirmed, session_restored
+        session_requested = ending is not False
+        session_confirmed = ending is True
+        if not session_requested:
+            session_restored = False
+            return
+        controller.silent_since = None
+        # Windows can end the process after this broadcast. Share the deadline across commands.
+        deadline = _monotonic() + SESSION_RESTORE_SECONDS
+        for _ in range(SESSION_RESTORE_ATTEMPTS):
+            if session_restored or _monotonic() >= deadline:
+                break
+            session_restored = controller.restore("session_end", deadline=deadline)
+        if session_confirmed and session_restored:
+            stop()
 
-    failed = False
     with ExitStack() as resources:
         try:
             for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
                 if hasattr(signal, name):
                     number = getattr(signal, name)
                     resources.callback(signal.signal, number, signal.signal(number, stop))
-            if not controller.restore("startup", discover=True):
-                # Keep running: the pending restore is retried while monitoring.
-                failed = True
+            controller.restore("startup", discover=True)
             signals = WindowsSignals(resources, on_end_session=end_session, gpu=False)
             while not stopping:
                 sample = signals.sample()
                 if stopping:
                     break
-                if not controller.observe(sample, time.monotonic()):
-                    failed = True
+                restored = controller.observe(sample, time.monotonic(), allow_quiet=not session_requested)
+                if session_requested and restored:
+                    session_restored = True
+                    if session_confirmed:
+                        stop()
                 if not stopping:
                     time.sleep(controller.policy.poll_seconds)
         except KeyboardInterrupt:
@@ -366,16 +493,15 @@ def monitor(controller):
             controller.failure("monitor", exc, reason="exception")
             return 1
 
-        if session_result is None:
-            session_result = controller.restore("shutdown")
-        return int(failed or not session_result)
+        return int(not (session_restored or controller.restore("shutdown")))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--policy", type=Path, default=DEFAULT_POLICY)
     args = parser.parse_args(argv)
-    log = partial(log_event, pc_state.state_directory())
+    state_directory = pc_state.state_directory()
+    log = partial(log_event, state_directory)
     try:
         policy = Policy.load(args.policy)
     except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -389,7 +515,8 @@ def main(argv=None):
     except (OSError, AttributeError) as exc:
         log("failure", action="check_elevation", reason="startup", error=str(exc))
         elevated = False
-    return monitor(QuietSleep(policy, elevated=elevated, command=run_hidden, log=log))
+    return monitor(QuietSleep(policy, elevated=elevated, command=run_hidden, log=log,
+                              state_directory=state_directory))
 
 
 if __name__ == "__main__":
