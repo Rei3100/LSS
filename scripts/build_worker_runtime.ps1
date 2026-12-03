@@ -1,6 +1,10 @@
 #Requires -Version 7.0
 param(
     [string]$OutputDirectory,
+    [string]$CandidateSha,
+    [string]$PythonArchive,
+    [string]$FFmpegDirectory,
+    [string]$MSSTArchive,
     [string]$Uv = (Join-Path $env:USERPROFILE '.local/bin/uv.exe')
 )
 $ErrorActionPreference = 'Stop'
@@ -12,7 +16,6 @@ if (-not $IsWindows -or
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'The CUDA worker runtime requires Windows x64.'
 }
-
 function Invoke-Uv {
     & $Uv --no-config @args
     if ($LASTEXITCODE -ne 0) { throw "uv exited with code $LASTEXITCODE." }
@@ -27,10 +30,18 @@ function Get-StringHash([string]$Text) {
     }
 }
 
-$source = Join-Path (Split-Path $PSScriptRoot) 'workers/separation'
-# The pinned MSST model code is fetched, not tracked. Install or verify it before hashing the
-# sources, so a checkout without it cannot produce a runtime that fails at inference time.
-Invoke-Uv run --no-project --python 3.11 python (Join-Path $source 'scripts/fetch_vendor.py')
+$repo = Split-Path $PSScriptRoot
+$head = git -C $repo rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0 -or $head -cnotmatch '^[0-9a-f]{40}$') {
+    throw 'Cannot determine the full candidate Git SHA.'
+}
+if ($CandidateSha -and $CandidateSha -cne $head) {
+    throw "The requested candidate SHA $CandidateSha differs from checkout HEAD $head."
+}
+$CandidateSha = $head
+$source = 'workers/separation'
+$hash = Get-StringHash "worker-runtime-v2`n$CandidateSha`n"
+$name = 'worker-' + $hash.Substring(0, 12)
 $output = if ($OutputDirectory) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 }
@@ -39,61 +50,76 @@ $parent = if ($OutputDirectory) {
 } else {
     Join-Path ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:AN_DEPLOY_ROOT)) 'runtime'
 }
+if (-not $OutputDirectory) { $output = Join-Path $parent $name }
+if (Test-Path -LiteralPath $output) {
+    $manifestPath = Join-Path $output 'manifest.json'
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        $verification = $manifest.verification
+        if ($manifest.runtime_sha256 -eq $hash -and $verification.candidate_sha -eq $CandidateSha -and
+            $verification.msst.commit -and $verification.msst.blob_oids -and
+            (Test-Path -LiteralPath (Join-Path $output 'python.exe') -PathType Leaf)) {
+            $verifiedFiles = @{
+                'requirements-win-x64.lock' = $verification.dependency_lock.sha256
+                'bin/ffmpeg.exe' = $verification.ffmpeg.executables.'bin/ffmpeg.exe'
+                'bin/ffprobe.exe' = $verification.ffmpeg.executables.'bin/ffprobe.exe'
+            }
+            foreach ($relative in $verifiedFiles.Keys) {
+                $file = Join-Path $output $relative
+                if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or
+                    (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $verifiedFiles[$relative]) {
+                    throw "The existing worker file differs from the verification record: $relative"
+                }
+            }
+            Write-Output $output
+            return
+        }
+    }
+    throw "The destination already exists with different or incomplete content: $output"
+}
+if (-not $PythonArchive -or -not $FFmpegDirectory) {
+    throw 'Pass -PythonArchive and -FFmpegDirectory for the packages listed in workers/separation/an_separation/runtime_pins.json.'
+}
 New-Item -ItemType Directory -Force -Path $parent | Out-Null
 $stage = Join-Path $parent ('.worker-build-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 
 try {
-    $project = Join-Path $stage 'project'
-    New-Item -ItemType Directory -Path $project | Out-Null
-    $sourceFiles = foreach ($item in 'pyproject.toml', 'an_separation', 'vendor') {
-        Get-ChildItem -LiteralPath (Join-Path $source $item) -File -Recurse |
-            Where-Object { $_.FullName -notmatch '[\\/]__pycache__[\\/]' }
-    }
-    $sourceHashes = foreach ($file in ($sourceFiles | Sort-Object FullName)) {
-        $relative = [IO.Path]::GetRelativePath($source, $file.FullName).Replace('\', '/')
-        $copy = Join-Path $project $relative
-        [IO.Directory]::CreateDirectory((Split-Path $copy)) | Out-Null
-        Copy-Item -LiteralPath $file.FullName -Destination $copy
-        "$relative $((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash)"
-    }
+    $archive = Join-Path $stage 'worker-source.zip'
+    & git -C $repo archive --format=zip "--output=$archive" $CandidateSha -- $source
+    if ($LASTEXITCODE -ne 0) { throw "Cannot archive the worker at $CandidateSha." }
+    Expand-Archive -LiteralPath $archive -DestinationPath $stage
+    $project = Join-Path $stage $source
 
-    $pythonVersion = '3.11.18'
-    $cuda = Join-Path $stage 'cuda.in'
-    @(
-        'torch @ https://download.pytorch.org/whl/cu128/torch-2.9.1%2Bcu128-cp311-cp311-win_amd64.whl'
-        'torchaudio @ https://download.pytorch.org/whl/cu128/torchaudio-2.9.1%2Bcu128-cp311-cp311-win_amd64.whl'
-    ) | Set-Content -LiteralPath $cuda -Encoding utf8
-    $lock = Join-Path $stage 'requirements.txt'
-    Invoke-Uv pip compile (Join-Path $project 'pyproject.toml') $cuda --extra inference `
-        --python-version $pythonVersion --python-platform x86_64-pc-windows-msvc --no-python-downloads `
-        --no-header --no-annotate --output-file $lock | Out-Null
-
-    $requirements = Get-Content -LiteralPath $lock -Raw
-    $hash = Get-StringHash ("cpython-$pythonVersion-windows-x86_64`n" +
-        ($sourceHashes -join "`n") + "`n" + $requirements)
-    $name = 'worker-' + $hash.Substring(0, 12)
-    if (-not $OutputDirectory) { $output = Join-Path $parent $name }
-    if (Test-Path -LiteralPath $output) {
-        $manifestPath = Join-Path $output 'manifest.json'
-        if ((Test-Path -LiteralPath $manifestPath -PathType Leaf) -and
-            (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).runtime_sha256 -eq $hash -and
-            (Test-Path -LiteralPath (Join-Path $output 'python.exe') -PathType Leaf)) {
-            Write-Output $output
-            return
-        }
-        throw "The destination already exists with different or incomplete content: $output"
+    $pins = Get-Content -LiteralPath (Join-Path $project 'an_separation/runtime_pins.json') -Raw | ConvertFrom-Json
+    $pythonVersion = $pins.python.version
+    $pythonTar = Join-Path $stage 'cpython.tar.gz'
+    Copy-Item -LiteralPath $PythonArchive -Destination $pythonTar
+    $pythonHash = (Get-FileHash -LiteralPath $pythonTar -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($pythonHash -cne $pins.python.sha256) {
+        throw "Refusing Python archive: SHA-256 mismatch. Expected $($pins.python.sha256) from $($pins.python.source); got $pythonHash."
     }
-
-    $pythonInstall = Join-Path $stage 'python-install'
-    Invoke-Uv python install "cpython-$pythonVersion-windows-x86_64-none" --install-dir $pythonInstall --no-bin --no-registry | Out-Host
-    $runtime = Join-Path $stage 'runtime'
-    Move-Item -LiteralPath (Join-Path $pythonInstall "cpython-$pythonVersion-windows-x86_64-none") -Destination $runtime
+    & (Join-Path $env:SystemRoot 'System32/tar.exe') -xf $pythonTar -C $stage
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot extract the pinned Python archive.' }
+    $runtime = Join-Path $stage 'python'
     $python = Join-Path $runtime 'python.exe'
     $packages = Join-Path $runtime 'Lib/site-packages'
-    Copy-Item -LiteralPath $lock -Destination $runtime
-    Invoke-Uv pip install --python $python --target $packages --link-mode copy --no-deps --requirement $lock | Out-Host
-    Invoke-Uv pip install --python $python --target $packages --link-mode copy --no-deps $project | Out-Host
+    $lock = Join-Path $runtime 'requirements-win-x64.lock'
+    Copy-Item -LiteralPath (Join-Path $project 'requirements-win-x64.lock') -Destination $lock
+    $index = 'https://pypi.org/simple'
+    Invoke-Uv pip install --python $python --target $packages --link-mode copy --no-deps --reinstall `
+        --default-index $index --only-binary ':all:' --require-hashes --requirement $lock | Out-Host
+
+    $inputArgs = @('--project', $project, '--runtime', $runtime, '--ffmpeg-directory', $FFmpegDirectory,
+        '--candidate-sha', $CandidateSha, '--existing-msst', (Join-Path $repo "$source/vendor/msst/models"))
+    if ($MSSTArchive) { $inputArgs += @('--msst-archive', $MSSTArchive) }
+    $record = & $python -E -s -B (Join-Path $project 'scripts/verify_build_inputs.py') @inputArgs
+    if ($LASTEXITCODE -ne 0) { throw 'The worker build input verification failed.' }
+    $verification = $record | ConvertFrom-Json -AsHashtable
+    # The build backend was installed from the hash lock above.
+    Invoke-Uv pip install --python $python --target $packages --link-mode copy --no-deps `
+        --no-build-isolation $project | Out-Host
+    Invoke-Uv pip check --python $python | Out-Host
 
     # Run outside the source tree and suppress user site packages and PYTHONPATH.
     $version = & $python -I -B -m an_separation --version
@@ -110,9 +136,10 @@ try {
         name = $name
         runtime_sha256 = $hash
         python = $pythonVersion
+        verification = $verification
         checks = @{ worker_version = ($version -join "`n"); imports = ($imports -join "`n") }
         sha256 = $files
-    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $runtime 'manifest.json') -Encoding utf8
+    } | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $runtime 'manifest.json') -Encoding utf8
     [IO.Directory]::Move($runtime, $output)
     Write-Output $output
 } finally {
