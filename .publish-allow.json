@@ -110,7 +110,6 @@
     "tests/test_whatsnext_checks.py",
     "scripts/dev_launch.py",
     "tests/test_dev_loop_selection.py",
-    "docs/dev/CI.md",
     "tests/test_s1_ci.py",
     "tests/test_env_check_user_layer.py",
     ".github/workflows/ci.yml",
@@ -883,6 +882,7 @@
     "tests/test_strata_contract_trial.py",
     "tests/test_strata_dev.py",
     "tests/test_strata_evidence.py",
+    "tests/strata_evidence_import.py",
     "tests/test_strata_hardware_confirm.py",
     "tests/test_strata_hardware_tune.py",
     "tests/test_strata_ledger.py",
@@ -1599,12 +1599,16 @@
       "blob_oid": "d7614a3922cd2c3124a519ee9b3890f96e6f07cb",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
+    "docs/dev/CI.md": {
+      "blob_oid": "9967d324af2621c07331be80e5560c979d4798cb",
+      "reason": "Publication guidance based on repository documents and gate code."
+    },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
       "blob_oid": "18086ce83e86d4d919fe775e4696feeeaf23e8c1",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "b7b1fe40c8bb3c6ca784523f85b2339d8253945f",
+      "blob_oid": "499b60bbb86ce6e0694e047937ece94b395618d3",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
