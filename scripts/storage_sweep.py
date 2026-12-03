@@ -346,6 +346,15 @@ def retire_worktree(path, *, repo, github=False, check=False):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     archive = path.parent / WORKTREE_ARCHIVES / f"{path.name}-{stamp}"
     archive_gitfile = archive / ".git"
+    if os.name == "nt":
+        # Git for Windows reads at most MAX_PATH by default; the archive path is longer.
+        try:
+            tracked = git(path, "ls-files", "-z").stdout.split(b"\0")
+        except errors:
+            return kept("archive_path_too_long", detail="tracked_list_unavailable")
+        longest = max((len(str(archive / os.fsdecode(item))) for item in tracked if item), default=0)
+        if longest >= WINDOWS_MAX_PATH:
+            return kept("archive_path_too_long", longest=longest)
 
     def inconsistent_links():
         issues = []
@@ -406,6 +415,7 @@ def worktree_error(error):
     return str(error)
 
 
+WINDOWS_MAX_PATH = 260
 OWNER_MARKER = ".storage-owner"
 OWNED_PATTERN = r"pytest-owned-[a-z0-9_]+"
 PYTEST_PARENT = Path("temp")

@@ -456,6 +456,19 @@ def test_retire_keeps_worktree_whose_config_points_git_elsewhere(retirement_repo
     assert (worktree / "topic.txt").read_text(encoding="utf-8") == "uncommitted"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")
+def test_retire_keeps_worktree_whose_files_would_exceed_max_path(retirement_repo):
+    repo, worktree = retirement_repo
+    name = "n" * (250 - len(str(worktree)) - 1) + ".txt"
+    (worktree / name).write_text("long", encoding="utf-8")
+    git_in(worktree, "add", name)
+    git_in(worktree, "commit", "-m", "Long name")
+    git_in(repo, "merge", "--ff-only", "topic")
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert (result["status"], result.get("reason")) == ("kept", "archive_path_too_long"), result
+    assert (worktree / name).read_text(encoding="utf-8") == "long"
+
+
 @pytest.mark.parametrize("relative", ["target/output", ".state/output", "private.log"])
 def test_retire_only_archives_regenerable_ignored_content(retirement_repo, relative):
     repo, worktree = retirement_repo
