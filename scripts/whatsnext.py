@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from fnmatch import fnmatch
 import glob
 import importlib.util
 import json
@@ -429,26 +430,63 @@ def _git(root, args, deadline, clock, stdin=None):
     return proc.stdout if proc.returncode == 0 else None
 
 
-def _patch_ids(git, patch):
-    return {line.split()[0] for line in git(["patch-id", "--stable"], patch).splitlines()}
+def _merge_bases(git, base, heads):
+    """Find each tip's unique merge base in a single child-before-parent walk."""
+    bits = {head: 1 << index for index, head in enumerate(sorted(heads), 1)}
+    reachable = dict(bits)
+    reachable[base] = reachable.get(base, 0) | 1
+    covered, best = {}, {}
+    revisions = git(["rev-list", "--topo-order", "--parents", "--stdin"], b"\n".join(reachable) + b"\n")
+    for line in revisions.splitlines():
+        commit, *parents = line.split()
+        tips = reachable.pop(commit, 0)
+        seen = covered.pop(commit, 0)
+        if tips & 1:
+            # Bit 0 marks base history. Skip common ancestors of a better merge base.
+            common = tips & ~1
+            new = common & ~seen
+            while new:
+                bit = new & -new
+                best[bit] = None if bit in best else commit
+                new ^= bit
+            seen = common
+        for parent in parents:
+            reachable[parent] = reachable.get(parent, 0) | tips
+            covered[parent] = covered.get(parent, 0) | seen
+    return {head: best.get(bit) for head, bit in bits.items()}
+
+
+def _raw_diffs(git, revisions):
+    """Read exact changes together, including paths, modes and both full object IDs."""
+    raw = git(["diff-tree", "--stdin", "--always", "--root", "--raw", "--no-abbrev", "-r", "-z",
+               "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"],
+              b"\n".join(revisions) + b"\n")
+    fields = iter(raw.rstrip(b"\0").split(b"\0"))
+    diffs = {}
+    for field in fields:
+        if field.startswith(b":"):
+            changes.append((field, next(fields)))
+        elif field:
+            changes = diffs[field] = []
+    return {commit: tuple(changes) for commit, changes in diffs.items()}
 
 
 def merged_worktrees(repo, base, deadline, clock=time.monotonic, search=300):
     """Registered worktrees (not the primary one, not ``repo``) whose branch is already in ``base``.
 
     ``merged`` is "ancestor" when the branch head is in ``base`` or "squash" when one of its
-    last ``search`` commits has the same patch as the whole branch. Reserve time for measuring
+    last ``search`` commits has the same exact file changes as the whole branch. Reserve time for measuring
     sizes and report how many worktrees the squash checks could not finish."""
-    contained = _git(repo, ["for-each-ref", "--format=%(refname)", f"--merged={base}", "refs/heads"], deadline, clock)
-    if contained is None:
-        raise ValueError(f"could not read local branches merged into {base}")
+    base_id = _git(repo, ["rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], deadline, clock)
+    if base_id is None:
+        raise ValueError(f"could not resolve base ref {base}")
+    base_id = base_id.strip()
     listing = _git(repo, ["worktree", "list", "--porcelain", "-z"], deadline, clock)
     if listing is None:
         raise ValueError("git could not list worktrees")
-    contained = set(contained.splitlines())
     base_names = {base, base.split("/", 1)[-1]}
     current = Path(repo).resolve()
-    candidates, open_heads = [], []
+    candidates, worktrees = [], []
     for block in listing.rstrip(b"\0").split(b"\0\0")[1:]:
         rows = dict(field.partition(b" ")[::2] for field in block.split(b"\0"))
         branch = rows.get(b"branch")
@@ -458,15 +496,11 @@ def merged_worktrees(repo, base, deadline, clock=time.monotonic, search=300):
         name = os.fsdecode(branch.removeprefix(b"refs/heads/"))
         if name in base_names or path == current:
             continue
-        if branch in contained:
-            candidates.append((path, name, "ancestor"))
-        else:
-            open_heads.append((path, name, os.fsdecode(rows[b"HEAD"])))
+        worktrees.append((path, name, rows[b"HEAD"]))
 
-    unchecked = len(open_heads)
+    unchecked = len(worktrees)
     now = clock()
     classify_until = deadline - min(1.0, (deadline - now) / 2)
-    diff_options = ["--no-ext-diff", "--no-textconv", "--no-renames"]
 
     def classify_git(args, stdin=None):
         result = _git(repo, args, classify_until, clock, stdin)
@@ -474,15 +508,27 @@ def merged_worktrees(repo, base, deadline, clock=time.monotonic, search=300):
             raise ValueError("git could not compare squash patches")
         return result
 
-    if open_heads:
+    if worktrees:
         try:
-            log = classify_git(["log", "-p", *diff_options, f"-{search}", "--format=commit %H", base, "--"])
-            landed = _patch_ids(classify_git, log)
-            for path, name, head in open_heads:
-                patch = classify_git(["diff", *diff_options, f"{base}...{head}", "--"])
-                if _patch_ids(classify_git, patch) & landed:
-                    candidates.append((path, name, "squash"))
-                unchecked -= 1
+            bases = _merge_bases(classify_git, base_id, {head for _, _, head in worktrees})
+            open_heads = {head for head, common in bases.items() if common is not None and common != head}
+            for path, name, head in worktrees:
+                if bases[head] == head:
+                    candidates.append((path, name, "ancestor"))
+                    unchecked -= 1
+            if open_heads:
+                history = classify_git(["rev-list", f"--max-count={search}", "--parents", base_id.decode("ascii")])
+                # Match single-parent and root commits, as in git log -p's default merge diff mode.
+                landed = [row for row in history.splitlines() if len(row.split()) <= 2]
+                revisions = landed + [head + b" " + bases[head] for head in sorted(open_heads)]
+                diffs = _raw_diffs(classify_git, revisions)
+                history_diffs = (diffs[row.split()[0]] for row in landed)
+                landed_diffs = {diff for diff in history_diffs if diff}
+                for path, name, head in worktrees:
+                    if head in open_heads:
+                        if diffs[head] in landed_diffs:
+                            candidates.append((path, name, "squash"))
+                        unchecked -= 1
         except (OSError, ValueError):
             pass
     found = [{**_sized(path, deadline, clock), "branch": name, "merged": state}
@@ -501,6 +547,30 @@ def _entry_sizes(children, deadline, clock):
     return {"status": "PRESENT", "entries": [_sized(path, deadline, clock) for path in sorted(paths)]}
 
 
+def _scratch_matches(parent, parts, deadline, clock, directories_only):
+    """Expand an absolute glob without hiding errors from unreadable directories."""
+    if clock() >= deadline:
+        raise TimeoutError(TIME_LIMIT_REASON)
+    try:
+        if not parts:
+            info = parent.stat() if directories_only else parent.lstat()
+            if not directories_only or stat.S_ISDIR(info.st_mode):
+                yield parent
+            return
+        pattern, *rest = parts
+        if not glob.has_magic(pattern):
+            yield from _scratch_matches(parent / pattern, rest, deadline, clock, directories_only)
+            return
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if clock() >= deadline:
+                    raise TimeoutError(TIME_LIMIT_REASON)
+                if (pattern.startswith(".") or not entry.name.startswith(".")) and fnmatch(entry.name, pattern):
+                    yield from _scratch_matches(Path(entry.path), rest, deadline, clock, directories_only)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+
+
 def leftover_place(name, place, env, repo, scratch_globs, deadline, clock):
     kind = place.get("kind") if isinstance(place, dict) else None
     row = {"name": name, "kind": kind}
@@ -510,9 +580,13 @@ def leftover_place(name, place, env, repo, scratch_globs, deadline, clock):
     if kind == "scratch_runs":
         if not scratch_globs:
             return {**row, "status": "UNKNOWN", "reason": "scratch_runs.globs is not configured"}
-        if not all(Path(pattern).is_absolute() for pattern in scratch_globs):
+        patterns = [Path(pattern) for pattern in scratch_globs]
+        if not all(pattern.is_absolute() for pattern in patterns):
             raise ValueError("scratch_runs.globs requires absolute patterns")
-        paths = (Path(path) for pattern in scratch_globs for path in glob.iglob(pattern))
+        separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+        paths = (path for raw, pattern in zip(scratch_globs, patterns)
+                 for path in _scratch_matches(Path(pattern.anchor), pattern.parts[1:], deadline, clock,
+                                              raw.endswith(separators)))
         return {**row, **_entry_sizes(paths, deadline, clock)}
     if kind not in ("size", "entries") or not isinstance(place.get("path"), str):
         raise ValueError(f"place {name} needs kind size with a path, entries with a path, scratch_runs or merged_worktrees")
@@ -525,6 +599,8 @@ def leftover_place(name, place, env, repo, scratch_globs, deadline, clock):
     except FileNotFoundError:
         return {**row, "status": "ABSENT"}
     if kind == "size":
+        if linked(info):
+            return {**row, "status": "LINK", "bytes": "UNKNOWN"}
         return {**row, "status": "PRESENT", **_sized(path, deadline, clock)}
     if linked(info) or not stat.S_ISDIR(info.st_mode):
         return {**row, "status": "UNKNOWN", "reason": "expected a directory without links"}

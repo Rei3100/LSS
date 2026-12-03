@@ -150,6 +150,49 @@ def test_merged_worktrees_cover_ancestor_and_squash_merges(tmp_path):
     assert row["status"] == "UNKNOWN" and "origin/main" in row["reason"]
 
 
+def test_squash_checks_batch_distinct_worktree_tips(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    commit(repo, "base.txt", "base\n")
+    for index in range(10):
+        branch = f"branch-{index}"
+        worktree = tmp_path / branch
+        git(repo, "worktree", "add", "-q", "-b", branch, str(worktree))
+        commit(worktree, f"file {index}.txt", f"change {index}\n")
+    git(repo, "merge", "-q", "--squash", "branch-9")
+    git(repo, "commit", "-q", "-m", "land branch 9")
+
+    real_git = whatsnext._git
+    calls = []
+
+    def count_git(*args):
+        calls.append(args[1][0])
+        return real_git(*args)
+
+    monkeypatch.setattr(whatsnext, "_git", count_git)
+    places = {"merged_worktrees": {"kind": "merged_worktrees", "base_ref": "main"}}
+    [row] = whatsnext.storage_report(section(places, time_limit_seconds=10), {}, repo=repo)["storage_leftovers"]
+    assert row["unchecked_worktrees"] == 0
+    assert [(entry["branch"], entry["merged"]) for entry in row["entries"]] == [("branch-9", "squash")]
+    assert len(calls) <= 8, calls
+
+
+def test_squash_with_different_whitespace_is_not_a_match(tmp_path):
+    repo, worktree = tmp_path / "repo", tmp_path / "worktree"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    commit(repo, "text.txt", "word\n")
+    git(repo, "worktree", "add", "-q", "-b", "different-spacing", str(worktree))
+    commit(worktree, "text.txt", " word\n")
+    commit(repo, "text.txt", "  word\n")
+
+    places = {"merged_worktrees": {"kind": "merged_worktrees", "base_ref": "main"}}
+    [row] = whatsnext.storage_report(section(places), {}, repo=repo)["storage_leftovers"]
+    assert row["unchecked_worktrees"] == 0
+    assert row["entries"] == []
+
+
 def paths_in(value):
     if isinstance(value, dict):
         return [item for child in value.values() for item in paths_in(child)]
@@ -196,3 +239,35 @@ def test_existing_machine_scratch_globs_and_cargo_target_are_used(tmp_path):
     acceptance_row, target_row = report["storage_leftovers"]
     assert acceptance_row["entries"] == [{"path": str(accepted), "bytes": 3}]
     assert (target_row["path"], target_row["bytes"]) == (str(target), 7)
+
+
+def test_unreadable_acceptance_parent_is_unknown(tmp_path, monkeypatch):
+    parent = tmp_path / "runs-1"
+    (parent / "acceptance-1").mkdir(parents=True)
+    scan = os.scandir
+
+    def deny_parent(path):
+        if Path(path) == parent:
+            raise PermissionError("test directory is unreadable")
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", deny_parent)
+    config = section({"acceptance_copies": {"kind": "scratch_runs"}})
+    config["scratch_runs"] = {"globs": [str(tmp_path / "runs-*" / "acceptance-*")]}
+    [row] = whatsnext.storage_report(config, {}, repo=tmp_path)["storage_leftovers"]
+    assert row["status"] == "UNKNOWN" and "PermissionError" in row["reason"]
+
+
+def test_configured_cargo_target_junction_is_reported_as_a_link(tmp_path):
+    target, junction = tmp_path / "target", tmp_path / "cargo-target"
+    target.mkdir()
+    (target / "artifact").write_bytes(b"cargo")
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(junction))
+    else:
+        junction.symlink_to(target, target_is_directory=True)
+    places = {"cargo_target": {"kind": "size", "path_env": "CARGO_TARGET_DIR", "path": "cargo-target"}}
+    [row] = whatsnext.storage_report(section(places), {"CARGO_TARGET_DIR": str(junction)},
+                                    repo=tmp_path)["storage_leftovers"]
+    assert row["path"] == str(junction) and row["status"] == "LINK" and row["bytes"] == "UNKNOWN"
