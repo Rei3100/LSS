@@ -297,7 +297,7 @@ def test_bundled_trials_seed_once_and_cover_all_kinds(tmp_path):
     assert queue.jobs()[-1]["trial"] != jobs[0]["trial"]
 
 
-def test_schema_checks_compare_the_actual_trial_output(tmp_path):
+def test_schema_checks_compare_the_actual_trial_output(tmp_path, capsys):
     jobs = subject.Queue(tmp_path).jobs()
     for trial in (item for item in jobs if "schema" in item["check"]):
         work = tmp_path / trial["trial"]
@@ -307,8 +307,75 @@ def test_schema_checks_compare_the_actual_trial_output(tmp_path):
         output.parent.mkdir(parents=True)
         subject.json_write(output, trial["check"]["schema"]["const"])
         assert subject.schema_worker(work) == 0
+        assert capsys.readouterr() == ("", "")
         subject.json_write(output, {})
         assert subject.schema_worker(work) == 1
+        assert "missing key" in capsys.readouterr().err
+
+
+def test_bundled_product_ci_summary_matches_configuration():
+    trial = next(job for job in subject.json_read(subject.SEEDS) if job["id"] == "product-ci-summary")
+    configured = subject.json_read(subject.ROOT / ".github/product-checks.json")["jobs"]
+    assert trial["check"]["schema"]["const"] == {
+        name: {"step_count": len(steps), "working_directories": sorted({step.get("cwd", ".") for step in steps})}
+        for name, steps in configured.items()
+    }
+
+
+@pytest.mark.parametrize("schema, data, location, reason", [
+    ({"const": {"worker": {"step_count": 3}}}, '{"worker": {}}',
+     "$.worker.step_count", "missing key"),
+    ({"const": {"worker": {"step_count": 3}}}, '{"worker": {"step_count": true}}',
+     "$.worker.step_count", "wrong type (expected number, got boolean)"),
+    ({"const": {"dirs": [".", "workers/separation"]}}, '{"dirs": [".", "apps/desktop"]}',
+     "$.dirs[1]", "unexpected value (expected 'workers/separation', got 'apps/desktop')"),
+    ({"const": {}}, '{"extra.key": 1}', '$["extra.key"]', "unexpected key"),
+    ({"properties": {"worker": {"required": ["step_count"]}}}, '{"worker": {}}',
+     "$.worker.step_count", "missing key"),
+    ({"properties": {"step_count": {"type": "integer"}}}, '{"step_count": "3"}',
+     "$.step_count", "wrong type (expected integer, got string)"),
+    ({"properties": {"action": {"enum": ["extract", "identify"]}}}, '{"action": "skip"}',
+     "$.action", "unexpected value"),
+])
+def test_schema_worker_reports_mismatch_path_and_reason(tmp_path, capsys, schema, data, location, reason):
+    name = "trial-results/answer.json"
+    output = tmp_path / "copy" / name
+    output.parent.mkdir(parents=True)
+    output.write_text(data, encoding="utf-8")
+    subject.json_write(tmp_path / "job.json", {"outputs": [name], "check": {"schema": schema}})
+
+    assert subject.main(["--schema-worker", str(tmp_path)]) == 1
+    assert capsys.readouterr().err.startswith(f"{name} at {location}: {reason}")
+
+
+@pytest.mark.parametrize("answer, reason", [
+    (b'{\n  "field": }', "not JSON (line 2, column 12: Expecting value)"),
+    (b'\xff', "not JSON (invalid UTF-8)"),
+    (None, "cannot read output file"),
+])
+def test_schema_worker_reports_unreadable_or_non_json_output(tmp_path, capsys, answer, reason):
+    name = "trial-results/answer.json"
+    output = tmp_path / "copy" / name
+    output.parent.mkdir(parents=True)
+    if answer is not None:
+        output.write_bytes(answer)
+    subject.json_write(tmp_path / "job.json", {"outputs": [name], "check": {"schema": {}}})
+
+    assert subject.main(["--schema-worker", str(tmp_path)]) == 2
+    assert capsys.readouterr().err.startswith(f"{name} at $: {reason}")
+
+
+def test_schema_worker_bounds_model_text_in_diagnostic(tmp_path, capsys):
+    name = "answer.json"
+    (tmp_path / "copy").mkdir()
+    subject.json_write(tmp_path / "copy" / name, {"result": "prefix\n" + "日" * 2000 + "end marker"})
+    subject.json_write(tmp_path / "job.json", {"outputs": [name], "check": {"schema": {"const": {"result": "pass"}}}})
+
+    assert subject.main(["--schema-worker", str(tmp_path)]) == 1
+    diagnostic = capsys.readouterr().err
+    assert diagnostic.startswith(f"{name} at $.result: unexpected value (expected 'pass', got 'prefix\\n")
+    assert len(diagnostic) <= 250
+    assert "end marker" not in diagnostic
 
 
 def test_worker_saves_bounded_raw_output_before_rejecting_it(queue, monkeypatch):
