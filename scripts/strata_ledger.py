@@ -96,10 +96,12 @@ def append_rows(rows, *, ledger=LEDGER):
             handle.write((json.dumps(row, ensure_ascii=False) + '\n').encode('utf-8'))
 
 
-def record_idle(task, kind, engine, model, status, attempts, seconds, tokens, *, ledger=LEDGER):
+def record_idle(task, kind, engine, model, status, attempts, seconds, tokens, *, ledger=LEDGER,
+                attempt=None, reason=None, requeued=False):
     append_rows([{'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'task': task, 'kind': kind,
                   'engine': engine, 'model': model, 'status': status, 'attempts': attempts,
-                  'seconds': seconds, 'tokens': tokens, 'paying': False, 'source': 'idle-local-ai'}], ledger=ledger)
+                  'seconds': seconds, 'tokens': tokens, 'paying': False, 'source': 'idle-local-ai',
+                  'attempt': attempt, 'reason': reason, 'requeued': requeued}], ledger=ledger)
 
 
 def reopen(kind, reason, *, ledger=LEDGER):
