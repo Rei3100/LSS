@@ -7,27 +7,32 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import shutil
 import subprocess
 import sys
+from threading import Thread
 
 try:
     from . import devenv_vars, pc_state, process_state
-    from .env_check import check, ROOT
+    from .env_check import check, gate_home, ROOT
     from .storage_sweep import inventory, real_directory, space
 except ImportError:
-    import sys
     # Run as a script (also under -I, which leaves the script folder off sys.path).
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    script_dir = Path(__file__).resolve().parent
+    sys.path[:0] = [str(script_dir), str(script_dir.parent)]
     import devenv_vars
     import pc_state
     import process_state
-    from env_check import check, ROOT
+    from env_check import check, gate_home, ROOT
     from storage_sweep import inventory, real_directory, space
+
+from gates import deploy_gated
 
 
 DRAFT_KINDS = ("code", "test", "harness")
+LOOKUP_TIMEOUT = 0.8
 
 
 def command(root, args):
@@ -78,6 +83,92 @@ def gpu_state(root):
         return {"status": "UNKNOWN"}
 
 
+def _invalid(reason):
+    return {"status": "INVALID", "reason": reason}
+
+
+def _lookup(read, failure_reason, invalid=_invalid):
+    """Bound each optional read without waiting for a blocked filesystem call on exit."""
+    result = Queue()
+
+    def run():
+        try:
+            result.put(read())
+        except Exception:  # An optional observation must not stop snapshot or expose a private path.
+            result.put(invalid(failure_reason))
+
+    try:
+        Thread(target=run, daemon=True).start()
+        return result.get(timeout=LOOKUP_TIMEOUT)
+    except Empty:
+        return invalid("Lookup timed out")
+    except RuntimeError:
+        return invalid("Could not start lookup")
+
+
+def _deployment_selection(env):
+    home = gate_home(env)
+    if home is None:
+        if env.get("LSS_DEPLOY_GATE_HOME"):
+            return _invalid("Gate directory must be an absolute path"), None
+        return {"status": "UNKNOWN", "reason": "Gate directory is not configured"}, None
+    try:
+        home = deploy_gated.root_path(home)
+        manifest = deploy_gated.load(deploy_gated.file_at(home, "gates-manifest.json"))
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Installed gate manifest not found"}, None
+    if manifest["schema_version"] != 2 or not Path(manifest["deploy_root"]).is_absolute():
+        return _invalid("Invalid installed gate manifest"), None
+    try:
+        root = deploy_gated.root_path(manifest["deploy_root"])
+        pointer = deploy_gated.file_at(root, "current.txt")
+        # The gate writes a single bundle ID. Limit the read in case the file is malformed.
+        with pointer.open(encoding="utf-8-sig") as stream:
+            identity = stream.read(4097)
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Deployment selection record not found"}, None
+    if len(identity) > 4096:
+        return _invalid("Deployment selection record is too large"), None
+    identity = identity.strip()
+    if not identity:
+        return {"status": "ABSENT", "reason": "Deployment selection record is empty"}, None
+    if not re.fullmatch(r"[0-9a-f]{64}", identity):
+        return _invalid("Invalid selected bundle ID"), None
+    return {"status": "PRESENT", "reason": "Deployment selection recorded", "bundle_id": identity}, (
+        home, root, identity)
+
+
+def _product_usage(selection, installed):
+    if installed is None:
+        if selection["status"] == "INVALID":
+            return _invalid("Could not determine the selected executable")
+        return {"status": "UNKNOWN", "reason": "No selected release identified"}
+    home, root, identity = installed
+    try:
+        layout = deploy_gated.load_layout(deploy_gated.file_at(home, "deploy-layout.json"))
+        release = deploy_gated.release_directory(root, identity)
+        executable = deploy_gated.file_at(release, layout["executable"])
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Installed layout or selected executable not found"}
+    if executable in deploy_gated.running_executables():
+        return {"status": "PRESENT", "reason": "Selected executable is running"}
+    return {"status": "ABSENT", "reason": "Selected executable not found in process listing"}
+
+
+def _evidence_resolution(env):
+    value = env.get("AN_EVIDENCE_DIR")
+    if not value:
+        return {"status": "UNKNOWN", "reason": "AN_EVIDENCE_DIR is not set"}
+    try:
+        with os.scandir(value) as entries:
+            first = next(entries, None)
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Configured Evidence directory not found"}
+    if first is None:
+        return {"status": "ABSENT", "reason": "Configured Evidence directory is readable and empty"}
+    return {"status": "PRESENT", "reason": "Configured Evidence directory is readable and contains entries"}
+
+
 def snapshot(root=ROOT, environ=None, github=False):
     env = os.environ if environ is None else environ
     status = command(root, ["git", "status", "--porcelain=v1", "-z"])
@@ -90,13 +181,19 @@ def snapshot(root=ROOT, environ=None, github=False):
             worktrees.append({"path": rows["worktree"], "head": rows.get("HEAD"),
                               "branch": rows.get("branch"),
                               "dirty": other != "" if other is not None else "UNKNOWN"})
+    selection, installed = _lookup(lambda: _deployment_selection(env),
+                                  "Deployment selection could not be read or is malformed",
+                                  lambda reason: (_invalid(reason), None))
     result = {"checkout": {"head": (command(root, ["git", "rev-parse", "HEAD"]) or "").strip() or None,
                            "branch": (command(root, ["git", "branch", "--show-current"]) or "").strip() or None,
                            "dirty": status != "" if status is not None else "UNKNOWN"},
               "worktrees": worktrees, "resume": resume(devenv_vars.get("PRIVATE_ROOT", env)),
               "gpu": gpu_state(root), "environment": check(root, env),
-              "github": {"status": "DISABLED"}, "deployed_version": "UNKNOWN",
-              "product_usage": "UNKNOWN", "evidence_resolution": "UNKNOWN",
+              "github": {"status": "DISABLED"}, "deployed_version": selection,
+              "product_usage": _lookup(lambda: _product_usage(selection, installed),
+                                       "Selected executable or process listing could not be read"),
+              "evidence_resolution": _lookup(lambda: _evidence_resolution(env),
+                                             "Could not read the configured Evidence directory"),
               "disk_free_bytes": shutil.disk_usage(root).free}
     if github:
         result["github"] = {"status": "UNKNOWN"}

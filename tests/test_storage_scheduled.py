@@ -23,13 +23,15 @@ def policy(tmp_path):
             'start_free_gb': 100, 'hot_directory_names': ['venv', '.venv']}
 
 
-def test_session_auto_cannot_launch_cleanup(tmp_path, monkeypatch):
+def test_session_auto_cannot_launch_cleanup(tmp_path, monkeypatch, capsys):
     import dev_quiet_mode
+    p = dict(policy(tmp_path), scheduler_only=True, maintenance_task='Test Storage Sweep')
     monkeypatch.setattr(dev_quiet_mode, 'quiet_requested', lambda: False)
-    monkeypatch.setattr(tiers, 'load_policy', lambda: dict(policy(tmp_path), scheduler_only=True))
+    monkeypatch.setattr(tiers, 'load_policy', lambda: p)
     monkeypatch.setattr(tiers, 'main_root', lambda: tmp_path)
     monkeypatch.setattr(tiers, 'cleanups_due', lambda *_: pytest.fail('agent launched cleanup'))
     assert tiers.main(['auto', '--detach']) == 0
+    assert json.loads(capsys.readouterr().out) == {'status': 'scheduler_owned', 'task': p['maintenance_task']}
 
 
 def test_scheduler_runs_without_agent_and_records_partial_failure(tmp_path, monkeypatch):
