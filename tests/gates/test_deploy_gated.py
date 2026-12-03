@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts import env_check
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "a" * 40
@@ -1135,6 +1136,7 @@ def test_powershell_deploy_blocks_changed_bundle_and_rolls_back(candidate, tmp_p
     home.mkdir(parents=True)
     shutil.copyfile(ROOT / "gates/deploy_gated.py", home / "gate.py")
     shutil.copyfile(ROOT / "gates/public_guard.py", home / "public_guard.py")
+    shutil.copyfile(ROOT / "gates/protected_env.py", home / "protected_env.py")
     # The request variable's name is read from the installed layout, which must be the candidate's.
     (home / "deploy-layout.json").write_bytes(LAYOUT_BYTES)
     installation = gate.load(Path(gate.__file__).with_name("gates-manifest.json"))
@@ -1194,7 +1196,7 @@ raise SystemExit(gate.main())
         if settings in ("new", "both"):
             env["DEVENV_DEPLOY_GATE_HOME"] = str(home)
         if settings in ("old", "both"):
-            env["LSS_DEPLOY_GATE_HOME"] = str(home if settings == "old" else private / "other")
+            env["LSS_DEPLOY_GATE_HOME"] = home.as_posix().upper() + "/" if settings == "both" else str(home)
         result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                                  "-File", str(script), *arguments],
                                 env=env, capture_output=True, timeout=30,
@@ -1263,6 +1265,7 @@ raise SystemExit(gate.main())
 def test_installer_uses_layout_from_verified_trusted_main(tmp_path):
     installer = tmp_path / "install_gates.ps1"
     shutil.copyfile(ROOT / "gates/install_gates.ps1", installer)
+    shutil.copyfile(ROOT / "gates/protected_env.ps1", tmp_path / "protected_env.ps1")
     write_json(tmp_path / "deploy-layout.json", {"environment": {"deploy_root": "TEST_WORKTREE_ROOT"}})
     driver = tmp_path / "driver.ps1"
     driver.write_text("""
@@ -1308,6 +1311,57 @@ function git {
     assert result.returncode != 0
     assert b"Trusted main commit is unavailable" in result.stderr
     assert not (tmp_path / "target").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows gate entry points")
+@pytest.mark.parametrize(("new", "old"), [
+    (None, "target"),
+    ("target", None),
+    ("TARGET", "target"),
+    ("./target", "target"),
+    ("target", ""),
+    ("", "target"),
+    ("", ""),
+    ("target", "different-target"),
+])
+def test_gate_home_installer_and_launcher_agree(tmp_path, new, old):
+    env = dict(os.environ)
+    for prefix, value in (("DEVENV_", new), ("LSS_", old)):
+        name = prefix + "DEPLOY_GATE_HOME"
+        env.pop(name, None)
+        if value is not None:
+            env[name] = str(tmp_path / value) if value else ""
+    if new == "TARGET":
+        env["LSS_DEPLOY_GATE_HOME"] = (tmp_path / old).as_posix() + "/./"
+    if new == "./target":
+        env["DEVENV_DEPLOY_GATE_HOME"] = new
+    shell = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
+
+    def invoke(script, *args):
+        return subprocess.run([*shell, str(ROOT / script), *args], cwd=tmp_path, env=env, capture_output=True,
+                              timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+
+    if old == "different-target":
+        for script, args in (("gates/install_gates.ps1", ("-WhatIf", "-Target", str(tmp_path / "explicit"))),
+                             ("scripts/deploy_local.ps1", ("-Launch", "-CheckOnly"))):
+            result = invoke(script, *args)
+            assert result.returncode != 0
+            assert b"DEVENV_DEPLOY_GATE_HOME and LSS_DEPLOY_GATE_HOME" in result.stderr
+            assert b"different-target" not in result.stderr and not result.stdout
+        return
+
+    result = invoke("gates/install_gates.ps1", "-WhatIf")
+    assert result.returncode == 0, result.stderr
+    target = Path(json.loads(result.stdout)["target"])
+    if not (new or old):
+        assert target == Path(env_check.GATE_HOME)
+        return
+    assert target == tmp_path / "target"
+    target.mkdir()
+    (target / "deploy-gated.cmd").write_text("@exit /b 0\n", encoding="ascii")
+    write_json(target / "deploy-layout.json", {"environment": {"request": "TEST_DEPLOY_REQUEST"}})
+    result = invoke("scripts/deploy_local.ps1", "-Launch", "-CheckOnly")
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("change, message", [

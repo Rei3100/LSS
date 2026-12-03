@@ -10,10 +10,11 @@ param(
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
-$gateHome = $env:DEVENV_DEPLOY_GATE_HOME
-if (-not $gateHome) { $gateHome = [Environment]::GetEnvironmentVariable('LSS_DEPLOY_GATE_HOME') }
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'gates/protected_env.ps1')
+$gateHome = Get-DeployGateHomeOverride
 $checkOwner = -not $gateHome
 if ($checkOwner) { $gateHome = 'C:\ProgramData\DevEnv\gates' }
+$gateHome = [IO.Path]::GetFullPath($gateHome)
 $gate = Join-Path $gateHome 'deploy-gated.cmd'
 if (-not (Test-Path -LiteralPath $gate -PathType Leaf)) { throw 'Install the protected deployment gate first.' }
 # At the fixed path, run only a gate that an ordinary user cannot have placed or replaced: the gate

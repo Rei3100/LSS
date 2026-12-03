@@ -80,6 +80,8 @@ def gpu_state(root):
 
 def snapshot(root=ROOT, environ=None, github=False):
     env = os.environ if environ is None else environ
+    private_root = devenv_vars.get("PRIVATE_ROOT", env)
+    devenv_vars.get("DEPLOY_GATE_HOME", env)
     status = command(root, ["git", "status", "--porcelain=v1", "-z"])
     worktrees_raw = command(root, ["git", "worktree", "list", "--porcelain"])
     worktrees = []
@@ -93,7 +95,7 @@ def snapshot(root=ROOT, environ=None, github=False):
     result = {"checkout": {"head": (command(root, ["git", "rev-parse", "HEAD"]) or "").strip() or None,
                            "branch": (command(root, ["git", "branch", "--show-current"]) or "").strip() or None,
                            "dirty": status != "" if status is not None else "UNKNOWN"},
-              "worktrees": worktrees, "resume": resume(devenv_vars.get("PRIVATE_ROOT", env)),
+              "worktrees": worktrees, "resume": resume(private_root),
               "gpu": gpu_state(root), "environment": check(root, env),
               "github": {"status": "DISABLED"}, "deployed_version": "UNKNOWN",
               "product_usage": "UNKNOWN", "evidence_resolution": "UNKNOWN",
@@ -361,6 +363,11 @@ def main():
     parser.add_argument("--github", action="store_true", help="Explicitly allow read-only gh queries")
     parser.add_argument("--mark-report-read", metavar="FOLDER")
     args = parser.parse_args()
+    try:
+        private_root = devenv_vars.get("PRIVATE_ROOT")
+        devenv_vars.get("DEPLOY_GATE_HOME")
+    except devenv_vars.ConflictError as exc:
+        parser.exit(2, f"whatsnext: {exc}\n")
     root = reports_root(os.environ)
     if args.mark_report_read:
         try:
@@ -377,7 +384,7 @@ def main():
     result["deferred_batches"] = deferred_batches()
     result["storage_leftovers"] = list(inventory())
     result["local_drafting"] = guarded(lambda: local_drafting(
-        devenv_vars.get("PRIVATE_ROOT"), _strata_ledger().LEDGER, _strata_ledger().verdict))
+        private_root, _strata_ledger().LEDGER, _strata_ledger().verdict))
     result["scheduled_tasks"] = guarded(lambda: watched_tasks(_strata_ledger().LEDGER.parent))
     result["claude_usage"] = guarded(claude_usage)
     print(json.dumps(result))

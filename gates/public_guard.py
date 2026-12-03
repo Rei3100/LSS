@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -15,6 +16,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+
+# The installed entry points use isolated Python. Load this dependency by its sibling path.
+_spec = importlib.util.spec_from_file_location("protected_env", Path(__file__).with_name("protected_env.py"))
+protected_env = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(protected_env)
 
 ENVIRONMENT_NAMES = frozenset({
     "GITHUB_REPOSITORY", "REPO_ROOT", "AGENT_BRANCH", "PUBLISH_DENYLIST",
@@ -26,12 +32,25 @@ def environment(name, env=None):
     """Read a gate setting, treating empty values as unset."""
     if name not in ENVIRONMENT_NAMES:
         raise ValueError("Unknown gate environment setting")
+    if name in protected_env.NAMES:
+        return protected_env.get(name, env)
     source = os.environ if env is None else env
     return source.get("DEVENV_" + name) or source.get("LSS_" + name) or None
 
 
-_private_root = environment("PRIVATE_ROOT")
-DEFAULT_DENYLIST = str(Path(_private_root) / "publish-denylist.txt") if _private_root else ""
+def check_publication_environment():
+    for name in ("GITHUB_REPOSITORY", "REPO_ROOT", "PUBLISH_DENYLIST", "PRIVATE_ROOT"):
+        environment(name)
+
+
+def denylist_path():
+    override = environment("PUBLISH_DENYLIST")
+    private_root = environment("PRIVATE_ROOT")
+    if override:
+        return Path(override)
+    return Path(private_root) / "publish-denylist.txt" if private_root else Path()
+
+
 POLICY_NAME = ".publish-allow.json"
 WORD_PREFIX = "word:"
 OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -633,8 +652,8 @@ def scan(repo: Path, tree_ish: str | None = None, staged: bool = False,
               "object_oid": None, "commit_oid": None, "allowlist_sha256": None,
               "files_checked": 0, "counts": {}, "findings": []}
     try:
-        reporter.literals = load_denylist(denylist or Path(
-            environment("PUBLISH_DENYLIST") or DEFAULT_DENYLIST))
+        check_publication_environment()
+        reporter.literals = load_denylist(denylist or denylist_path())
         require_plain_path(repo)
         repo = repo.absolute()
         if staged:
@@ -715,6 +734,7 @@ def emit(result: dict) -> int:
 def pre_push(repo: Path, allowlist: Path | None, denylist: Path | None,
              remote: str | None = None, url: str | None = None) -> int:
     try:
+        check_publication_environment()
         commits = set()
         updates = 0
         for line in sys.stdin:
@@ -773,6 +793,10 @@ def main(argv=None) -> int:
     parser.add_argument("--denylist", type=Path, help="Private local denylist; environment override is also supported")
     parser.add_argument("push_target", nargs="*", help="With --pre-push: the remote name and URL git passes to the hook")
     args = parser.parse_args(argv)
+    try:
+        check_publication_environment()
+    except protected_env.ConflictError as exc:
+        parser.exit(2, f"public_guard: {exc}\n")
     if args.push_target and (not args.pre_push or len(args.push_target) != 2):
         parser.error("push_target is the hook's remote name and URL, with --pre-push only")
     if args.pre_push:

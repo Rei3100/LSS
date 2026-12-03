@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -113,10 +114,15 @@ def _run_hook(hook, event):
 
 def _fault_copy(tmp_path, scanner):
     """Inject faults only into a disposable synthetic copy, never via production switches."""
-    hook = tmp_path / HOOK.name
+    hooks = tmp_path / "scripts" / "hooks"
+    hooks.mkdir(parents=True)
+    gates = tmp_path / "gates"
+    gates.mkdir()
+    shutil.copyfile(HOOK.parents[2] / "gates/protected_env.py", gates / "protected_env.py")
+    hook = hooks / HOOK.name
     hook.write_bytes(HOOK.read_bytes())
-    (tmp_path / "RULES.json").write_bytes(HOOK.with_name("RULES.json").read_bytes())
-    (tmp_path / "shell_scan.py").write_text(scanner, encoding="utf-8")
+    (hooks / "RULES.json").write_bytes(HOOK.with_name("RULES.json").read_bytes())
+    (hooks / "shell_scan.py").write_text(scanner, encoding="utf-8")
     return hook
 
 
@@ -167,6 +173,26 @@ def test_synthetic_files_and_codex_inputs(tmp_path, monkeypatch):
         assert _run_hook(HOOK, {"tool_name": tool, "tool_input": args}).returncode == 2
 
 
+@pytest.mark.parametrize(("name", "suffix"), [("PRIVATE_ROOT", "/secrets"), ("COOKIE_ROOT", "")])
+def test_hook_protects_either_root_and_stops_on_disagreement(name, suffix, tmp_path, monkeypatch):
+    new, old = "DEVENV_" + name, "LSS_" + name
+    first, second = str(tmp_path / "synthetic-new"), str(tmp_path / "synthetic-old")
+    for configured, empty in ((new, old), (old, new)):
+        monkeypatch.setenv(configured, first)
+        monkeypatch.setenv(empty, "")
+        assert _decision("Read", {"file_path": first + suffix + "/example.txt"}) == "deny"
+        assert _decision("Read", {"file_path": second + suffix + "/example.txt"}) is None
+    monkeypatch.setenv(new, first)
+    monkeypatch.setenv(old, second)
+    roots = guard.protected_roots(guard.rules())
+    assert all(guard.normalize(root + suffix) in roots for root in (first, second))
+    event = {"tool_name": "Read", "tool_input": {"file_path": "README.md"}}
+    result = _run_hook(HOOK, event)
+    assert result.returncode == 2
+    output = (result.stdout + result.stderr).decode()
+    assert "Access denied" in output and first not in output and second not in output
+
+
 @pytest.mark.parametrize("target", ["cookies.txt", "browser/Network/Cookies", ".env", "auth.json",
                                     "credentials", "Login Data", "key4.db"])
 def test_cookie_and_credential_names_denied(tmp_path, target):
@@ -175,7 +201,7 @@ def test_cookie_and_credential_names_denied(tmp_path, target):
 
 def test_missing_policy_denies(tmp_path):
     hook = _fault_copy(tmp_path, "# scanner not used\n")
-    (tmp_path / "RULES.json").unlink()
+    hook.with_name("RULES.json").unlink()
     assert _run_hook(hook, {"tool_name": "Read", "tool_input": {"file_path": "README.md"}}).returncode == 2
 
 

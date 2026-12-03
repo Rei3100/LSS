@@ -13,11 +13,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tomllib
 
 try:
     from . import devenv_vars
 except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import devenv_vars
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +80,7 @@ def gate_home(env) -> Path | None:
     """The installed gate directory: an override for test installations, else the fixed path."""
     value = devenv_vars.get("DEPLOY_GATE_HOME", env)
     if value:
-        return Path(value) if Path(value).is_absolute() else None
+        return Path(os.path.abspath(value))
     return GATE_HOME if os.name == "nt" else None
 
 
@@ -103,6 +105,16 @@ def gate_home_owner(folder: Path | None) -> str:
 def check(root: Path = ROOT, environ=None) -> dict:
     env = os.environ if environ is None else environ
     checks = {}
+    try:
+        folder = gate_home(env)
+    except devenv_vars.ConflictError:
+        checks["DEPLOY_GATE_HOME"] = "FAIL"
+    try:
+        private_root = devenv_vars.get("PRIVATE_ROOT", env)
+    except devenv_vars.ConflictError:
+        checks["LSS_PRIVATE_ROOT"] = "FAIL"
+    if checks:
+        return {"status": "FAIL", "checks": checks}
     settings = {}
     for name in (".claude/settings.json", ".codex/hooks.json", ".codex/config.toml"):
         path = root / name
@@ -144,7 +156,7 @@ def check(root: Path = ROOT, environ=None) -> dict:
                                       "FAIL" if permissions else "UNKNOWN")
     for name in ("LSS_PRIVATE_ROOT", "LSS_DEV_STATE"):
         try:
-            value = devenv_vars.get(name.removeprefix("LSS_"), env)
+            value = private_root if name == "LSS_PRIVATE_ROOT" else devenv_vars.get("DEV_STATE", env)
         except devenv_vars.ConflictError:
             checks[name] = "FAIL"
             continue
@@ -161,7 +173,6 @@ def check(root: Path = ROOT, environ=None) -> dict:
             checks[name] = "FAIL"
     checks["state_junction"] = "FAIL" if (root / ".state").is_symlink() or (
         (root / ".state").exists() and (root / ".state").resolve() != root.resolve() / ".state") else "PASS"
-    folder = gate_home(env)
     checks["gate_home_owner"] = gate_home_owner(folder)
     checks["gate_manifest"] = "UNKNOWN"
     try:
