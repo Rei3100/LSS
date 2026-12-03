@@ -258,10 +258,9 @@ class AwayApps:
         if record.relaunched is not None:
             pid, created, started = record.relaunched
             descendants = {}
-            window_classes = {name.casefold() for _, name in record.windows if name}
             deadline = started + RELAUNCH_SECONDS
             while True:
-                if self.desktop.relaunch_visible(pid, created, descendants, window_classes=window_classes):
+                if self.desktop.relaunch_visible(pid, created, descendants):
                     update(None)
                     self.unwritten_launches.pop(key, None)
                     self.log("relaunched", app=app, reason=reason)
@@ -910,11 +909,12 @@ class WindowsDesktop:
         # Popen retains the process handle even when a launcher has already exited.
         return process.pid, self.created(int(process._handle))
 
-    def relaunch_visible(self, pid, created, descendants, *, window_classes=()):
+    def relaunch_visible(self, pid, created, descendants):
         from .local_llm import process_table
 
+        # Custom startup dialogs may lack the standard dialog class and styles.
         visible = {owner for owner, windows in self.windows(for_restore=True).items()
-                   if any(main and (not window_classes or name.casefold() in window_classes)
+                   if any(main and not name.casefold().endswith(("dialog", "error"))
                           for _, _, name, main in windows)}
         table = process_table()
         children = self.process_children(table)

@@ -107,7 +107,7 @@ class Desktop:
         self.restarted[pid] = self.now
         return pid, record.created + 1
 
-    def relaunch_visible(self, pid, created, descendants, *, window_classes):
+    def relaunch_visible(self, pid, created, descendants):
         elapsed = self.now - self.restarted[pid]
         self.launch_checks.append(elapsed)
         return elapsed >= self.window_delay
@@ -738,6 +738,31 @@ def test_windows_relaunch_accepts_a_visible_child_after_a_launcher_exits(monkeyp
     table[10] = (0, "unrelated.exe")
     created[10] = 125
     assert not desktop.relaunch_visible(10, 100, {})
+
+
+def test_restore_confirms_changed_wpf_window_class_once(tmp_path, monkeypatch):
+    desktop = Desktop(tmp_path)
+    windows = object.__new__(away_apps.WindowsDesktop)
+    windows.owner = desktop.owner
+    windows.process = nullcontext
+    windows.created = lambda _: 2
+    windows.sid = lambda _: windows.owner
+    old_class = "HwndWrapper[example.exe;;a6f0d780-89a8-4264-b4f6-a38efcf27185]"
+    new_class = "HwndWrapper[example.exe;;8b8312ad-d264-4d7b-a61f-8a63309fe661]"
+    windows.windows = lambda *, for_restore: {1001: [(13, "Example", new_class, True)]}
+    desktop.relaunch_visible = windows.relaunch_visible
+    monkeypatch.setattr(local_llm, "process_table", lambda: {1001: (0, "example.exe")})
+    manager = desktop.controller()
+    record = desktop.restart_info(app(1, "example.exe"))
+    manager.save([replace(record, windows=((12, old_class),))])
+
+    assert manager.restore("startup", owner_away=True)
+    assert manager.read_journal() == []
+
+    desktop.sleep(away_apps.RELAUNCH_SECONDS + away_apps.RELAUNCH_RETRY_SECONDS[0])
+    assert desktop.controller().restore("startup", owner_away=False)
+    assert len(desktop.launches) == 1
+    assert desktop.events.count(("relaunched", {"app": "example.exe", "reason": "startup"})) == 1
 
 
 @pytest.mark.parametrize("window_class", ["#32770", "CustomError"])
