@@ -1599,7 +1599,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/CI.md": {
-      "blob_oid": "4902f7ce2ba2c73580f8502f48bd4acb4e7be31c",
+      "blob_oid": "9967d324af2621c07331be80e5560c979d4798cb",
       "reason": "Publication guidance based on repository documents and gate code."
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {

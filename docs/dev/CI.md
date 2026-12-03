@@ -64,12 +64,13 @@ Publish only through `gated-gh.cmd`. The wrapper offers `issue-create`,
 `issue-comment`, `issue-close`, `issue-edit`, `pr-comment`, `pr-create`,
 `pr-ready`, `pr-draft`, `pr-close`, `comment-delete`, `push`, `thread-list`
 (read-only), `thread-reply`, `thread-resolve`, `review-record` and `ci-rerun`.
-Once the gates read `DEVENV_` names (#120), set `DEVENV_REPO_ROOT` and `DEVENV_GITHUB_REPOSITORY`.
-Branch-bound operations require the checked-out `claude/...` or `codex/...`
-branch to match `DEVENV_AGENT_BRANCH`. Issue operations, `pr-comment` and
-`comment-delete` can also run from `main` without a branch assignment. The
-denylist uses `DEVENV_PUBLISH_DENYLIST` or the guard's default. This checkout's
-wrapper still reads the former `LSS_` names. See the [gate entry points](../../gates/ENTRY_POINTS.md).
+The installed wrapper reads `LSS_REPO_ROOT`, `LSS_GITHUB_REPOSITORY`,
+`LSS_AGENT_BRANCH` and, optionally, `LSS_PUBLISH_DENYLIST` (otherwise the
+guard's default list). Branch-bound operations require the checked-out
+`claude/...` or `codex/...` branch to match `LSS_AGENT_BRANCH`. Issue
+operations, `pr-comment` and `comment-delete` can also run from `main` without
+a branch assignment. Once #120 is installed, the same names with the `DEVENV_`
+prefix take precedence. See the [gate entry points](../../gates/ENTRY_POINTS.md).
 
 The shared checks are `public_guard` for publication, current independent
 `review-gate` records for class B/C pull requests under the current policy, and
