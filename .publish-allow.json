@@ -1170,7 +1170,9 @@
     "apps/desktop/src/TesterTools.tsx",
     "apps/desktop/src/testerTools.test.ts",
     "scripts/storage_sweep.py",
+    "scripts/worktree_path_usage.py",
     "tests/test_tester_storage.py",
+    "tests/test_storage_sweep_retire.py",
     "tests/gates/test_deploy_gated.py"
   ],
   "approved_paths": {
@@ -1631,7 +1633,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "18c14e8a0e9c5996a94fe3cafad10378f9ed21b9",
+      "blob_oid": "7f7b8e0891054aa2ed1cfc90f18e5fc1e6eb1027",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
