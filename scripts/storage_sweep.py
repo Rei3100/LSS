@@ -345,6 +345,13 @@ def retire_worktree(path, *, repo, github=False, check=False):
     registration_gitdir = gitdir / "gitdir"
     if not gitdir.is_absolute() or not worktree_link_matches(registration_gitdir, path / ".git"):
         return kept("not_registered", detail="registration_unavailable")
+    # Git rewrites both link files during the move; a read-only one breaks it halfway.
+    for link in (path / ".git", registration_gitdir):
+        try:
+            if not os.lstat(link).st_mode & stat.S_IWRITE:
+                return kept("dirty", detail="link_file_read_only")
+        except OSError:
+            return kept("dirty", detail="link_file_unavailable")
     if check:
         return {"path": str(path), "status": "would_archive", "bytes": size}
     result = {"path": str(path), "branch": branch, "head": head, "bytes": size}

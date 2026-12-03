@@ -483,6 +483,19 @@ def test_retire_counts_utf16_units_for_max_path(retirement_repo):
     assert (result["status"], result.get("reason")) == ("kept", "archive_path_too_long"), result
 
 
+def test_retire_keeps_worktree_with_read_only_git_file(retirement_repo):
+    repo, worktree = retirement_repo
+    commit_topic(worktree)
+    git_in(repo, "merge", "--ff-only", "topic")
+    gitfile = worktree / ".git"
+    gitfile.chmod(0o444)
+    try:
+        result = storage_sweep.retire_worktree(worktree, repo=repo, check=True)
+        assert (result["status"], result.get("detail")) == ("kept", "link_file_read_only"), result
+    finally:
+        gitfile.chmod(0o644)
+
+
 @pytest.mark.parametrize("relative", ["target/output", ".state/output", "private.log"])
 def test_retire_only_archives_regenerable_ignored_content(retirement_repo, relative):
     repo, worktree = retirement_repo
