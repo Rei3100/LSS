@@ -224,6 +224,20 @@ def retire_worktree(path, *, repo, github=False, check=False):
                 return kept("dirty", detail="core_worktree_set")
         except errors:
             return kept("dirty", detail="config_unavailable")
+        # An object store that borrows objects from inside this worktree breaks once the worktree moves.
+        try:
+            common = Path(os.fsdecode(git(path, "rev-parse", "--git-common-dir").stdout).strip())
+            alternates = (path / common if not common.is_absolute() else common) / "objects" / "info" / "alternates"
+            lines = alternates.read_text(encoding="utf-8").splitlines() if alternates.exists() else []
+        except (*errors, UnicodeDecodeError):
+            return kept("dirty", detail="alternates_unavailable")
+        base = alternates.parent.parent
+        for line in (item.strip() for item in lines):
+            if line and not line.startswith("#"):
+                target = Path(line) if Path(line).is_absolute() else base / line
+                with suppress(ValueError):  # Different drives cannot share a path.
+                    if os.path.commonpath([os.path.abspath(target), os.path.abspath(path)]) == os.path.abspath(path):
+                        return kept("dirty", detail="alternates_inside_worktree")
         try:
             if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
                 return kept("dirty")

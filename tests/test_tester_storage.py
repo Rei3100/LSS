@@ -441,6 +441,19 @@ def test_retire_keeps_worktree_with_absolute_core_worktree(retirement_repo):
     assert worktree.is_dir()
 
 
+def test_retire_keeps_worktree_whose_objects_are_borrowed_by_the_repository(retirement_repo):
+    repo, worktree = retirement_repo
+    commit_topic(worktree)
+    git_in(repo, "merge", "--ff-only", "topic")
+    borrowed = worktree / "target" / "objects"
+    borrowed.mkdir(parents=True)
+    (repo / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
+    (repo / ".git" / "objects" / "info" / "alternates").write_text(f"{borrowed}\n", encoding="utf-8")
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert (result["status"], result.get("detail")) == ("kept", "alternates_inside_worktree"), result
+    assert borrowed.is_dir()
+
+
 def test_retire_keeps_worktree_whose_config_points_git_elsewhere(retirement_repo, tmp_path):
     repo, worktree = retirement_repo
     commit_topic(worktree)
