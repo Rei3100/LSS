@@ -46,11 +46,14 @@ For a first installation, review the staged files themselves. Then print the has
 
 Run step 2 in an elevated PowerShell under the same Windows account. Paste the
 six SHA256 values from step 1 as literals. Any mismatch stops the installation
-before copying. C:\ProgramData\DevEnv must be writable only by administrators.
+before copying. The destination must be protected from writes by accounts outside
+Administrators and SYSTEM. The ACL check also covers any existing installed files.
 
     $ErrorActionPreference = 'Stop'
     $stage = Join-Path $env:LOCALAPPDATA 'quiet-sleep-stage'
-    $target = 'C:\ProgramData\DevEnv\quiet-sleep\scripts'
+    $parent = 'C:\ProgramData\DevEnv'
+    $install = Join-Path $parent 'quiet-sleep'
+    $target = Join-Path $install 'scripts'
     $expected = @{
         'quiet_sleep.py'   = '<SHA256 of quiet_sleep.py>'
         'quiet_sleep.json' = '<SHA256 of quiet_sleep.json>'
@@ -71,9 +74,68 @@ before copying. C:\ProgramData\DevEnv must be writable only by administrators.
         if ($actual -ne $expected[$file]) { throw "SHA256 mismatch for $file" }
         $verified[$file] = $bytes
     }
-    New-Item -ItemType Directory -Force $target | Out-Null
+    # Use well-known SIDs so the commands also work on localized Windows.
+    $admins = 'S-1-5-32-544'
+    $system = 'S-1-5-18'
+    $users = 'S-1-5-32-545'
+    $trusted = @($admins, $system)
+    $readRights = [int][Security.AccessControl.FileSystemRights]'ReadAndExecute, Synchronize'
+
+    function Assert-QuietSleepAccess($item, [switch]$Tree) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected reparse point: $($item.FullName)"
+        }
+        $acl = Get-Acl -LiteralPath $item.FullName
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new(
+            $acl.GetSecurityDescriptorBinaryForm(), 0)
+        if ($null -eq $descriptor.DiscretionaryAcl -or $descriptor.Owner.Value -notin $trusted) {
+            throw "Missing DACL or untrusted owner: $($item.FullName)"
+        }
+        foreach ($rule in $descriptor.DiscretionaryAcl) {
+            if ($rule.AceQualifier -eq 'AccessAllowed' -and
+                ($Tree -or -not $rule.AceFlags.HasFlag([Security.AccessControl.AceFlags]::InheritOnly)) -and
+                $rule.SecurityIdentifier.Value -notin $trusted -and
+                ($rule.AccessMask -band (-bnot $readRights))) {
+                throw "Non-administrator can write: $($item.FullName) ($($rule.SecurityIdentifier))"
+            }
+        }
+        if ($Tree -and $item.PSIsContainer) {
+            foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                Assert-QuietSleepAccess $child -Tree
+            }
+        }
+    }
+
+    Assert-QuietSleepAccess (Get-Item -LiteralPath $parent -Force)
+    if (-not (Test-Path -LiteralPath $install)) {
+        New-Item -ItemType Directory -Path $install | Out-Null
+        icacls.exe $install /setowner "*$admins"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot set the installation directory owner' }
+    }
+    $item = Get-Item -LiteralPath $install -Force
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The installation path must be a regular directory'
+    }
+    icacls.exe $install /grant:r "*${admins}:(OI)(CI)F" "*${system}:(OI)(CI)F" "*${users}:(OI)(CI)RX"
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot grant the installation directory permissions' }
+    icacls.exe $install /inheritance:r
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot remove inherited installation directory permissions' }
+    Assert-QuietSleepAccess (Get-Item -LiteralPath $install -Force) -Tree
+
+    if (-not (Test-Path -LiteralPath $target)) {
+        New-Item -ItemType Directory -Path $target | Out-Null
+        icacls.exe $target /setowner "*$admins"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot set the scripts directory owner' }
+    }
+    if (-not (Test-Path -LiteralPath $target -PathType Container)) {
+        throw 'The scripts path must be a directory'
+    }
+    Assert-QuietSleepAccess (Get-Item -LiteralPath $target -Force)
     foreach ($file in $verified.Keys) {
-        [IO.File]::WriteAllBytes((Join-Path $target $file), $verified[$file])
+        $destination = Join-Path $target $file
+        [IO.File]::WriteAllBytes($destination, $verified[$file])
+        icacls.exe $destination /setowner "*$admins"
+        if ($LASTEXITCODE -ne 0) { throw "Cannot set the owner of $file" }
     }
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\DevEnv\python311\pythonw.exe' `
@@ -93,7 +155,8 @@ Normal settings are restored on a handled stop signal or Windows session end.
 A forced process termination or power loss can bypass cleanup. The next start
 attempts restoration again before monitoring. The elevated task stores
 quiet-sleep-gpu.json in the state folder beside the installed scripts folder.
-That folder inherits the administrators-only write ACL of C:\ProgramData\DevEnv.
+That folder inherits the quiet-sleep installation directory ACL. Administrators
+and SYSTEM can write there, and Users have read and execute access.
 The file records each GPU's original power limit and whether quiet mode locked
 its graphics clocks. The quiet-sleep-YYYY-MM.jsonl logs live in the same
 state folder.
@@ -132,6 +195,7 @@ DEFAULT_POLICY = Path(__file__).with_suffix(".json")
 RETRY_SECONDS = 30
 SESSION_RESTORE_SECONDS = 5
 SESSION_RESTORE_ATTEMPTS = 3
+MIN_COMMAND_SECONDS = 1
 LIMIT_QUERY = ("--query-gpu=uuid,power.min_limit,power.default_limit,power.limit",
                "--format=csv,noheader,nounits")
 GPU_STATE_FILE = "quiet-sleep-gpu.json"
@@ -273,10 +337,9 @@ class QuietSleep:
 
     def run(self, args, *, deadline=None, **options):
         if deadline is not None:
-            remaining = deadline - _monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Session restore deadline expired")
-            options["timeout"] = remaining
+            # Every command still gets a short try after the shared deadline, so one slow command
+            # cannot keep the later GPUs and FanControl from being restored at session end.
+            options["timeout"] = max(deadline - _monotonic(), MIN_COMMAND_SECONDS)
         return self.command(args, **options)
 
     def fan(self, config, *, deadline=None):
@@ -356,25 +419,35 @@ class QuietSleep:
             if saved is not None:
                 originals, state_changed = saved
             if originals:
+                # Power limits first: they outlast the session, while clocks and fans matter less.
+                restored = set()
                 for uuid, record in originals.items():
                     power = record["power_limit"]
-                    attempt(f"gpu_power_{uuid}", power, self.gpu, "-i", uuid, "-pl", power,
-                            deadline=deadline)
+                    if attempt(f"gpu_power_{uuid}", power, self.gpu, "-i", uuid, "-pl", power,
+                               deadline=deadline) is not None or f"gpu_power_{uuid}" in actions:
+                        restored.add(uuid)
+                for uuid, record in originals.items():
                     if record["locked"]:
                         action = f"gpu_clocks_{uuid}"
                         attempt(action, "reset", self.gpu, "-i", uuid, "-rgc", deadline=deadline)
                         if action in actions:
                             self.clock_locks[uuid] = record["locked"] = False
                             state_changed = True
-                if state_changed:
-                    attempt("write_gpu_state", self.gpu_state_path.name, pc_state.write_state,
-                            self.gpu_state_path, originals)
+                        else:
+                            restored.discard(uuid)
+                # A GPU already back to its own limit leaves the record, so a later retry for another
+                # GPU or FanControl never overwrites a limit the owner set after returning.
+                remaining = {uuid: record for uuid, record in originals.items() if uuid not in restored}
+                if remaining != originals or state_changed:
+                    if remaining:
+                        attempt("write_gpu_state", self.gpu_state_path.name, pc_state.write_state,
+                                self.gpu_state_path, remaining)
+                    else:
+                        attempt("delete_gpu_state", self.gpu_state_path.name, self.gpu_state_path.unlink)
         else:
             self.log("gpu_skipped", reason=reason, detail="not elevated")
         if reason == "session_end":
             restore_fan()
-        if originals and not failures:
-            attempt("delete_gpu_state", self.gpu_state_path.name, self.gpu_state_path.unlink)
 
         event = "exit" if self.quiet else "restore"
         if failures:

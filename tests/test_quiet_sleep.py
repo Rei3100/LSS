@@ -394,12 +394,11 @@ def test_startup_restores_recorded_gpus_without_query_and_retries_failed_command
     now = 0
     monkeypatch.setattr(quiet, "_monotonic", lambda: now)
     assert second.restore("startup") == (failed_command is None)
-    assert run.calls == [run.fan_normal, ("nvidia-smi", "-i", GPU, "-pl", "150"), RESET,
-                         RESTORE_GPU2, RESET_GPU2]
+    assert run.calls == [run.fan_normal, ("nvidia-smi", "-i", GPU, "-pl", "150"),
+                         RESTORE_GPU2, RESET, RESET_GPU2]
     if failed_command is not None:
         assert run.power == {GPU: "150", GPU2: "45" if failed_command == RESTORE_GPU2 else "60"}
         assert json.loads(second.gpu_state_path.read_text()) == {
-            GPU: {"power_limit": "150", "locked": False},
             GPU2: {"power_limit": "60", "locked": failed_command == RESET_GPU2},
         }
         run.failures.remove(failed_command)
@@ -413,6 +412,29 @@ def test_startup_restores_recorded_gpus_without_query_and_retries_failed_command
     assert run.clocks == {}
     assert second.retry_at is None
     assert not second.gpu_state_path.exists()
+
+
+def test_retry_for_failed_second_gpu_preserves_new_limit_on_restored_gpu(setup, monkeypatch):
+    run = setup(fail=RESTORE_GPU2)
+    controller = run.controller
+    run.limits[GPU2] = ("45", "65")
+    run.power[GPU2] = "60"
+    controller.enter()
+
+    now = 0
+    monkeypatch.setattr(quiet, "_monotonic", lambda: now)
+    assert not controller.restore("input")
+    assert run.power == {GPU: "173.25", GPU2: "45"}
+    remaining = {GPU2: {"power_limit": "60", "locked": False}}
+    assert json.loads(controller.gpu_state_path.read_text()) == remaining
+
+    run.power[GPU] = "200"
+    run.calls.clear()
+    now = controller.retry_at
+    assert not controller.observe(sample(0), now)
+    assert run.calls == [run.fan_normal, RESTORE_GPU2]
+    assert run.power == {GPU: "200", GPU2: "45"}
+    assert json.loads(controller.gpu_state_path.read_text()) == remaining
 
 
 def test_legacy_gpu_record_migrates_without_resetting_clocks(setup):
@@ -442,6 +464,18 @@ def test_recorded_lock_is_reset_even_after_the_clock_policy_is_cleared(setup):
     assert run.calls == [run.fan_normal, RESTORE_GPU, RESET]
 
 
+def test_failed_power_restore_saves_successful_clock_reset(setup):
+    run = setup(fail=RESTORE_GPU)
+    controller = run.controller
+    controller.enter()
+
+    assert not controller.restore("input")
+    assert run.clocks == {}
+    assert json.loads(controller.gpu_state_path.read_text()) == {
+        GPU: {"power_limit": "173.25", "locked": False},
+    }
+
+
 def test_partial_entry_keeps_the_record_of_a_failed_clock_lock(setup):
     lock_gpu2 = ("nvidia-smi", "-i", GPU2, "-lgc", "250,850")
     run = setup(fail=lock_gpu2)
@@ -457,8 +491,7 @@ def test_partial_entry_keeps_the_record_of_a_failed_clock_lock(setup):
         GPU2: {"power_limit": "60", "locked": True},
     }
     assert controller.restore("exception")
-    assert run.calls[-5:-1] == [run.fan_normal, RESTORE_GPU, RESET, RESTORE_GPU2]
-    assert run.calls[-1] == ("nvidia-smi", "-i", GPU2, "-rgc")
+    assert run.calls[-5:] == [run.fan_normal, RESTORE_GPU, RESTORE_GPU2, RESET, RESET_GPU2]
 
 
 def test_successful_clock_lock_can_be_restored_if_saving_its_flag_fails(setup, monkeypatch):
@@ -560,8 +593,9 @@ def test_failed_session_restore_keeps_monitoring_within_deadline(setup, monkeypa
                 on_end_session(True)
                 assert attempts == ([5] if slow else [5, 5, 5])
                 assert now == (9 if slow else 4)
-                assert controller.gpu_state_path.exists()
+                assert not controller.gpu_state_path.exists()
                 assert controller.retry_at is not None
+                run.power[GPU] = "200"
             elif now >= 5:
                 assert not advanced_to_retry
                 advanced_to_retry = True
@@ -574,11 +608,48 @@ def test_failed_session_restore_keeps_monitoring_within_deadline(setup, monkeypa
 
     monkeypatch.setattr(quiet, "WindowsSignals", open_signals)
     assert quiet.monitor(controller) == 0
+    assert advanced_to_retry
     assert controller.retry_at is None
     assert not controller.gpu_state_path.exists()
     assert run.calls.count(MINIMUM) == 1
+    assert run.calls.count(RESTORE_GPU) == 1
     assert run.calls.count(RESET) == 1
+    assert run.calls[-1] == run.fan_normal
+    assert run.power[GPU] == "200"
     assert all(0 < timeout <= 5 for timeout in run.timeouts)
+
+
+def test_session_restore_runs_remaining_commands_after_deadline(setup, monkeypatch):
+    run = setup()
+    controller = run.controller
+    run.limits[GPU2] = ("45", "65")
+    run.power[GPU2] = "60"
+    controller.enter()
+
+    now = 0
+    deadline = 5
+    monkeypatch.setattr(quiet, "_monotonic", lambda: now)
+    command = controller.command
+    calls = []
+
+    def time_out_first_gpu(args, *, timeout, **kwargs):
+        nonlocal now
+        calls.append((args, timeout))
+        if args == RESTORE_GPU:
+            now += timeout + 0.25
+            raise subprocess.TimeoutExpired(args, timeout)
+        return command(args, timeout=timeout, **kwargs)
+
+    controller.command = time_out_first_gpu
+    assert not controller.restore("session_end", deadline=deadline)
+    assert calls == [(RESTORE_GPU, 5), (RESTORE_GPU2, 1), (RESET, 1), (RESET_GPU2, 1),
+                     (run.fan_normal, 1)]
+    assert run.power == {GPU: "82.50", GPU2: "60"}
+    assert run.clocks == {}
+    assert json.loads(run.fan_cache.read_text())["CurrentConfigFileName"] == controller.policy.normal_config
+    assert json.loads(controller.gpu_state_path.read_text()) == {
+        GPU: {"power_limit": "173.25", "locked": False},
+    }
 
 
 def test_user_gpu_limit_is_preserved_at_startup_and_restored_after_quiet(setup):
