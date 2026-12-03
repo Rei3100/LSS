@@ -2,12 +2,17 @@
 
 - `AN_STATE_DIR` selects application state. Keep the SQLite catalogue, derived files and WebView2 data on this machine. The application identifier is `local.audio-next`.
 - `AN_WORKER_PYTHON` and `AN_MODELS_DIR` select the worker interpreter and model assets for development and legacy installations. A bundled release uses its own runtime and models. Runtime and model artifacts stay in local storage.
-- `DEVENV_DEV_STATE` contains development records. `DEVENV_PRIVATE_ROOT` contains private operational notes and publication policy inputs. During the move to the `DEVENV_` names the development scripts also read the former names (`LSS_DEV_STATE`, `LSS_PRIVATE_ROOT` and the other `LSS_` variables listed in `scripts/devenv_vars.py`); when both names locate protected state with different values, the script stops. The gates still read only `LSS_PRIVATE_ROOT`. Use separate temporary application state and fixtures for tests. Keep acceptance records in `AN_EVIDENCE_DIR`.
+- `DEVENV_DEV_STATE` contains development records. `DEVENV_PRIVATE_ROOT` contains private operational notes and publication policy inputs. During the move to the `DEVENV_` names the development scripts also read the former names (`LSS_DEV_STATE`, `LSS_PRIVATE_ROOT` and the other `LSS_` variables listed in `scripts/devenv_vars.py`). Scripts stop when the two names of a protected setting in that module specify different values. The publication gates read `DEVENV_PRIVATE_ROOT` to locate their private inputs. Use separate temporary application state and fixtures for tests. Keep acceptance records in `AN_EVIDENCE_DIR`.
 - Use `CARGO_TARGET_DIR` for external Cargo build output. Use Vite's outDir option for a frontend build intended for standalone verification.
 
 ## Prepare a local release
 
-1. Build from a clean checkout of the exact integrated commit with `npm run tauri -- build` from the desktop package. Set `CARGO_TARGET_DIR` outside the checkout. Build the worker with `scripts/build_worker_runtime.ps1 -OutputDirectory <temporary-directory>`. Keep the build record with the full commit and the bundle identity produced below. Place copies of `audio-next.exe`, `runtime/worker-<12-hex>/` and `models/` in a private candidate directory outside the checkout and deployment root. Copy every model asset pinned by that commit, including file-backed configs and auxiliary files.
+1. Build from a clean checkout of the exact integrated commit with `npm run tauri -- build` from the desktop package. Set `CARGO_TARGET_DIR` outside the checkout. Build the worker with `scripts/build_worker_runtime.ps1 -OutputDirectory <temporary-directory>`. Keep the build record with the full commit and the bundle identity produced below. Assemble the candidate in a private directory outside the checkout, the deployment root, and the worker build directory. Choose an empty or new directory with no links or junctions in its path. Assembly and freeze both require the source commit to be an ancestor of local `main`. The assembly script reads the release layout and model catalog from the commit, copies the executable, places the worker build at `runtime/<name>` where `<name>` is the `name` in the worker's `manifest.json`, and copies only the model assets the commit's catalog requires, including file-backed configs and auxiliary files, as independent regular files. It prints the worker name to use as `AN_RELEASE_WORKER`.
+
+   ```powershell
+   python -I -B scripts/assemble_candidate.py --commit $env:AN_RELEASE_COMMIT --exe <built-exe> --worker <worker-build-directory> --models <model-directory> --output $env:AN_RELEASE_CANDIDATE
+   ```
+
 2. Freeze the candidate and prepare a separate, empty temporary directory for acceptance. Set `AN_DEPLOY_ROOT` to the existing deployment directory. This example works for a first deployment. For an update, add `--rollback $env:AN_RELEASE_ROLLBACK` to the freeze command and set the variable to the full bundle identity from the deployment root's `current.txt`. The freeze stops if `--rollback` does not match the deployment root's `current.txt`.
 
    ```powershell
@@ -15,7 +20,7 @@
    $acceptanceExe = python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --prepare-acceptance $env:AN_ACCEPT_COPY
    ```
 
-   Set `AN_EVIDENCE_DIR` to a directory outside the checkout and `AN_ACCEPT_REAL_INPUT` to an authorized local recording. Run this command from a standard (non-elevated) session:
+   Set `AN_EVIDENCE_DIR` to a directory outside the checkout and the acceptance copy. Set `AN_ACCEPT_REAL_INPUT` to an authorized local recording. Run this command from a standard (non-elevated) session:
 
    ```powershell
    python -B tests/acceptance/run_acceptance.py --exe $acceptanceExe --deployed-worker
@@ -30,14 +35,16 @@
    Acceptance hashes the bundle before and after the run and checks the running app's source revision. All required stages must pass, including startup, playback and real extraction. Native Explorer drop may be unverified because the isolated browser automation cannot generate it. Copy `result.json` to the candidate as `acceptance.json` and record its digest:
 
    ```powershell
-   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance
+   python -I -B scripts/freeze_candidate.py --candidate $env:AN_RELEASE_CANDIDATE --record-acceptance --discard-acceptance-copy $env:AN_ACCEPT_COPY
    ```
+
+   The command discards the copy after recording the passing receipt. If acceptance fails, keep `result.json` and the logs in `AN_EVIDENCE_DIR` and run the same command with only `--discard-acceptance-copy $env:AN_ACCEPT_COPY` as the action. The discard action requires a matching ownership marker and refuses a copy that fails any validation check.
 
    If a stage fails once, use `--prepare-acceptance` to copy the same frozen candidate to a new empty directory and rerun the entire acceptance suite from the beginning. Record only the `result.json` from one complete run in which all required stages passed. Do not edit `result.json` or combine stages from different runs. The gate accepts a single acceptance receipt hash for the approved bundle. If two consecutive runs fail, stop deployment of that candidate and document the failures in an issue. Keep the evidence directories from the failed runs and list them in the build record and release Evidence alongside the directory for the recorded run, if there is one. Apply the same retry, stop and evidence rules to acceptance after step 5. For that retry, run the full suite again against the same deployed bundle and keep its evidence separately from the receipt already recorded for deployment.
 
 3. Independently verify the clean integrated build and the acceptance evidence for the same bundle identity. An administrator verifies the main commit through a trusted channel and installs the gate from that commit with PowerShell 7. Supply `-TrustedMain`, `-Repository`, `-DeployRoot`, an administrator-controlled Python 3.11+ via `-Python`, and `-ApprovalFile`. The approval file maps each authorized bundle identity to an object containing the full `source_commit`, the `acceptance_sha256`, and `independent_review: true`. Add an entry only after verifying the build record, receipt and independent review together. Keep the selected and rollback approvals when rotating the installation. Install to a fresh directory under an administrator-controlled parent. To replace an existing installation, have the administrator publish the completed copy at the configured location while the gate is idle. Use a current trusted main commit when authorizing newer builds.
 
-4. The installed gate is in `C:\ProgramData\DevEnv\gates` (administrator-owned, see `gates/ENTRY_POINTS.md`); `LSS_DEPLOY_GATE_HOME` overrides it only for a test installation. Check and apply from the candidate's repository. The same protected gate authorizes both deployment and rollback. The deploy root is fixed by the administrator's installation.
+4. The installed gate is in `C:\ProgramData\DevEnv\gates` (administrator-owned, see `gates/ENTRY_POINTS.md`). Use `DEVENV_DEPLOY_GATE_HOME` to select a test installation. Check and apply from the candidate's repository. The same protected gate authorizes both deployment and rollback. The deploy root is fixed by the administrator's installation.
 
    ```powershell
    pwsh -NoProfile -File scripts/deploy_local.ps1 -Candidate $env:AN_RELEASE_CANDIDATE -CheckOnly

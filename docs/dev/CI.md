@@ -46,6 +46,39 @@ sentinel file is not the private word list: the private scan stays local. The
 existing guard's token patterns run; a separate gitleaks integration remains S3
 work, including a pinned distribution and synthetic detection checks.
 
+## Agent entry routes
+
+Use a separate worktree and branch for each unit of work.
+
+| Route | Worktree and branch | GitHub operations | Gates | If unavailable | Rollback |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code CLI | Work in the assigned worktree and `claude/...` branch. | Use the wrapper operations below. | Shared checks below. | A replacement Claude route is UNKNOWN. Delegate eligible work in the order below. | Shared rollback below. |
+| Claude Desktop (Code tab) | Runs Claude Code with the same worktrees and `claude/...` branches (used for this work on 2026-12-03). | The same wrapper operations, called from its shell. | Shared checks below. | Claude Code CLI in a terminal. | Shared rollback below. |
+| Codex CLI | Run `codex exec -C <worktree>` with the assigned `codex/...` branch checked out in that worktree. Codex cannot write the worktree's Git directory, so Claude commits its changes. | Claude publishes through the wrapper. | Shared checks below. | Claude takes the next independent unit and queues Codex review for its reset if needed. | Shared rollback below. |
+| Codex desktop app | Desktop setup is UNKNOWN. The worktree and branch rule still applies. | Direct wrapper access is UNKNOWN. | Shared checks below. | A replacement desktop route is UNKNOWN. If Codex is unavailable, Claude takes the next independent unit. | Shared rollback below. |
+
+Delegate command-checkable drafts to local AI when suitable, then use Codex for
+eligible work and Claude for its recorded roles. See the [development loop](../../.agents/skills/dev-loop/SKILL.md).
+
+Publish only through `gated-gh.cmd`. The wrapper offers `issue-create`,
+`issue-comment`, `issue-close`, `issue-edit`, `pr-comment`, `pr-create`,
+`pr-ready`, `pr-draft`, `pr-close`, `comment-delete`, `push`, `thread-list`
+(read-only), `thread-reply`, `thread-resolve`, `review-record` and `ci-rerun`.
+The installed wrapper reads `LSS_REPO_ROOT`, `LSS_GITHUB_REPOSITORY`,
+`LSS_AGENT_BRANCH` and, optionally, `LSS_PUBLISH_DENYLIST` (otherwise the
+guard's default list). Branch-bound operations require the checked-out
+`claude/...` or `codex/...` branch to match `LSS_AGENT_BRANCH`. Issue
+operations, `pr-comment` and `comment-delete` can also run from `main` without
+a branch assignment. Once #120 is installed, the same names with the `DEVENV_`
+prefix take precedence. See the [gate entry points](../../gates/ENTRY_POINTS.md).
+
+The shared checks are `public_guard` for publication, current independent
+`review-gate` records for class B/C pull requests under the current policy, and
+the required CI `result` job before integration.
+
+For code rollback, revert the squash commit. For deployment rollback, use the
+approved retained bundle through the [local deployment gate](DATA_LIFECYCLE.md#prepare-a-local-release).
+
 ## Review evidence contract
 
 Review code that handles original media and secrets, UNKNOWN versus ABSENT,
@@ -130,7 +163,7 @@ values. Runtime hook injection, ACLs, trust, real sandbox enforcement, state gua
 behavior and GitHub administrative facts remain `UNKNOWN` pending their own checks.
 
 By default the installer writes `gates-manifest.json` in `C:\ProgramData\DevEnv\gates`
-(`LSS_DEPLOY_GATE_HOME` overrides it for a test installation) with
+(`DEVENV_DEPLOY_GATE_HOME` overrides it for a test installation) with
 `schema_version: 2` and a `files` array of `path`, `source_blob` and `sha256`.
 Every listed file is checked against its installed hash and
 `origin/main:gates/<path>` when available. For each `.cmd` entry point,
