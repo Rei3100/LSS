@@ -4,7 +4,8 @@
     python scripts/strata_update.py apply --allow-minor
     python scripts/strata_update.py rollback
 
-Exit 3 defers work when a server, the GPU lease, or memory is unavailable.
+Exit 3 defers work when a server, the GPU lease, or memory is unavailable,
+or when apply --allow-minor has insufficient SSD capacity.
 Receipts, interrupted updates, and rejected release/package hashes use development state.
 """
 from __future__ import annotations
@@ -685,8 +686,10 @@ def run_admitted(ops, request, out):
     python = Path(sys.executable)
     if python.name.lower() == 'pythonw.exe':
         python = python.with_name('python.exe')
+    storage_args = ['--no-wait-storage'] if request['command'] == 'apply' and request['options']['allow_minor'] else []
     command = [str(python), str(ROOT / 'scripts' / 'gpu_run.py'), '--purpose', 'Strata update',
                '--needs', 'cpu,disk', '--owned-job', '--defer-if-busy', '--defer-marker', str(marker),
+               *storage_args,
                '--duty', str(ops.dev.study_duty()), *ops.dev.performance_args(),
                '--protect', str(ops.home), '--protect', str(ops.model.parent), '--protect', str(out),
                '--', str(python), str(Path(__file__).resolve()), '_update-worker',
@@ -697,7 +700,8 @@ def run_admitted(ops, request, out):
     if result.exists():
         return read_json(result)
     if process.returncode == DEFERRED:
-        return {'status': 'deferred', 'reason': read_json(marker)['reason'] if marker.exists() else 'admission deferred'}
+        reason = read_json(marker)['reason'] if marker.exists() else process.stderr.strip()
+        return {'status': 'deferred', 'reason': reason or 'admission deferred'}
     return {'status': 'error', 'reason': f'update worker exit {process.returncode}: {process.stderr[-500:]}'}
 
 

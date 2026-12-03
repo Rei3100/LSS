@@ -54,6 +54,7 @@
     "tests/gates/*.py",
     "scripts/storage_policy.json",
     "scripts/local_llm_models.json",
+    "scripts/idle_local_ai_jobs.json",
     "constraints.txt",
     "Cargo.toml",
     "Cargo.lock",
@@ -107,10 +108,11 @@
   "reviewed_code_paths": [
     "scripts/pc_state.py",
     "tests/test_pc_state.py",
+    "scripts/away_recorder.py",
+    "tests/test_away_recorder.py",
     "tests/test_whatsnext_checks.py",
     "scripts/dev_launch.py",
     "tests/test_dev_loop_selection.py",
-    "docs/dev/CI.md",
     "tests/test_s1_ci.py",
     "tests/test_env_check_user_layer.py",
     ".github/workflows/ci.yml",
@@ -133,6 +135,7 @@
     "tests/gates/test_guard_scale.py",
     ".gitignore",
     "tests/gates/test_public_guard.py",
+    "tests/gates/test_public_guard_planted.py",
     "lss/bgm/__init__.py",
     "lss/bgm/activity.py",
     "lss/bgm/blend.py",
@@ -397,6 +400,7 @@
     "scripts/acquire_audio_probe.py",
     "scripts/acquire_memory_reranker.py",
     "scripts/agent_usage.py",
+    "scripts/assemble_candidate.py",
     "scripts/audit_bgm_routing_stereo.py",
     "scripts/batch.py",
     "scripts/bgm_labeling.py",
@@ -429,6 +433,9 @@
     "scripts/gpu_run.py",
     "scripts/hdd_lanes.ps1",
     "scripts/hidden_run.py",
+    "scripts/idle_local_ai.py",
+    "scripts/idle_local_ai_checks.py",
+    "scripts/idle_local_ai_jobs.json",
     "scripts/infer_bgm_bandit.py",
     "scripts/infer_bgm_bandit_resumable.py",
     "scripts/infer_bgm_bandit_short.py",
@@ -585,6 +592,7 @@
     "tests/test_application_bgm_short.py",
     "tests/test_application_bgm_stereo_continuity.py",
     "tests/test_application_bgm_visual_backfill.py",
+    "tests/test_assemble_candidate.py",
     "tests/test_asset_backup_integrity.py",
     "tests/test_asset_catalog.py",
     "tests/test_asset_catalog_identity_safety.py",
@@ -784,6 +792,7 @@
     "tests/test_listening_ownership.py",
     "tests/test_listening_product.py",
     "tests/test_listening_reference_naming.py",
+    "tests/test_idle_local_ai.py",
     "tests/test_local_ai_aider_trial.py",
     "tests/test_local_ai_audio_repair.py",
     "tests/test_local_ai_bench.py",
@@ -1600,12 +1609,16 @@
       "blob_oid": "d7614a3922cd2c3124a519ee9b3890f96e6f07cb",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
+    "docs/dev/CI.md": {
+      "blob_oid": "d4aadeafde201333461fbf710046506c1b4d4066",
+      "reason": "Publication guidance based on repository documents and gate code."
+    },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
       "blob_oid": "18086ce83e86d4d919fe775e4696feeeaf23e8c1",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "82ea03b2a2a732e1e2683b73d72f9e786e5268f5",
+      "blob_oid": "8b637c30a89d1fa937b343d0d93a3681a6567357",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {
