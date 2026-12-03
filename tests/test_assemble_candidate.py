@@ -167,7 +167,7 @@ def test_nested_assembly_cannot_remove_the_enclosing_candidate(inputs, monkeypat
 
     monkeypatch.setattr(assemble, "copy_new", copy_with_nested)
     run(inputs)
-    assert len(refusals) == 1 and "another reserved output" in refusals[0]
+    assert len(refusals) == 1 and "Another assembly is running" in refusals[0]
     assert not nested.exists()
     assert sorted(path.name for path in output.iterdir()) == ["audio-next.exe", "models", "runtime"]
 

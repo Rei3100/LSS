@@ -21,6 +21,31 @@ import deploy_gated as gate
 
 
 @contextmanager
+def one_assembly(repo):
+    """Allow one assembly at a time for all checkouts of this repository.
+
+    Concurrent runs, nested outputs included, are refused instead of racing over shared directories.
+    The operating system releases the lock when the process ends, so a crash leaves nothing to clean.
+    """
+    common = Path(gate.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+    handle = open(common / "audio-next-assemble.lock", "a+b")
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError("Another assembly is running for this repository") from error
+        yield
+    finally:
+        handle.close()
+
+
+@contextmanager
 def reserve_output(output, repo, exe, worker, models, executable):
     output = Path(os.path.abspath(output))
     prefix = output
@@ -122,7 +147,7 @@ def assemble(repo, commit, exe, worker, models, output):
     models = gate.root_path(models)
     name = worker_name(worker, runtime)
     sources = {relative: gate.file_at(models, relative, shared=True) for relative in required}
-    with reserve_output(output, repo, exe, worker, models, layout["executable"]) as output:
+    with one_assembly(repo), reserve_output(output, repo, exe, worker, models, layout["executable"]) as output:
         copy_new(exe, output / layout["executable"])
         worker_target = output / runtime["directory"] / name
         for relative, path in gate.tree_files(worker, shared=True):
