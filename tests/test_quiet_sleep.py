@@ -23,10 +23,12 @@ def sample(age, *, tick=1, audio=False, display_off=True):
 
 @pytest.fixture
 def setup(tmp_path):
-    def build(*, elevated=True, fail=None, clocks=(250, 850)):
+    def build(*, elevated=True, fail=None, clocks=(250, 850), ignored=None):
         exe = tmp_path / "FanControl.exe"
         policy = quiet.Policy(exe, "quietSleep.json", "userConfig.json",
-                              graphics_clocks_mhz=clocks, idle_seconds=3)
+                              graphics_clocks_mhz=clocks, idle_seconds=3, confirm_seconds=0)
+        state = tmp_path / "Configurations" / "CACHE"
+        state.parent.mkdir(exist_ok=True)
         calls, events = [], []
         fan_quiet = (str(exe), "-c", policy.quiet_config)
         fan_normal = (str(exe), "-c", policy.normal_config)
@@ -36,6 +38,8 @@ def setup(tmp_path):
             calls.append(args)
             if args == fail:
                 raise OSError("command failed")
+            if args[0] == str(exe) and args != ignored:
+                state.write_text(json.dumps({"CurrentConfigFileName": args[2]}), encoding="utf-8")
             return "0, 82.50, 173.25\n" if args == QUERY else ""
 
         def log(event, **fields):
@@ -186,7 +190,12 @@ def test_main_reads_adjacent_policy_and_logs_to_pc_state(tmp_path, monkeypatch):
     monkeypatch.setattr(quiet.ctypes, "windll",
                         SimpleNamespace(shell32=SimpleNamespace(IsUserAnAdmin=lambda: 0)), raising=False)
     calls = []
-    monkeypatch.setattr(quiet, "run_hidden", lambda args, *, cwd: calls.append((args, cwd)))
+    def run_hidden(args, *, cwd):
+        calls.append((args, cwd))
+        (cwd / "Configurations").mkdir(parents=True, exist_ok=True)
+        (cwd / "Configurations" / "CACHE").write_text(json.dumps({"CurrentConfigFileName": args[2]}))
+
+    monkeypatch.setattr(quiet, "run_hidden", run_hidden)
 
     def monitor(controller):
         assert controller.policy.idle_seconds == 900
@@ -216,3 +225,12 @@ def test_child_uses_hidden_startup(monkeypatch):
         SW_HIDE=0, CREATE_NO_WINDOW=0x08000000, DEVNULL=-3, run=fake_run,
     ))
     assert quiet.run_hidden(QUERY) == "limits"
+
+
+def test_restore_fails_when_fancontrol_does_not_load_the_normal_config(setup):
+    run = setup()
+    run.controller.fan(run.controller.policy.quiet_config)
+    run = setup(ignored=run.fan_normal)
+    assert run.controller.restore("input") is False
+    failures = [fields for event, fields in run.events if event == "failure"]
+    assert [failure["action"] for failure in failures] == ["fancontrol"]

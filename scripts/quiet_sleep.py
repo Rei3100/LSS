@@ -43,6 +43,7 @@ from pathlib import Path
 import signal
 import subprocess
 import time
+from time import monotonic as _monotonic, sleep as _sleep
 
 if __package__:
     from . import pc_state
@@ -66,6 +67,7 @@ class Policy:
     graphics_clocks_mhz: tuple[int, int] | None = None
     idle_seconds: float = 900
     poll_seconds: float = 1
+    confirm_seconds: float = 5
 
     @classmethod
     def load(cls, path):
@@ -142,6 +144,19 @@ class QuietSleep:
     def fan(self, config):
         exe = self.policy.fancontrol_exe
         self.command((str(exe), "-c", config), cwd=exe.parent)
+        # The command's exit code alone does not show that FanControl loaded the file.
+        state = exe.parent / "Configurations" / "CACHE"
+        deadline = _monotonic() + self.policy.confirm_seconds
+        while True:
+            try:
+                current = json.loads(state.read_text(encoding="utf-8-sig")).get("CurrentConfigFileName")
+            except (OSError, ValueError, AttributeError):
+                current = None
+            if current == config:
+                return
+            if _monotonic() >= deadline:
+                raise RuntimeError(f"FanControl reports {current!r} instead of {config!r}")
+            _sleep(0.2)
 
     def gpu(self, *args):
         return self.command((self.policy.nvidia_smi, *args))
