@@ -137,9 +137,14 @@ def test_claude_usage_reports_pace_and_unknown(tmp_path):
     now = datetime(2026, 12, 2, 3, 30, tzinfo=timezone.utc)
     assert whatsnext.claude_usage(tmp_path, now)["status"] == "UNKNOWN"
     (tmp_path / "long-run.json").write_text(json.dumps({"until": (now + timedelta(hours=9)).isoformat()}), encoding="utf-8")
-    (tmp_path / "claude-usage.json").write_text(json.dumps({"recorded_at": now.isoformat(), "rate_limits": {
-        "five_hour": {"used_percentage": 11, "resets_at": (now + timedelta(hours=1)).timestamp()},
-        "seven_day": {"used_percentage": 56, "resets_at": (now + timedelta(hours=9)).timestamp()}}}), encoding="utf-8")
+    doc = {"recorded_at": now.isoformat(), "rate_limits": {
+        "five_hour": {"used_percentage": 75, "resets_at": (now + timedelta(hours=1)).timestamp()}}}
+    usage_file = tmp_path / "claude-usage.json"
+    usage_file.write_text(json.dumps(doc), encoding="utf-8")
+    found = whatsnext.claude_usage(tmp_path, now)
+    assert found["status"] == "ON_PACE" and found["windows"]["seven_day"]["status"] == "UNKNOWN"
+    doc["rate_limits"]["seven_day"] = {"used_percentage": 56, "resets_at": (now + timedelta(hours=5)).timestamp()}
+    usage_file.write_text(json.dumps(doc), encoding="utf-8")
     found = whatsnext.claude_usage(tmp_path, now)
     assert found["status"] == "MORE_WANTED" and found["long_run"] is True
     assert found["windows"]["five_hour"]["expected"] == 79.2
