@@ -1,8 +1,3 @@
-try:
-    from scripts.dev_state import dev_evidence_root
-except ModuleNotFoundError:  # Direct execution outside the checkout root.
-    from dev_state import dev_evidence_root
-
 import json
 import sys
 from pathlib import Path
@@ -12,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import strata_evidence as evidence
 
 from tests import strata_evidence_import
+from tests.conftest import historical_evidence_home
 
 
 def test_loading_historical_scripts_restores_imports(tmp_path, monkeypatch):
@@ -27,7 +23,7 @@ def test_loading_historical_scripts_restores_imports(tmp_path, monkeypatch):
         'import strata_import_probe\n',
         encoding='utf-8',
     )
-    monkeypatch.setattr(strata_evidence_import, 'dev_evidence_root', lambda: tmp_path)
+    monkeypatch.setattr(strata_evidence_import, 'historical_evidence_home', lambda: tmp_path)
     original_path = sys.path.copy()
 
     loaded = strata_evidence_import.load_strata_evidence('probe')
@@ -82,7 +78,7 @@ def test_protocol_gpu_completion_waits_for_successful_grading(tmp_path, monkeypa
 
 def test_actual_inline_catalog_failure_cannot_be_certified(tmp_path, monkeypatch):
     source, target = study(tmp_path, monkeypatch)
-    actual = dev_evidence_root(Path(__file__).resolve().parents[1]) / 'release-evidence/strata-matrix-20261029/catalog-task/invalid-quiet-completion-r2.json'
+    actual = historical_evidence_home() / 'release-evidence/strata-matrix-20261029/catalog-task/invalid-quiet-completion-r2.json'
     payload = json.loads(actual.read_text(encoding='utf-8'))
     assert payload['status'] == 'completed'
     assert payload['cpu_cap']['returncode'] == 3

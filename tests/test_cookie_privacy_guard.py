@@ -89,9 +89,12 @@ def test_listing_and_path_passing_allowed(command):
     assert _decision("PowerShell", {"command": command}) is None, command
 
 
-def test_other_reads_and_greps_allowed(tmp_path):
-    assert _decision("Read", {"file_path": str(tmp_path / "source" / 'AGENTS.md')}) is None
-    assert _decision("Grep", {"pattern": "cookie", "path": str(tmp_path / "source" / 'lss')}) is None
+def test_other_reads_and_greps_allowed(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    monkeypatch.chdir(source)
+    assert _decision("Read", {"file_path": str(source / 'AGENTS.md')}) is None
+    assert _decision("Grep", {"pattern": "cookie", "path": str(source / 'lss')}) is None
     assert _decision("Grep", {"pattern": "cookie"}) is None
     assert _decision("Glob", {"pattern": "**/*", "path": DIR}) == "deny"
 
@@ -146,7 +149,7 @@ def test_invalid_event_denies(raw):
     assert proc.returncode == 2 and proc.stderr.strip()
 
 
-def test_synthetic_files_and_codex_inputs(tmp_path, monkeypatch):
+def test_synthetic_files_and_codex_inputs(tmp_path, monkeypatch, former_state_names_only):
     public = tmp_path / "source" / "ordinary.py"
     public.parent.mkdir()
     public.write_text("# ordinary synthetic source\n", encoding="utf-8")
