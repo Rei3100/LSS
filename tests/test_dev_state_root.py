@@ -7,7 +7,7 @@ from scripts import dev_state
 
 
 @pytest.fixture(autouse=True)
-def isolate_test_state(tmp_path, monkeypatch):
+def isolate_test_state(tmp_path, monkeypatch, former_state_names_only):
     monkeypatch.syspath_prepend(str(dev_state.CHECKOUT_ROOT / "scripts"))
     state = tmp_path / "isolated-state"
     state.mkdir()
@@ -284,7 +284,9 @@ def test_evidence_home_must_be_a_directory(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["", ".", "relative-state"])
-def test_evidence_home_rejects_relative_configuration(monkeypatch, value):
+def test_evidence_home_rejects_relative_configuration(tmp_path, monkeypatch, value):
+    # From the checkout, a relative value would point into protected state, which the session guard refuses.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LSS_DEV_STATE", value)
     with pytest.raises(ValueError, match="LSS_DEV_STATE.*absolute"):
         dev_state.dev_evidence_root()

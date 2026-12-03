@@ -5,6 +5,8 @@ import hashlib
 from pathlib import Path
 import sys
 
+from tests.conftest import historical_evidence_home
+
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 spec = importlib.util.spec_from_file_location('strata_trials', SCRIPTS / 'strata_trials.py')
@@ -50,7 +52,9 @@ def test_incomplete_reply_cannot_be_reused():
     assert not trial.reusable(row, 'key')
 
 
-def test_matrix_retains_distinct_repeats_and_historical_denominators():
+def test_matrix_retains_distinct_repeats_and_historical_denominators(monkeypatch):
+    history = historical_evidence_home() / 'release-evidence/local-ai-challengers-r1/historical-requests.jsonl'
+    monkeypatch.setattr(trial, 'HISTORY', history)
     cases = trial.matrix()
     ids = [case['id'] for case in cases]
     assert len(ids) == len(set(ids))
@@ -71,6 +75,9 @@ def test_explicit_variant_wins_over_helper_module_default(tmp_path, monkeypatch)
     quiet.write_bytes(b'quiet config')
     out = tmp_path / 'out'
     out.mkdir()
+    history = tmp_path / 'historical-requests.jsonl'
+    history.write_text('', encoding='utf-8')
+    monkeypatch.setattr(trial, 'HISTORY', history)
     monkeypatch.setattr(trial, 'output_directory', lambda output: out)
     monkeypatch.setattr(trial.runtime, 'paths', lambda profile: (home, tmp_path / 'model.gguf'))
     monkeypatch.setattr(trial.runtime, 'ACTIVE_VARIANT', 'standard')
