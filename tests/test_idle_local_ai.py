@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from io import BytesIO
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import sys
 from pathlib import Path
 from textwrap import indent
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
@@ -379,9 +381,68 @@ def test_schema_worker_bounds_model_text_in_diagnostic(tmp_path, capsys):
     assert "end marker" not in diagnostic
 
 
-def test_worker_saves_bounded_raw_output_before_rejecting_it(queue, monkeypatch):
+@pytest.fixture
+def worker_model(monkeypatch):
     from scripts import local_llm, strata_process_job
 
+    monkeypatch.setattr(subject, "require_gpu_allowed", lambda: None)
+    monkeypatch.setenv("DEVENV_OWNED_PROCESS_JOB", "fake-job")
+    monkeypatch.setattr(strata_process_job, "job_members", lambda name: [os.getpid()])
+    monkeypatch.setattr(local_llm, "_lease_holder_is_ancestor", lambda: True)
+    return lambda work, checkpoint: subject.model_worker(work)
+
+
+@pytest.mark.parametrize("engine", ["strata", "llama.cpp"])
+@pytest.mark.parametrize("body", [
+    b'{"error":"structured_output_failed"}',
+    b'{"error":"structured_output_failed",\r\n"detail":"\xff' + "\u3042".encode() * 2050 + b'"}',
+    b"",
+], ids=["json", "long-multiline-with-invalid-utf8", "empty"])
+def test_worker_records_http_error_body(queue, monkeypatch, worker_model, engine, body):
+    from scripts import local_llm
+
+    requests = []
+
+    def fail_request(request, **kwargs):
+        requests.append(request)
+        raise HTTPError("http://127.0.0.1/private", 502, "Bad Gateway", {}, BytesIO(body))
+
+    if engine == "strata":
+        monkeypatch.syspath_prepend(str(subject.ROOT / "scripts"))
+        import strata_queue
+
+        def request(route, body=None, **kwargs):
+            if route == "/v1/models":
+                return {"data": [{"id": "fake-model"}]}
+            return fail_request(route)
+
+        monkeypatch.setattr(strata_queue.runtime, "request", request)
+        monkeypatch.setattr(strata_queue, "verify_owned_listener", lambda port: 1)
+        complete = strata_queue.complete
+    else:
+        monkeypatch.setattr(local_llm, "_local_open", fail_request)
+        complete = local_llm.complete
+
+    @contextmanager
+    def session(chosen):
+        yield engine, "fake-model", "http://127.0.0.1/v1", complete, {}
+
+    monkeypatch.setattr(subject, "model_session", session)
+    queue.add(job(engine=engine))
+    run = runner(queue, events=[], model=worker_model,
+                 check=lambda *_: pytest.fail("an HTTP error reached the judge"))
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    decoded = body.decode("utf-8", errors="replace")
+    assert record["error_body"] == decoded[:2000]
+    summary = decoded[:160].replace("\r\n", " ")
+    assert record["reason"] == (f"model error (HTTP 502): {summary}" if body else "model error (HTTP 502)")
+    assert not record["requeued"]
+    assert queue.jobs() == []
+    assert len(requests) == 1
+
+
+def test_worker_saves_bounded_raw_output_before_rejecting_it(queue, monkeypatch, worker_model):
     raw_output = "xy" + "あ" * subject.RAW_OUTPUT_LIMIT
     prompt_sizes = []
 
@@ -394,12 +455,8 @@ def test_worker_saves_bounded_raw_output_before_rejecting_it(queue, monkeypatch)
         yield "fake-engine@1", "fake-model@1", "unused", complete, {}
 
     monkeypatch.setattr(subject, "model_session", session)
-    monkeypatch.setattr(subject, "require_gpu_allowed", lambda: None)
-    monkeypatch.setattr(subject.devenv_vars, "get", lambda name: "fake-job")
-    monkeypatch.setattr(strata_process_job, "job_members", lambda name: [os.getpid()])
-    monkeypatch.setattr(local_llm, "_lease_holder_is_ancestor", lambda: True)
     queue.add(job())
-    run = runner(queue, events=[], model=lambda work, checkpoint: subject.model_worker(work))
+    run = runner(queue, events=[], model=worker_model)
     assert run.run_job(queue.jobs()[0]) == "FAIL"
     record, = queue.records()
     assert record["reason"] == "invalid model output (JSONDecodeError)"

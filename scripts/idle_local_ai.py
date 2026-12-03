@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
+from http.client import HTTPException
 import json
 import math
 import os
@@ -65,6 +66,8 @@ DEFERRED = 3
 AWAY_APPS_IDLE_SECONDS = 1800
 RECORD_LIMIT = 200
 RAW_OUTPUT_LIMIT = 64 * 1024
+HTTP_ERROR_BODY_LIMIT = 2000
+HTTP_ERROR_SUMMARY_LIMIT = 160
 JUDGE_TAIL_LINES = 200
 SCHEMA_TEXT_LIMIT = 160
 JSON_TYPES = {dict: "object", list: "array", str: "string", bool: "boolean",
@@ -635,6 +638,8 @@ class Runner:
             "patch": candidate.decode("utf-8", errors="surrogateescape") if candidate is not None else None,
             "judge": asdict(judge),
         }
+        if "error_body" in receipt:
+            record["error_body"] = receipt["error_body"]
         self.queue.save_record(record)
         return self._finish_record(record)
 
@@ -826,6 +831,16 @@ def model_worker(work):
             receipt["reason"] = "model timeout"
         elif isinstance(cause, HTTPError):
             receipt["reason"] = f"model error (HTTP {cause.code})"
+            body = getattr(cause, "error_body", None)
+            if body is None:
+                body = ""
+                with suppress(OSError, ValueError, HTTPException), cause:
+                    # Each UTF-8 character takes at most four bytes.
+                    body = cause.read(4 * HTTP_ERROR_BODY_LIMIT).decode("utf-8", errors="replace")
+            receipt["error_body"] = body[:HTTP_ERROR_BODY_LIMIT]
+            summary = " ".join(body[:HTTP_ERROR_SUMMARY_LIMIT].splitlines()).strip()
+            if summary:
+                receipt["reason"] += f": {summary}"
         else:
             receipt["reason"] = f"model error ({type(exc).__name__})"
         json_write(metadata, receipt)
