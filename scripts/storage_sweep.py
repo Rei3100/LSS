@@ -218,6 +218,12 @@ def retire_worktree(path, *, repo, github=False, check=False):
     def dirty():
         if not git_root_is(path):
             return kept("dirty", detail="worktree_root_mismatch")
+        # An absolute core.worktree would still name the old path after the move.
+        try:
+            if git(path, "config", "--get", "core.worktree", check=False).returncode != 1:
+                return kept("dirty", detail="core_worktree_set")
+        except errors:
+            return kept("dirty", detail="config_unavailable")
         try:
             if git(path, "status", "--porcelain", "--untracked-files=all").stdout:
                 return kept("dirty")
@@ -352,7 +358,9 @@ def retire_worktree(path, *, repo, github=False, check=False):
             tracked = git(path, "ls-files", "-z").stdout.split(b"\0")
         except errors:
             return kept("archive_path_too_long", detail="tracked_list_unavailable")
-        longest = max((len(str(archive / os.fsdecode(item))) for item in tracked if item), default=0)
+        # Windows counts UTF-16 code units; the archive's own .git file must fit too.
+        names = [os.fsdecode(item) for item in tracked if item] + [".git"]
+        longest = max(len(str(archive / name).encode("utf-16-le")) // 2 for name in names)
         if longest >= WINDOWS_MAX_PATH:
             return kept("archive_path_too_long", longest=longest)
 

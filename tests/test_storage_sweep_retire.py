@@ -31,6 +31,8 @@ def checkout(tmp_path, monkeypatch):
             pytest.fail("An ineligible worktree must stay in place")
         outputs = {"worktree": listing, "status": b"", "merge-base": b"", "ls-files": b"target/\0.cache/\0",
                    "rev-parse": os.fsencode(gitdir) + b"\n"}
+        if args[3] == "config":
+            return SimpleNamespace(stdout=b"", returncode=1)
         if args[3:5] == ["rev-parse", "--show-toplevel"]:
             return SimpleNamespace(stdout=os.fsencode(args[2]) + b"\n", returncode=0)
         output = b"" if args[3:5] == ["ls-files", "-v"] else outputs[args[3]]

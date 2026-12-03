@@ -430,16 +430,15 @@ def test_retire_checks_exact_squash_merge_head(retirement_repo, monkeypatch, res
         assert worktree.exists()
 
 
-def test_retire_reports_error_when_archive_config_names_old_path(retirement_repo):
+def test_retire_keeps_worktree_with_absolute_core_worktree(retirement_repo):
     repo, worktree = retirement_repo
-    head = commit_topic(worktree)
+    commit_topic(worktree)
     git_in(repo, "merge", "--ff-only", "topic")
     git_in(repo, "config", "extensions.worktreeConfig", "true")
     git_in(worktree, "config", "--worktree", "core.worktree", str(worktree))
     result = storage_sweep.retire_worktree(worktree, repo=repo)
-    assert result["status"] == "error", result
-    assert result["error"] == "Git cannot use the archived worktree"
-    assert result["head"] == head and Path(result["archive_path"]).is_dir()
+    assert (result["status"], result.get("detail")) == ("kept", "core_worktree_set"), result
+    assert worktree.is_dir()
 
 
 def test_retire_keeps_worktree_whose_config_points_git_elsewhere(retirement_repo, tmp_path):
@@ -467,6 +466,21 @@ def test_retire_keeps_worktree_whose_files_would_exceed_max_path(retirement_repo
     result = storage_sweep.retire_worktree(worktree, repo=repo)
     assert (result["status"], result.get("reason")) == ("kept", "archive_path_too_long"), result
     assert (worktree / name).read_text(encoding="utf-8") == "long"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")
+def test_retire_counts_utf16_units_for_max_path(retirement_repo):
+    repo, worktree = retirement_repo
+    # Each emoji is one Python character but two UTF-16 code units.
+    # The archive adds ".retired" and "-<22-character stamp>" (32 characters): its Python
+    # length stays at 255 while its UTF-16 length reaches 263.
+    name = "\U0001F3B5" * 8 +"n" * (223 - len(str(worktree)) - 1 - 8 - 4) + ".txt"
+    (worktree / name).write_text("long", encoding="utf-8")
+    git_in(worktree, "add", name)
+    git_in(worktree, "commit", "-m", "Wide name")
+    git_in(repo, "merge", "--ff-only", "topic")
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert (result["status"], result.get("reason")) == ("kept", "archive_path_too_long"), result
 
 
 @pytest.mark.parametrize("relative", ["target/output", ".state/output", "private.log"])
