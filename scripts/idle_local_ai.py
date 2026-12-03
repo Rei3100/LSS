@@ -10,16 +10,18 @@ commands and list their checkout dependencies in copy_files. The judge gets a
 temporary checkout subset as its working directory and does not use a shell.
 A copy protects checkout files from ordinary edits; it is not an OS sandbox.
 Re-add a job with a new engine or model to measure it again. The first use of
-the queue adds the bundled trials once. Only passing patches are retained.
+the queue adds the bundled trials once. Only passing patches enter the patch
+directory. The latest 200 attempts are saved in idle-local-ai-records.json
+next to the queue, including failed patches for diagnosis.
 """
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 import math
 import os
@@ -31,7 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +54,9 @@ SEEDS = Path(__file__).with_name("idle_local_ai_jobs.json")
 POLL_SECONDS = 1
 RETRY_SECONDS = 30
 DEFERRED = 3
+RECORD_LIMIT = 200
+RAW_OUTPUT_LIMIT = 64 * 1024
+JUDGE_TAIL_LINES = 200
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 
 
@@ -67,6 +72,13 @@ class LeaseBusy(Exception):
 class InputReading:
     tick: int
     seconds: float
+
+
+@dataclass
+class JudgeResult:
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
 
 
 class LastInputInfo(ctypes.Structure):
@@ -112,8 +124,8 @@ def atomic_write(path, data):
         Path(temp).unlink(missing_ok=True)
 
 
-def json_write(path, value):
-    atomic_write(path, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+def json_write(path, value, *, ensure_ascii=False):
+    atomic_write(path, (json.dumps(value, ensure_ascii=ensure_ascii, indent=2) + "\n").encode("utf-8"))
 
 
 def path_list(value):
@@ -167,6 +179,7 @@ class Queue:
     def __init__(self, state):
         self.path = state / "idle-local-ai-queue.json"
         self.patches = state / "idle-local-ai-patches"
+        self.history = state / "idle-local-ai-records.json"
 
     @contextmanager
     def locked(self):
@@ -206,6 +219,18 @@ class Queue:
         with self.locked():
             json_write(self.path, [job for job in self._initialise() if job["trial"] != trial])
 
+    def _records(self):
+        return json_read(self.history) if self.history.is_file() else []
+
+    def records(self):
+        with self.locked():
+            return self._records()
+
+    def save_record(self, record):
+        with self.locked():
+            # Escaping surrogate bytes allows even a non-UTF-8 patch to round-trip.
+            json_write(self.history, (self._records() + [record])[-RECORD_LIMIT:], ensure_ascii=True)
+
 
 def no_wait():
     raise LeaseBusy
@@ -235,20 +260,22 @@ def wait_for_job(child, checkpoint, *, timeout, clock=time.monotonic):
         return code
 
 
-def run_owned(command, work, checkpoint, *, timeout, env=None):
+def run_owned(command, work, checkpoint, *, timeout, env=None,
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, on_exit=None):
     job = OwnedProcessJob()
     try:
         with pc_state.registered_job(job.name, storage=job.storage_job == job.name):
             command, environment = dev_launch.prepare(command, env or os.environ)
             checkpoint()
-            child = job.start(command, cwd=work, env=environment, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL)
+            child = job.start(command, cwd=work, env=environment, stdout=stdout, stderr=stderr)
             try:
                 return wait_for_job(child, checkpoint, timeout=timeout)
             finally:
                 # Drain the Job before the caller releases the GPU mutex or removes the copy.
                 job.terminate()
-                child.wait(timeout=10)
+                code = child.wait(timeout=10)
+                if on_exit is not None:
+                    on_exit(code)
                 deadline = time.monotonic() + 10
                 while job.members():
                     if time.monotonic() >= deadline:
@@ -280,7 +307,7 @@ def generate(work, checkpoint):
                          ROOT, checkpoint, timeout=7200, env=env)
 
 
-def check_command(work, job, checkpoint):
+def check_command(work, job, checkpoint, result):
     copy = work / "copy"
     check = job["check"]
     if "argv" in check:
@@ -296,24 +323,37 @@ def check_command(work, job, checkpoint):
     env.update({key: str(scratch) for key in ("TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE")})
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1",
                CUDA_VISIBLE_DEVICES="-1", NVIDIA_VISIBLE_DEVICES="none")
-    try:
-        return run_owned(command, copy, checkpoint, timeout=job.get("check_seconds", 120), env=env) == 0
-    except subprocess.TimeoutExpired:
-        return False
+
+    def exited(code):
+        result.exit_code = code
+
+    # Files let the child write freely while the owner-input poll is running.
+    with tempfile.TemporaryFile(dir=work) as stdout, tempfile.TemporaryFile(dir=work) as stderr:
+        try:
+            run_owned(command, copy, checkpoint, timeout=job.get("check_seconds", 120), env=env,
+                      stdout=stdout, stderr=stderr, on_exit=exited)
+        finally:
+            stdout.seek(0)
+            stderr.seek(0)
+            result.stdout = b"".join(deque(stdout, maxlen=JUDGE_TAIL_LINES)).decode("utf-8", errors="replace")
+            result.stderr = b"".join(deque(stderr, maxlen=JUDGE_TAIL_LINES)).decode("utf-8", errors="replace")
 
 
 def report(queue, ledger):
     rows = [row for row in strata_ledger._rows(ledger)
             if row.get("source") == "idle-local-ai" and row.get("status") in ("PASS", "FAIL")]
+    recent = queue.records()
+    attempts = {record["attempt"] for record in recent}
+    rows = [row for row in rows if row.get("attempt") not in attempts] + recent
     groups = defaultdict(list)
     for row in rows:
         groups[row["kind"], row["engine"]].append(row)
     for (kind, engine), trials in sorted(groups.items()):
         passed = sum(row["status"] == "PASS" for row in trials)
-        print(f"{kind} / {engine}: {passed}/{len(trials)} passed ({passed / len(trials):.1%})")
-        for model in sorted({row["model"] for row in trials}):
-            runs = [row for row in trials if row["model"] == model]
-            print(f"  {model}: {sum(row['status'] == 'PASS' for row in runs)}/{len(runs)} passed")
+        failed = len(trials) - passed
+        latest = next((row for row in reversed(trials) if row["status"] == "FAIL"), None)
+        reason = (latest.get("reason") or "not recorded") if latest else "none"
+        print(f"{kind} / {engine}: {passed} passed, {failed} failed, latest failure: {reason}")
     untried = set(KINDS) | {job["kind"] for job in queue.jobs()}
     print("Untried kinds: " + (", ".join(sorted(untried - {row["kind"] for row in rows})) or "none"))
 
@@ -343,48 +383,101 @@ class Runner:
 
         trial = job["trial"]
         previous = next((row for row in strata_ledger._rows(self.ledger)
-                         if row.get("task") == trial and row.get("source") == "idle-local-ai"), None)
+                         if row.get("task") == trial and row.get("source") == "idle-local-ai"
+                         and not row.get("requeued")), None)
         if previous is not None:
             self.queue.finish(trial)
             return "recorded"
+        for record in reversed(self.queue.records()):
+            if record["trial"] == trial and not record["requeued"]:
+                self._finish_record(record)
+                return "recorded"
 
         try:
             self.admit()
             with tempfile.TemporaryDirectory(prefix="idle-ai-", dir=self.queue.path.parent) as temporary:
                 work = Path(temporary)
                 json_write(work / "job.json", job)
-                before = time.monotonic()
-                with self.lease.acquire(0, on_wait=no_wait, checkpoint=checkpoint):
-                    checkpoint()
-                    code = self.model(work, checkpoint)
-                if code == DEFERRED:
-                    return "deferred"
-                if code != 0:
-                    return "model setup failed"
-                receipt = json_read(work / "receipt.json")
-                checkpoint()
-                patch = work / "candidate.patch"
-                status = "FAIL"
-                # Capture the exact pre-check patch. The judge can create or edit files in the copy.
-                candidate = patch.read_bytes() if patch.is_file() else None
-                if candidate and self.check(work, job, checkpoint):
-                    status = "PASS"
-                checkpoint()
-                kept = self.queue.patches / (trial + ".patch")
-                if status == "PASS":
-                    kept.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_write(kept, candidate)
-                elif kept.parent.is_dir():
-                    kept.unlink(missing_ok=True)
-                strata_ledger.record_idle(trial, job["kind"], receipt["engine"], receipt["model"],
-                                          status, 1, round(time.monotonic() - before, 3),
-                                          receipt["tokens"], ledger=self.ledger)
-                self.queue.finish(trial)
-                return status
-        except OwnerReturned:
-            return "requeued"
+                return self._attempt(work, job, checkpoint)
         except (GPUDeferred, LeaseBusy):
             return "deferred"
+
+    def _attempt(self, work, job, checkpoint):
+        before = None
+        stage = "model"
+        judge = JudgeResult()
+        receipt = {}
+        candidate = None
+        reason = None
+        try:
+            with self.lease.acquire(0, on_wait=no_wait, checkpoint=checkpoint):
+                checkpoint()
+                before = time.monotonic()
+                try:
+                    code = self.model(work, checkpoint)
+                finally:
+                    metadata = work / "receipt.json"
+                    if metadata.is_file():
+                        receipt = json_read(metadata)
+                    # Save the patch before the judge can change the files in the copy.
+                    patch = work / "candidate.patch"
+                    if patch.is_file():
+                        candidate = patch.read_bytes()
+            if code == DEFERRED:
+                return "deferred"
+            if code != 0:
+                reason = receipt.get("reason") or f"model error (worker exit code {code})"
+            elif not candidate:
+                reason = receipt.get("reason") or "no patch produced"
+            else:
+                checkpoint()
+                stage = "judge"
+                self.check(work, job, checkpoint, judge)
+                if judge.exit_code != 0:
+                    reason = f"judge exited with code {judge.exit_code}"
+            checkpoint()
+        except OwnerReturned:
+            if before is None:
+                return "requeued"
+            reason = "owner returned"
+        except (subprocess.TimeoutExpired, TimeoutError):
+            if before is None:
+                raise
+            reason = f"{stage} timeout"
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            if before is None:
+                raise
+            reason = f"{stage} error ({type(exc).__name__})"
+
+        record = {
+            "attempt": uuid4().hex, "trial": job["trial"], "id": job["id"], "kind": job["kind"],
+            "engine": receipt.get("engine", job["engine"]), "model": receipt.get("model", job["model"]),
+            "status": "FAIL" if reason else "PASS", "reason": reason, "requeued": reason == "owner returned",
+            "seconds": round(time.monotonic() - before, 3), "tokens": receipt.get("tokens", 0),
+            "prompt_bytes": receipt.get("prompt_bytes"), "raw_output": receipt.get("raw_output"),
+            "raw_output_truncated": receipt.get("raw_output_truncated", False),
+            "patch": candidate.decode("utf-8", errors="surrogateescape") if candidate is not None else None,
+            "judge": asdict(judge),
+        }
+        self.queue.save_record(record)
+        return self._finish_record(record)
+
+    def _finish_record(self, record):
+        trial, status = record["trial"], record["status"]
+        kept = self.queue.patches / (trial + ".patch")
+        if status == "PASS":
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            patch = record["patch"].encode("utf-8", errors="surrogateescape")
+            atomic_write(kept, patch)
+        elif not record["requeued"] and kept.parent.is_dir():
+            kept.unlink(missing_ok=True)
+        strata_ledger.record_idle(trial, record["kind"], record["engine"], record["model"], status, 1,
+                                  record["seconds"], record["tokens"], ledger=self.ledger,
+                                  attempt=record["attempt"], reason=record["reason"], requeued=record["requeued"])
+        if record["requeued"]:
+            return "requeued"
+        self.queue.finish(trial)
+        return status
 
 
 def source_file(root, name):
@@ -500,29 +593,50 @@ def model_worker(work):
     if not owner_job or os.getpid() not in job_members(owner_job) or not _lease_holder_is_ancestor():
         raise RuntimeError("The trial worker must be started by the idle GPU controller")
     job = validate(json_read(work / "job.json"))
-    messages = copy_inputs(job, work, ROOT)
+    metadata = work / "receipt.json"
+    receipt = {"engine": job["engine"], "model": job["model"], "tokens": 0}
     try:
+        messages = copy_inputs(job, work, ROOT)
+        receipt["prompt_bytes"] = sum(len(message["content"].encode("utf-8")) for message in messages)
+        json_write(metadata, receipt)
         require_gpu_allowed()
         with model_session(job) as (engine, model, url, complete, extra):
-            usage = {}
-            try:
-                reply = complete(url, messages, output_schema(job["outputs"]),
-                                 max_tokens=job.get("max_tokens", 4096), extra=dict(extra))
-            except (ValueError, KeyError, TypeError, RuntimeError, URLError, TimeoutError):
-                reply = None
-            if reply is not None:
-                usage = reply.usage or {}
-                finish = ((reply.raw or {}).get("choices") or [{}])[0].get("finish_reason")
-                if finish in (None, "stop"):
-                    # A rejected reply leaves metadata only. Filesystem or Git failures
-                    # surface as runner errors so they cannot count against a model.
-                    with suppress(ValueError, KeyError, TypeError):
-                        write_candidate(work, job["outputs"], reply.text)
-            tokens = usage.get("total_tokens") or ((usage.get("prompt_tokens") or 0)
-                                                    + (usage.get("completion_tokens") or 0))
-            json_write(work / "receipt.json", {"engine": engine, "model": model, "tokens": tokens})
+            receipt.update(engine=engine, model=model)
+            json_write(metadata, receipt)
+            reply = complete(url, messages, output_schema(job["outputs"]),
+                             max_tokens=job.get("max_tokens", 4096), extra=dict(extra))
+            raw = reply.text.encode("utf-8", errors="replace")
+            usage = reply.usage or {}
+            receipt.update(
+                raw_output=raw[:RAW_OUTPUT_LIMIT].decode("utf-8", errors="ignore"),
+                raw_output_truncated=len(raw) > RAW_OUTPUT_LIMIT,
+                tokens=usage.get("total_tokens") or ((usage.get("prompt_tokens") or 0)
+                                                     + (usage.get("completion_tokens") or 0)),
+            )
+            # The unparsed response is useful even if the worker stops producing the patch.
+            json_write(metadata, receipt)
+            finish = ((reply.raw or {}).get("choices") or [{}])[0].get("finish_reason")
+            if finish not in (None, "stop"):
+                receipt["reason"] = f"model stopped before completing its output ({ascii(finish)[:80]})"
+            else:
+                try:
+                    write_candidate(work, job["outputs"], reply.text)
+                except (ValueError, KeyError, TypeError) as exc:
+                    receipt["reason"] = f"invalid model output ({type(exc).__name__})"
     except (AdmissionRefused, GPUDeferred):
         return DEFERRED
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        cause = exc.__cause__ or exc
+        if isinstance(cause, TimeoutError) or (isinstance(cause, URLError) and isinstance(cause.reason, TimeoutError)):
+            receipt["reason"] = "model timeout"
+        elif isinstance(cause, HTTPError):
+            receipt["reason"] = f"model error (HTTP {cause.code})"
+        else:
+            receipt["reason"] = f"model error ({type(exc).__name__})"
+        json_write(metadata, receipt)
+        return 2
+    if "reason" in receipt:
+        json_write(metadata, receipt)
     return 0
 
 
