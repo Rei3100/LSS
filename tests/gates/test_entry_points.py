@@ -293,6 +293,8 @@ def test_missing_publication_setting_names_both_variables(publication, capsys, m
 @pytest.mark.parametrize("name", ["REPO_ROOT", "GITHUB_REPOSITORY", "PUBLISH_DENYLIST", "PRIVATE_ROOT"])
 def test_publication_entry_points_stop_on_conflict(name, monkeypatch, tmp_path, capsys):
     values = ("test-namespace/disagree-new", "test-namespace/disagree-old")
+    # Relative values resolve against the working directory, which must not be the protected checkout.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DEVENV_" + name, values[0])
     monkeypatch.setenv("LSS_" + name, values[1])
     monkeypatch.setattr(gh.guard, "load_denylist", lambda *a: pytest.fail("read denylist"))
