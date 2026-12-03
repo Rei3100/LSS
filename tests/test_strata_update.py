@@ -4,7 +4,8 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
+from io import StringIO
 
 import pytest
 
@@ -320,6 +321,7 @@ def test_smoke_checks_strict_schema_and_exact_identifier(payload, identifier, pa
 def test_runner_defer_and_no_windows(tmp_path, monkeypatch):
     def launched(command, **kwargs):
         assert '--defer-if-busy' in command and '--owned-job' in command
+        assert '--no-wait-storage' not in command
         assert kwargs['creationflags'] == up.FLAGS and kwargs['stdin'] == up.subprocess.DEVNULL
         up.write_state(tmp_path / 'deferred.json', {'reason': 'GPU lease held'})
         return SimpleNamespace(returncode=3)
@@ -327,9 +329,84 @@ def test_runner_defer_and_no_windows(tmp_path, monkeypatch):
     monkeypatch.setattr(up.subprocess, 'run', launched)
     ops = SimpleNamespace(home=tmp_path, model=tmp_path / 'model',
                           dev=SimpleNamespace(study_duty=lambda: 0.1, performance_args=lambda: []))
-    result = up.run_admitted(ops, {}, tmp_path)
+    result = up.run_admitted(ops, {'command': 'rollback'}, tmp_path)
     assert result == {'status': 'deferred', 'reason': 'GPU lease held'}
     assert up.EXIT_CODES[result['status']] == 3
+
+
+@pytest.mark.parametrize('free_gb,floor,exit_code,status,reason', [
+    pytest.param(40, 30, 0, 'applied', None, id='capacity-available'),
+    pytest.param(34, 30, 3, 'deferred', 'free 34.00 GB - reserved 0.00 GB < floor 30 + estimate 5 GB',
+                 id='insufficient-capacity'),
+    pytest.param(40, -1, 1, 'error', 'floor_gb must be a finite nonnegative number', id='invalid-policy'),
+    pytest.param(OSError('disk query failed'), 30, 1, 'error', 'disk query failed', id='io-error'),
+])
+def test_scheduled_update_storage_admission(tmp_path, monkeypatch, capsys, free_gb, floor, exit_code, status, reason):
+    from scripts import gpu_run
+    import storage_budget
+    import storage_tiers
+
+    receipts = tmp_path / 'updates'
+    policy = {'hot_volume': tmp_path.anchor, 'local_state_root': str(tmp_path / 'state'),
+              'storage_budget': {'floor_gb': floor, 'default_job_gb': 5}}
+    monkeypatch.delenv(storage_budget.TOKEN_ENV, raising=False)
+    monkeypatch.setenv('LSS_STORAGE_POLICY_JSON', json.dumps(policy))
+    monkeypatch.setattr(gpu_run, '_check_quiet_mode', lambda args: None)
+    monkeypatch.setattr(storage_budget.time, 'sleep', lambda _: pytest.fail('storage admission waited'))
+    monkeypatch.setattr(storage_budget, 'nudge', lambda **_: pytest.fail('storage admission requested cleanup'))
+
+    def disk_free(_volume):
+        if isinstance(free_gb, OSError):
+            raise free_gb
+        return free_gb
+
+    def launch(command, **_kwargs):
+        script, argv = Path(command[1]).name, command[2:]
+        if script == 'gpu_run.py':
+            with redirect_stderr(StringIO()) as stderr:
+                code = gpu_run.main(argv)
+            return SimpleNamespace(returncode=code, stderr=stderr.getvalue())
+        assert script == 'storage_budget.py'
+        return SimpleNamespace(returncode=storage_budget.main(argv))
+
+    def run_reserved(command, reservation):
+        assert reservation.required_gb == 5
+        with monkeypatch.context() as child:
+            child.setenv(storage_budget.TOKEN_ENV, reservation.token)
+            return gpu_run.main(command[2:])
+
+    def run_worker(_args, command, _environment):
+        assert Path(command[1]).name == 'strata_update.py'
+        return up.main(command[2:])
+
+    started = []
+
+    def apply(request, _out):
+        started.append(request)
+        return {'status': 'applied'}
+
+    ops = SimpleNamespace(
+        home=tmp_path, model=tmp_path / 'model', server_running=lambda: False, memory_blocker=lambda: None,
+        dev=SimpleNamespace(select_variant=lambda _: None, study_duty=lambda: 0.1, performance_args=lambda: []),
+    )
+    monkeypatch.setattr(up, 'Ops', lambda: ops)
+    monkeypatch.setattr(up, 'RECEIPTS', receipts)
+    monkeypatch.setattr(up, 'admitted_work', apply)
+    monkeypatch.setattr(up.subprocess, 'run', launch)
+    monkeypatch.setattr(storage_tiers, 'free_gb', disk_free)
+    monkeypatch.setattr(storage_budget, 'run', run_reserved)
+    monkeypatch.setattr(gpu_run, '_run_reserved', run_worker)
+
+    assert up.main(['apply', '--allow-minor']) == exit_code
+    result = json.loads(capsys.readouterr().out)
+    receipt = up.read_json(next(receipts.glob('*-apply.json')))
+    assert result['status'] == receipt['status'] == status
+    assert result['reason'] == receipt.get('reason')
+    if reason is None:
+        assert started == [{'command': 'apply', 'options': {'allow_minor': True, 'force': False}}]
+    else:
+        assert reason in result['reason']
+        assert started == []
 
 
 @pytest.mark.parametrize('busy,reason', [(True, 'GPU lease held'), (False, 'not enough free RAM or commit headroom')])

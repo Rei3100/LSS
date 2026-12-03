@@ -3,16 +3,18 @@
     allocation_guard.py statusline   # statusLine command: records rate_limits, prints a short line
     allocation_guard.py stop         # Stop hook: blocks one stop when work should continue
 
-The owner's allocation (design 01, decision 2.1) is to use about 99% of each Claude 5-hour window without
-reaching the limit, and never to run one job and wait. A turn that ends while the window is behind that pace,
-or while nothing runs in the background, leaves the window unused until someone restarts the work. This hook
-turns that rule into a check the harness runs at every stop instead of a memory the agent may lose.
+During a long run, use about 99% of each Claude 5-hour window without reaching the limit. Also use spare
+weekly allowance near its reset when the 5-hour window has room. The hook checks both windows and can
+prompt Claude to start the next independent unit when work would otherwise pause.
 
 Usage comes from the statusLine JSON (``rate_limits.five_hour`` and ``seven_day``: ``used_percentage`` 0-100,
 ``resets_at`` Unix seconds), which Claude Code sends only to the statusLine command. The statusline mode writes
 it to ``claude-usage.json`` in the development state directory; the stop mode and ``whatsnext.py`` read it.
 
 The stop mode acts only while ``long-run.json`` in the same directory names a future ``until`` (UTC ISO 8601).
+For a run that uses spare weekly allowance, set ``until`` to the weekly reset so Claude can return to
+coordinating with minimal usage. Override the weekly defaults of 5 hours before reset and 10 percentage
+points remaining with ``DEVENV_CLAUDE_WEEKLY_RESET_HOURS`` and ``DEVENV_CLAUDE_WEEKLY_MIN_REMAINING_PERCENT``.
 It blocks at most once per stop: when Claude Code is already continuing because of this hook
 (``stop_hook_active``), the next stop is allowed, so a turn that really must end (the owner asked only a
 question, or every useful action is blocked) ends with one more stop. Any error allows the stop.
@@ -28,6 +30,8 @@ import sys
 TARGET = 99.0          # percent of a window the owner wants used by its reset
 SLACK = 10.0           # percentage points behind the straight line before the hook pushes
 WINDOWS = {'five_hour': timedelta(hours=5), 'seven_day': timedelta(days=7)}
+WEEKLY_RESET_HOURS = 5.0
+WEEKLY_MIN_REMAINING_PERCENT = 10.0
 FRESH = timedelta(minutes=15)
 JST = timezone(timedelta(hours=9))
 USAGE_FILE = 'claude-usage.json'
@@ -53,11 +57,18 @@ def window_pace(window, used, resets_at, now):
             'minutes_left': int(left.total_seconds() // 60)}
 
 
+def allocation_setting(name, default, maximum):
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if 0 < value <= maximum else default
+
+
 def pace(usage, now):
     """Per-window pace from a recorded usage document, or None when it is missing or stale.
 
-    More Claude work is wanted when the 5-hour window is behind and the weekly window is not ahead; a window
-    whose reset has passed is skipped (Claude Code drops it, and the next one starts empty)."""
+    Windows whose reset has passed are skipped. A weekly push requires a fresh 5-hour reading for headroom."""
     if not isinstance(usage, dict):
         return None
     try:
@@ -87,8 +98,16 @@ def pace(usage, now):
     short = rows.get('five_hour')
     weekly = rows.get('seven_day')
     near_limit = any(r['used'] >= TARGET - 2 for r in rows.values())
-    wanted = bool(short and short['behind'] and not (weekly and weekly['ahead'])) and not near_limit
-    return {'windows': rows, 'more_wanted': wanted, 'near_limit': near_limit}
+    short_wanted = bool(short and short['behind'] and not (weekly and weekly['ahead']))
+    weekly_wanted = False
+    if short and weekly and not near_limit:
+        reset_hours = allocation_setting('DEVENV_CLAUDE_WEEKLY_RESET_HOURS', WEEKLY_RESET_HOURS, 7 * 24)
+        min_remaining = allocation_setting('DEVENV_CLAUDE_WEEKLY_MIN_REMAINING_PERCENT',
+                                           WEEKLY_MIN_REMAINING_PERCENT, 100)
+        seconds_left = usage['rate_limits']['seven_day']['resets_at'] - now.timestamp()
+        weekly_wanted = seconds_left <= reset_hours * 3600 and 100 - weekly['used'] >= min_remaining
+    return {'windows': rows, 'more_wanted': weekly_wanted or (short_wanted and not near_limit),
+            'weekly_wanted': weekly_wanted, 'near_limit': near_limit}
 
 
 def recorded_near_limit(usage, now):
@@ -158,7 +177,9 @@ def stop_decision(event, state, now):
     running = event.get('background_tasks')
     idle = isinstance(running, list) and not running
     if found and found['more_wanted']:
-        return ('Long run: Claude is behind the allocation pace (' + describe(found['windows']) + '). '
+        reason = ('Claude has weekly allowance left near its reset' if found['weekly_wanted']
+                  else 'Claude is behind the allocation pace')
+        return ('Long run: ' + reason + ' (' + describe(found['windows']) + '). '
                 'Do not end the turn waiting on one job: start the next independent unit by dev-loop '
                 '(whatsnext.py, PROGRESS.md next steps), in parallel with what is running. '
                 'If the owner only asked a question or every useful action is blocked, stop again.')
@@ -218,10 +239,15 @@ def record_stop_event(event, state, now):
 
 def status_line(doc, now):
     found = pace(doc, now) if doc else None
-    if not found:
-        return 'usage: not reported yet'
-    return ' | '.join(f"{'5h' if r['window'] == 'five_hour' else '7d'} {r['used']:.0f}%/{r['expected']:.0f}% "
-                      f"->{r['resets_jst'][-5:]}" for r in found['windows'].values())
+    windows = found['windows'] if found else {}
+    parts = []
+    for window, label in (('five_hour', '5h'), ('seven_day', '7d')):
+        row = windows.get(window)
+        if row is None:
+            parts.append(f'{label} UNKNOWN')
+        else:
+            parts.append(f"{label} {row['used']:.0f}%/{row['expected']:.0f}% ->{row['resets_jst'][-5:]}")
+    return ' | '.join(parts)
 
 
 def main(argv=None, now=None):
