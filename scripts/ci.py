@@ -15,10 +15,11 @@ import sys
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.change_class import POLICY, diff_state, git, load_policy
+from gates import protected_env
 from gates.review_gate import verify
+from scripts.change_class import POLICY, diff_state, git, load_policy
 
-ROOT = Path(os.environ.get("LSS_CI_REPO", Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def required_jobs(kind, event):
@@ -67,18 +68,18 @@ def event_revisions(event):
     return event["before"], event["after"]
 
 
-def classify_event(event):
+def classify_event(event, root=ROOT):
     base, head = event_revisions(event)
     bootstrap = base == "0" * 40
     if bootstrap:
         # The empty tree is repository-format aware. No index mutation.
         base = subprocess.run(["git", "hash-object", "-t", "tree", "--stdin"], input=b"",
-                              check=True, capture_output=True, cwd=ROOT).stdout.decode().strip()
-        raw = git(ROOT, "show", f"{head}:{POLICY}")
+                              check=True, capture_output=True, cwd=root).stdout.decode().strip()
+        raw = git(root, "show", f"{head}:{POLICY}")
     else:
-        raw = git(ROOT, "show", f"{base}:{POLICY}")
+        raw = git(root, "show", f"{base}:{POLICY}")
     policy = load_policy(raw)
-    result = diff_state(ROOT, base, head, policy)
+    result = diff_state(root, base, head, policy)
     result.update(base_sha=base, head_sha=head, bootstrap=bootstrap)
     return result
 
@@ -171,7 +172,7 @@ class GitHub:
         raise ValueError("GraphQL pagination limit")
 
 
-def collect_review(api, number, expected):
+def collect_review(api, number, expected, root=ROOT):
     current = api.request(f"repos/{api.repo}/pulls/{number}")
     if (current["head"]["sha"] != expected["head_sha"] or
             current["base"]["sha"] != expected["base_sha"]):
@@ -195,15 +196,15 @@ def collect_review(api, number, expected):
                         "state": raw["state"], "body": raw.get("body") or "",
                         "commit_id": raw["commit_id"], "receipt": receipt})
     ancestors, changes = {}, {}
-    policy = load_policy(git(ROOT, "show", f"{expected['base_sha']}:{POLICY}"))
+    policy = load_policy(git(root, "show", f"{expected['base_sha']}:{POLICY}"))
     for receipt in [r["receipt"] for r in reviews] + records:
         revision = receipt.get("review_head_sha", "")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             continue
         try:
-            git(ROOT, "merge-base", "--is-ancestor", revision, expected["head_sha"])
+            git(root, "merge-base", "--is-ancestor", revision, expected["head_sha"])
             ancestors[revision] = True
-            changes[revision] = diff_state(ROOT, revision, expected["head_sha"], policy)["class"]
+            changes[revision] = diff_state(root, revision, expected["head_sha"], policy)["class"]
         except subprocess.CalledProcessError:
             ancestors[revision] = False
     threads = api.threads(number)
@@ -221,10 +222,12 @@ def main():
     parser.add_argument("command", choices=("classify", "pr-form", "public-metadata", "fetch-review", "result"))
     args = parser.parse_args()
     try:
+        root = Path(protected_env.get("CI_REPO", default=ROOT))
+        repository = protected_env.get("GITHUB_REPOSITORY")
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
         if args.command == "result":
             return int(not aggregate(json.loads(os.environ["CI_NEEDS"]), os.environ["GITHUB_EVENT_NAME"]))
-        expected = classify_event(event)
+        expected = classify_event(event, root)
         if args.command == "classify":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                 out.write("class=" + expected["class"] + "\n")
@@ -240,19 +243,22 @@ def main():
             reporter = Reporter([])
             reporter.text("<pr-title>", pr.get("title") or "")
             reporter.text("<pr-body>", pr.get("body") or "")
-            revisions = git(ROOT, "rev-list", expected["head_sha"] if expected["bootstrap"] else
+            revisions = git(root, "rev-list", expected["head_sha"] if expected["bootstrap"] else
                             expected["base_sha"] + ".." + expected["head_sha"]).decode().splitlines()
             for revision in revisions:
-                reporter.text("<commit-metadata>", git(ROOT, "show", "-s", "--format=%B", revision).decode())
+                reporter.text("<commit-metadata>", git(root, "show", "-s", "--format=%B", revision).decode())
             print(json.dumps({"findings": reporter.findings}))
             return int(bool(reporter.findings))
-        api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
-        data = collect_review(api, pr["number"], expected)
-        policy = json.loads(git(ROOT, "show", f"{expected['base_sha']}:.github/review-policy.json"))
+        api = GitHub(os.environ.get("GITHUB_REPOSITORY") or repository, os.environ["GH_TOKEN"])
+        data = collect_review(api, pr["number"], expected, root)
+        policy = json.loads(git(root, "show", f"{expected['base_sha']}:.github/review-policy.json"))
         # JSON is passed in memory, never uploaded or printed (PR text is untrusted).
         errors = verify(data, policy)
         print(json.dumps({"passed": not errors, "reasons": errors, "head_sha": expected["head_sha"]}))
         return int(bool(errors))
+    except protected_env.ConflictError as exc:
+        print(f"CI: {exc}", file=sys.stderr)
+        return 1
     except Exception:
         print("CI input, policy, Git or API operation failed; no input values logged", file=sys.stderr)
         return 1

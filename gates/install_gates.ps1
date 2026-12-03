@@ -12,9 +12,10 @@ param(
     [string]$Gh
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'protected_env.ps1')
+$gateHomeOverride = Get-DeployGateHomeOverride
 if (-not $PSBoundParameters.ContainsKey('Target')) {
-    $Target = $env:DEVENV_DEPLOY_GATE_HOME
-    if (-not $Target) { $Target = [Environment]::GetEnvironmentVariable('LSS_DEPLOY_GATE_HOME') }
+    $Target = $gateHomeOverride
     if (-not $Target) { $Target = 'C:\ProgramData\DevEnv\gates' }
 }
 if (-not $Target) { throw 'Set DEVENV_DEPLOY_GATE_HOME (LSS_DEPLOY_GATE_HOME) or -Target' }

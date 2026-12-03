@@ -1005,6 +1005,8 @@
     "gates/deploy_gated.py",
     "gates/deploy-gated.cmd",
     "gates/install_gates.ps1",
+    "gates/protected_env.ps1",
+    "gates/protected_env.py",
     "gates/ENTRY_POINTS.md",
     "tests/gates/test_entry_points.py",
     "scripts/machine_config.py",
