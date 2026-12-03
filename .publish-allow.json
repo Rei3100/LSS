@@ -1178,6 +1178,22 @@
     "tests/test_away_apps.py"
   ],
   "approved_paths": {
+    "tests/idle_local_ai_inputs/95e2084/scripts/dev_quiet_mode.py": {
+      "blob_oid": "62f0f5c5224ee68890455eca2d2370a4c83f7d9d",
+      "reason": "Unmodified project-owned source from 95e2084, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/95e2084/scripts/hidden_run.py": {
+      "blob_oid": "c914b8f1c701ec43f8b14ed48e5cc0ac06b46d69",
+      "reason": "Unmodified project-owned source from 95e2084, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/95e2084/scripts/process_state.py": {
+      "blob_oid": "e2242d702c81a322faab04f1e8cf0dd860bfbc3b",
+      "reason": "Unmodified project-owned source from 95e2084, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/95e2084/scripts/strata_process_job.py": {
+      "blob_oid": "c20f0bc9337c381deb5cd75e20c12e7ecd13b26a",
+      "reason": "Unmodified project-owned source from 95e2084, reviewed as a bug localisation trial input."
+    },
     "THIRD_PARTY_NOTICES.md": {
       "blob_oid": "c905d377eb8f4aa2991d74343f90b0c0272609b8",
       "reason": "Third-party attribution and licence texts reviewed against local release inputs and the inspected Windows bundle."

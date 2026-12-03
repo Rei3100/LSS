@@ -111,6 +111,38 @@
     "max_tokens": 768
   },
   {
+    "id": "find-fault",
+    "kind": "bug-localisation",
+    "engine": "llama.cpp",
+    "model": "qwen3.5-9b-q4",
+    "input": {
+      "prompt": "On Windows, I started a background command and asked for a launch receipt. The command started, but when the receipt file was briefly in use, the launcher reported a file-in-use error, marked the launch as failed, and stopped the command. Running the same command again once the file was free worked. I expected the original command to keep running and the receipt to be saved once the file was available. Find the fault in the supplied source. Write a JSON object to the requested output file with exactly the keys `file`, `function`, and `reason`. For `file`, give the exact original repository-relative path with forward slashes, starting at `scripts/` and omitting the snapshot prefix. For `function`, give the exact name of the function containing the fault. For `reason`, give a non-empty string explaining how the fault causes the observed behavior.",
+      "files": [
+        "tests/idle_local_ai_inputs/95e2084/scripts/dev_quiet_mode.py",
+        "tests/idle_local_ai_inputs/95e2084/scripts/process_state.py",
+        "tests/idle_local_ai_inputs/95e2084/scripts/hidden_run.py",
+        "tests/idle_local_ai_inputs/95e2084/scripts/strata_process_job.py"
+      ]
+    },
+    "outputs": [
+      "trial-results/find-fault.json"
+    ],
+    "check": {
+      "schema": {
+        "type": "object",
+        "required": ["file", "function", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "file": {"const": "scripts/hidden_run.py"},
+          "function": {"const": "main"},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "copy_files": [],
+    "max_tokens": 1024
+  },
+  {
     "id": "freeze-review",
     "kind": "review",
     "engine": "strata",
