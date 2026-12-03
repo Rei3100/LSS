@@ -86,7 +86,6 @@ $plan = [ordered]@{ trusted_main=$TrustedMain; repository=$Repository; target=$t
     python=$pythonPath; source='gates/'; manifest='gates-manifest.json';
     acl='Administrators and SYSTEM: FullControl; normal user: ReadAndExecute';
     normal_user_sid=$NormalUserSid; elevation_required=$true; mutates=(-not $WhatIfPreference) }
-$gitPath = 'git'
 if (-not $WhatIfPreference) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -106,11 +105,10 @@ foreach ($name in $toolPaths.Keys) {
         $tools[$name] = @{path=$path; refused=$_.Exception.Message}
     }
 }
-if (-not $WhatIfPreference -or ($Git -and $tools.git.sha256)) {
-    $gitPath = $tools.git.path
-}
+$gitPath = if ($tools.git.sha256) { $tools.git.path }
 if (-not $WhatIfPreference -or $TrustedMain) {
     if ($TrustedMain -cnotmatch '^[0-9a-f]{40}$') { throw 'Supply -TrustedMain verified out of band.' }
+    if (-not $gitPath) { throw "Git executable was refused: $($tools.git.refused)" }
     $commit = (& $gitPath --no-replace-objects -C $Repository rev-parse --verify "$TrustedMain`^{commit}")
     if ($LASTEXITCODE -ne 0 -or $commit -cne $TrustedMain) { throw 'Trusted main commit is unavailable' }
     if (-not $DeployRoot) {

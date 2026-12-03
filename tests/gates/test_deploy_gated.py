@@ -947,32 +947,51 @@ raise SystemExit(gate.main())
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows gate installer")
-def test_installer_uses_layout_from_verified_trusted_main(tmp_path):
+@pytest.mark.parametrize("refuse_git", [False, True])
+def test_installer_uses_layout_from_verified_trusted_main(tmp_path, refuse_git):
     installer = tmp_path / "install_gates.ps1"
     shutil.copyfile(ROOT / "gates/install_gates.ps1", installer)
     write_json(tmp_path / "deploy-layout.json", {"environment": {"deploy_root": "TEST_WORKTREE_ROOT"}})
+    git = tmp_path / "verified-git.ps1"
+    git.write_text("""
+$global:LASTEXITCODE = 0
+switch ($args[3]) {
+    'rev-parse' {
+        if ($args[4] -cne '--verify' -or $args[5] -cne "$TrustedMain`^{commit}") {
+            throw 'Unexpected commit verification'
+        }
+        if ($TrustedMain -eq $env:TEST_COMMIT) { $env:TEST_COMMIT } else { $global:LASTEXITCODE = 1 }
+    }
+    'cat-file' {
+        if ($args[4] -cne 'blob' -or $args[5] -cne "${TrustedMain}:gates/deploy-layout.json") {
+            throw 'Unexpected layout source'
+        }
+        '{"environment":{"deploy_root":"TEST_TRUSTED_ROOT"}}'
+    }
+    default { throw 'Unexpected Git command' }
+}
+""", encoding="utf-8")
+    gh = tmp_path / "gh.exe"
+    gh.write_bytes(b"test gh")
     driver = tmp_path / "driver.ps1"
     driver.write_text("""
-param($TrustedMain, $DeployRoot)
+param($TrustedMain, $DeployRoot, [switch]$RefuseGit)
 $ErrorActionPreference = 'Stop'
-function git {
-    $global:LASTEXITCODE = 0
-    switch ($args[3]) {
-        'rev-parse' {
-            if ($args[4] -cne '--verify' -or $args[5] -cne "$TrustedMain`^{commit}") {
-                throw 'Unexpected commit verification'
-            }
-            if ($TrustedMain -eq $env:TEST_COMMIT) { $env:TEST_COMMIT } else { $global:LASTEXITCODE = 1 }
-        }
-        'cat-file' {
-            if ($args[4] -cne 'blob' -or $args[5] -cne "${TrustedMain}:gates/deploy-layout.json") {
-                throw 'Unexpected layout source'
-            }
-            '{"environment":{"deploy_root":"TEST_TRUSTED_ROOT"}}'
-        }
-        default { throw 'Unexpected Git command' }
-    }
+$gitFile = Join-Path $PSScriptRoot 'verified-git.ps1'
+$mockToolPaths = @{'git.exe'=$gitFile; 'gh.exe'=(Join-Path $PSScriptRoot 'gh.exe')}
+function Get-Command($Name, $CommandType, $ErrorAction) {
+    if (-not $mockToolPaths.ContainsKey($Name)) { throw 'Unexpected tool lookup' }
+    $path = $mockToolPaths[$Name]
+    $mockToolPaths.Remove($Name)
+    @{Path=$path}
 }
+function Get-Acl($LiteralPath) {
+    $owner = if ($RefuseGit -and $LiteralPath -eq $gitFile) { 'S-1-5-32-545' } else { 'S-1-5-32-544' }
+    [pscustomobject]@{OwnerSid=$owner} |
+        Add-Member ScriptMethod GetOwner { @{Value=$this.OwnerSid} } -PassThru |
+        Add-Member ScriptMethod GetAccessRules { @() } -PassThru
+}
+function git { throw 'Git was invoked without its verified path' }
 & (Join-Path $PSScriptRoot 'install_gates.ps1') -TrustedMain $TrustedMain -DeployRoot $DeployRoot `
     -Repository $PSScriptRoot -Target (Join-Path $PSScriptRoot 'target') -WhatIf
 """, encoding="utf-8")
@@ -985,9 +1004,19 @@ function git {
         return subprocess.run([*command, commit, *args], env=env, capture_output=True, timeout=30,
                               creationflags=subprocess.CREATE_NO_WINDOW)
 
+    if refuse_git:
+        result = invoke(TIP, "-RefuseGit")
+        assert result.returncode != 0
+        assert b"Path requires administrator ownership" in result.stderr
+        assert not (tmp_path / "target").exists()
+        return
+
     result = invoke(TIP)
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["deploy_root"] == trusted
+    plan = json.loads(result.stdout)
+    assert plan["deploy_root"] == trusted
+    assert plan["tools"]["git"]["path"] == str(git)
+    assert plan["tools"]["gh"]["path"] == str(gh)
     result = invoke(TIP, worktree)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["deploy_root"] == worktree
