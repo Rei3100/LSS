@@ -17,6 +17,8 @@ MINIMUM = ("nvidia-smi", "-i", GPU, "-pl", "82.50")
 DEFAULT = ("nvidia-smi", "-i", GPU, "-pl", "173.25")
 RESET = ("nvidia-smi", "-i", GPU, "-rgc")
 LOCK = ("nvidia-smi", "-i", GPU, "-lgc", "250,850")
+RESTORE_GPU2 = ("nvidia-smi", "-i", GPU2, "-pl", "60")
+RESET_GPU2 = ("nvidia-smi", "-i", GPU2, "-rgc")
 
 
 def sample(age, *, tick=1, audio=False, display_off=True):
@@ -33,11 +35,11 @@ def setup(tmp_path):
         state = tmp_path / "Configurations" / "CACHE"
         state.parent.mkdir(exist_ok=True)
         run = SimpleNamespace(
-            calls=[], events=[], failures={fail}, unreadable=set(), timeouts=[],
+            calls=[], events=[], failures={fail}, timeouts=[],
             limits={GPU: ("82.50", "173.25")}, power={GPU: "173.25"}, clocks={},
             fan_quiet=(str(exe), "-c", policy.quiet_config),
             fan_normal=(str(exe), "-c", policy.normal_config), fan_cache=state,
-            state_directory=tmp_path / "pc-load",
+            state_directory=tmp_path / "state",
         )
 
         def command(args, *, cwd=None, timeout=None):
@@ -51,7 +53,6 @@ def setup(tmp_path):
                 state.write_text(json.dumps({"CurrentConfigFileName": args[2]}), encoding="utf-8")
             if args == QUERY:
                 return "\n".join(
-                    f"{uuid}, [N/A], [N/A], [N/A]" if uuid in run.unreadable else
                     f"{uuid}, {low}, {default}, {run.power[uuid]}"
                     for uuid, (low, default) in run.limits.items()
                 )
@@ -79,7 +80,7 @@ def test_enters_only_after_observed_silence_and_input_restores_immediately(setup
     run = setup()
     controller = run.controller
     assert controller.restore("startup", discover=True)
-    assert run.calls == [run.fan_normal, QUERY, DEFAULT, RESET]
+    assert run.calls == [run.fan_normal, QUERY, DEFAULT]
 
     # Input has already been idle on startup. Display state does not affect entry.
     for second in range(3):
@@ -94,7 +95,7 @@ def test_enters_only_after_observed_silence_and_input_restores_immediately(setup
     # A new tick still exits if input arrived between polls and its age looks idle.
     controller.observe(sample(3, tick=2), 5)
     assert not controller.quiet
-    assert run.calls[-4:] == [run.fan_normal, QUERY, DEFAULT, RESET]
+    assert run.calls[-3:] == [run.fan_normal, DEFAULT, RESET]
     assert [(event, details["reason"]) for event, details in run.events] == [
         ("restore", "startup"), ("enter", "silent_idle"), ("exit", "input"),
     ]
@@ -104,6 +105,7 @@ def test_enters_only_after_observed_silence_and_input_restores_immediately(setup
 def test_audio_or_unknown_restarts_silent_span_even_with_display_off(setup, audio, expected_reason):
     run = setup(clocks=None)
     controller = run.controller
+    run.clocks[GPU] = "1200,1700"
     assert controller.restore("startup", discover=True)
     for second in range(6):
         controller.observe(sample(20 + second, audio=audio), second)
@@ -119,6 +121,8 @@ def test_audio_or_unknown_restarts_silent_span_even_with_display_off(setup, audi
     assert run.calls[-2:] == [run.fan_quiet, MINIMUM]
     controller.observe(sample(33, audio=audio), 13)
     assert not controller.quiet
+    assert all("-rgc" not in args for args in run.calls)
+    assert run.clocks == {GPU: "1200,1700"}
     assert run.events[-1][1]["reason"] == expected_reason
 
 
@@ -155,7 +159,7 @@ def test_monitor_restores_on_start_and_stop(setup, monkeypatch, stop_kind):
 
     def open_signals(_, *, on_end_session, gpu):
         assert gpu is False
-        assert run.calls == [run.fan_normal, QUERY, DEFAULT, RESET]
+        assert run.calls == [run.fan_normal, QUERY, DEFAULT]
         readings = iter(sample(second) for second in range(4))
 
         def read():
@@ -167,7 +171,7 @@ def test_monitor_restores_on_start_and_stop(setup, monkeypatch, stop_kind):
                 handlers[15](15, None)
             if stop_kind == "session_end":
                 on_end_session(True)
-                assert run.calls[-4:] == [run.fan_normal, QUERY, DEFAULT, RESET]
+                assert run.calls[-3:] == [DEFAULT, RESET, run.fan_normal]
             return sample(4)
 
         return SimpleNamespace(sample=read)
@@ -175,8 +179,12 @@ def test_monitor_restores_on_start_and_stop(setup, monkeypatch, stop_kind):
     monkeypatch.setattr(quiet, "WindowsSignals", open_signals)
     failure = stop_kind in ("exception", "failed_entry")
     assert quiet.monitor(run.controller) == int(failure)
-    assert run.calls[-4:] == [run.fan_normal, QUERY, DEFAULT, RESET]
-    assert run.calls.count(QUERY) == 3
+    if stop_kind == "failed_entry":
+        assert run.calls[-2:] == [run.fan_normal, DEFAULT]
+        assert RESET not in run.calls
+    elif stop_kind != "session_end":
+        assert run.calls[-3:] == [run.fan_normal, DEFAULT, RESET]
+    assert run.calls.count(QUERY) == 2
     assert run.calls.count(run.fan_normal) == 2
     assert handlers[15] is None
     reason = {"exception": "exception", "failed_entry": "exception",
@@ -188,11 +196,13 @@ def test_monitor_restores_on_start_and_stop(setup, monkeypatch, stop_kind):
 
 
 @pytest.mark.parametrize("failed_command", [DEFAULT, QUERY])
-def test_restore_logs_failures_and_still_resets_clocks(setup, failed_command):
+def test_discovery_failure_keeps_clock_settings(setup, failed_command):
     run = setup(fail=failed_command)
+    run.clocks[GPU] = "1200,1700"
     assert not run.controller.restore("startup", discover=True)
-    assert run.calls[0] == run.fan_normal
-    assert run.calls[-1] == (RESET if failed_command == DEFAULT else ("nvidia-smi", "-rgc"))
+    assert run.calls == ([run.fan_normal, QUERY, DEFAULT] if failed_command == DEFAULT
+                         else [run.fan_normal, QUERY])
+    assert run.clocks == {GPU: "1200,1700"}
     assert run.events[-2][1]["ok"] is False
     assert run.events[-1][0] == "failure"
 
@@ -203,36 +213,52 @@ def test_gpu_query_preserves_separate_limits_for_each_device():
     }
 
 
-def test_main_reads_adjacent_policy_and_logs_to_pc_state(tmp_path, monkeypatch):
-    policy_path = tmp_path / "quiet_sleep.json"
+@pytest.mark.parametrize("elevated", [False, True])
+def test_main_uses_installed_gpu_state_and_logs_to_pc_state(tmp_path, monkeypatch, elevated):
+    installed = tmp_path / "quiet-sleep"
+    scripts = installed / "scripts"
+    scripts.mkdir(parents=True)
+    policy_path = scripts / "quiet_sleep.json"
     policy_path.write_text(json.dumps({"fancontrol_exe": "fan/FanControl.exe",
                                        "quiet_config": "quiet.json", "normal_config": "normal.json"}),
                            encoding="utf-8")
     state = tmp_path / "pc-load"
+    monkeypatch.setattr(quiet, "__file__", str(scripts / "quiet_sleep.py"))
     monkeypatch.setattr(quiet, "DEFAULT_POLICY", policy_path)
     monkeypatch.setattr(quiet.pc_state, "state_directory", lambda: state)
     monkeypatch.setattr(quiet.ctypes, "windll",
-                        SimpleNamespace(shell32=SimpleNamespace(IsUserAnAdmin=lambda: 0)), raising=False)
+                        SimpleNamespace(shell32=SimpleNamespace(IsUserAnAdmin=lambda: elevated)), raising=False)
+    restore_power = ("nvidia-smi", "-i", GPU, "-pl", "150")
+    gpu_state = installed / "state" / quiet.GPU_STATE_FILE
+    quiet.pc_state.write_state(gpu_state, {GPU: {"power_limit": "150", "locked": False}})
+    # An elevated run must ignore even a valid GPU record in the logging directory.
+    untrusted = state / quiet.GPU_STATE_FILE
+    quiet.pc_state.write_state(untrusted, {GPU: "99"})
     calls = []
-    def run_hidden(args, *, cwd):
+
+    def run_hidden(args, *, cwd=None):
         calls.append((args, cwd))
-        (cwd / "Configurations").mkdir(parents=True, exist_ok=True)
-        (cwd / "Configurations" / "CACHE").write_text(json.dumps({"CurrentConfigFileName": args[2]}))
+        if cwd is not None:
+            (cwd / "Configurations").mkdir(parents=True, exist_ok=True)
+            (cwd / "Configurations" / "CACHE").write_text(json.dumps({"CurrentConfigFileName": args[2]}))
 
     monkeypatch.setattr(quiet, "run_hidden", run_hidden)
 
     def monitor(controller):
         assert controller.policy.idle_seconds == 900
-        assert controller.gpu_state_path == state / quiet.GPU_STATE_FILE
+        assert controller.gpu_state_path == gpu_state
         return int(not controller.restore("startup", discover=True))
 
     monkeypatch.setattr(quiet, "monitor", monitor)
     assert quiet.main([]) == 0
-    exe = tmp_path / "fan" / "FanControl.exe"
-    assert calls == [((str(exe), "-c", "normal.json"), exe.parent)]
+    exe = scripts / "fan" / "FanControl.exe"
+    assert calls == ([((str(exe), "-c", "normal.json"), exe.parent)]
+                     + ([(restore_power, None)] if elevated else []))
+    assert gpu_state.exists() == (not elevated)
+    assert json.loads(untrusted.read_text()) == {GPU: "99"}
     path, = state.glob("quiet-sleep-*.jsonl")
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert [row["type"] for row in rows] == ["gpu_skipped", "restore"]
+    assert [row["type"] for row in rows] == (["restore"] if elevated else ["gpu_skipped", "restore"])
     assert all(datetime.fromisoformat(row["at"]).tzinfo for row in rows)
 
 
@@ -325,8 +351,10 @@ def test_pending_restore_can_reenter_quiet_after_silence(setup, monkeypatch, fai
     assert not controller.gpu_state_path.exists()
 
 
-@pytest.mark.parametrize("unavailable", ["unreadable", "absent"])
-def test_startup_restores_recorded_gpus_and_retries_unavailable_devices(setup, monkeypatch, unavailable):
+@pytest.mark.parametrize("failed_command", [None, RESTORE_GPU2, RESET_GPU2])
+def test_startup_restores_recorded_gpus_without_query_and_retries_failed_commands(
+    setup, monkeypatch, failed_command,
+):
     run = setup()
     first = run.controller
     run.limits[GPU2] = ("45", "65")
@@ -335,39 +363,110 @@ def test_startup_restores_recorded_gpus_and_retries_unavailable_devices(setup, m
     command = first.command
 
     def check_state_before_command(args, **kwargs):
-        if args[0] == "nvidia-smi" and "-pl" in args:
-            assert json.loads(first.gpu_state_path.read_text()) == originals
+        if args == MINIMUM:
+            assert json.loads(first.gpu_state_path.read_text()) == {
+                uuid: {"power_limit": power, "locked": False} for uuid, power in originals.items()
+            }
         return command(args, **kwargs)
 
     first.command = check_state_before_command
     first.enter()
     assert run.power == {GPU: "82.50", GPU2: "45"}
     assert run.clocks == {GPU: "250,850", GPU2: "250,850"}
+    assert json.loads(first.gpu_state_path.read_text()) == {
+        uuid: {"power_limit": power, "locked": True} for uuid, power in originals.items()
+    }
 
-    # A fresh monitor sees a different GPU enumeration order and an unavailable device.
-    run.limits = {GPU2: run.limits[GPU2], GPU: run.limits[GPU]}
-    second_limits = run.limits[GPU2]
-    if unavailable == "absent":
-        del run.limits[GPU2]
-    else:
-        run.unreadable.add(GPU2)
+    run.calls.clear()
+    run.failures.update({QUERY, failed_command})
     second = quiet.QuietSleep(first.policy, elevated=True, command=command, log=first.log,
                               state_directory=run.state_directory)
     now = 0
     monkeypatch.setattr(quiet, "_monotonic", lambda: now)
-    assert not second.restore("startup", discover=True)
-    assert run.power == {GPU: "150", GPU2: "45"}
-    assert run.clocks == {GPU2: "250,850"}
-    assert json.loads(second.gpu_state_path.read_text()) == originals
+    assert second.restore("startup", discover=True) == (failed_command is None)
+    assert run.calls == [run.fan_normal, ("nvidia-smi", "-i", GPU, "-pl", "150"), RESET,
+                         RESTORE_GPU2, RESET_GPU2]
+    if failed_command is not None:
+        assert run.power == {GPU: "150", GPU2: "45" if failed_command == RESTORE_GPU2 else "60"}
+        assert json.loads(second.gpu_state_path.read_text()) == {
+            GPU: {"power_limit": "150", "locked": False},
+            GPU2: {"power_limit": "60", "locked": failed_command == RESET_GPU2},
+        }
+        run.failures.remove(failed_command)
+        now = second.retry_at
+        assert second.observe(sample(0), now)
 
-    run.limits[GPU2] = second_limits
-    run.unreadable.clear()
-    now = second.retry_at
-    assert second.observe(sample(0), now)
+    assert QUERY not in run.calls
+    assert run.calls.count(RESET) == 1
+    assert run.calls.count(RESET_GPU2) == (2 if failed_command == RESET_GPU2 else 1)
     assert run.power == originals
     assert run.clocks == {}
     assert second.retry_at is None
     assert not second.gpu_state_path.exists()
+
+
+def test_legacy_gpu_record_migrates_without_resetting_clocks(setup):
+    run = setup(fail=RESTORE_GPU2)
+    controller = run.controller
+    run.clocks[GPU2] = "1200,1700"
+    quiet.pc_state.write_state(controller.gpu_state_path, {GPU2: "60"})
+
+    assert not controller.restore("startup", discover=True)
+    assert json.loads(controller.gpu_state_path.read_text()) == {
+        GPU2: {"power_limit": "60", "locked": False},
+    }
+    run.failures.clear()
+    assert controller.restore("retry")
+    assert run.calls == [run.fan_normal, RESTORE_GPU2] * 2
+    assert run.clocks == {GPU2: "1200,1700"}
+    assert not controller.gpu_state_path.exists()
+
+
+def test_recorded_lock_is_reset_even_after_the_clock_policy_is_cleared(setup):
+    run = setup(clocks=None)
+    controller = run.controller
+    quiet.pc_state.write_state(controller.gpu_state_path, {
+        GPU: {"power_limit": "173.25", "locked": True},
+    })
+    assert controller.restore("startup", discover=True)
+    assert run.calls == [run.fan_normal, DEFAULT, RESET]
+
+
+def test_partial_entry_resets_only_the_clock_lock_that_succeeded(setup):
+    lock_gpu2 = ("nvidia-smi", "-i", GPU2, "-lgc", "250,850")
+    run = setup(fail=lock_gpu2)
+    controller = run.controller
+    run.limits[GPU2] = ("45", "65")
+    run.power[GPU2] = "60"
+    run.clocks[GPU2] = "1200,1700"
+
+    with pytest.raises(OSError, match="command failed"):
+        controller.enter()
+    assert json.loads(controller.gpu_state_path.read_text()) == {
+        GPU: {"power_limit": "173.25", "locked": True},
+        GPU2: {"power_limit": "60", "locked": False},
+    }
+    assert controller.restore("exception")
+    assert run.calls[-4:] == [run.fan_normal, DEFAULT, RESET, RESTORE_GPU2]
+    assert run.clocks == {GPU2: "1200,1700"}
+
+
+def test_successful_clock_lock_can_be_restored_if_saving_its_flag_fails(setup, monkeypatch):
+    run = setup()
+    controller = run.controller
+    write_state = quiet.pc_state.write_state
+
+    def fail_after_lock(path, state):
+        if state[GPU]["locked"]:
+            raise OSError("cannot save clock lock")
+        write_state(path, state)
+
+    monkeypatch.setattr(quiet.pc_state, "write_state", fail_after_lock)
+    with pytest.raises(OSError, match="cannot save clock lock"):
+        controller.enter()
+    assert controller.restore("exception")
+    assert run.calls[-3:] == [run.fan_normal, DEFAULT, RESET]
+    assert run.clocks == {}
 
 
 @pytest.mark.parametrize("finish_message", [True, False])
@@ -433,12 +532,14 @@ def test_failed_session_restore_keeps_monitoring_within_deadline(setup, monkeypa
     def fail_in_session(args, *, timeout=None, **kwargs):
         nonlocal now
         if args == run.fan_normal and timeout is not None:
+            assert run.power[GPU] == "173.25"
+            assert run.clocks == {}
             attempts.append(timeout)
             if slow:
                 now += timeout
                 raise subprocess.TimeoutExpired(args, timeout)
             raise OSError("temporary failure")
-        return command(args, **kwargs)
+        return command(args, timeout=timeout, **kwargs)
 
     controller.command = fail_in_session
 
@@ -466,3 +567,5 @@ def test_failed_session_restore_keeps_monitoring_within_deadline(setup, monkeypa
     assert controller.retry_at is None
     assert not controller.gpu_state_path.exists()
     assert run.calls.count(MINIMUM) == 1
+    assert run.calls.count(RESET) == 1
+    assert all(0 < timeout <= 5 for timeout in run.timeouts)
