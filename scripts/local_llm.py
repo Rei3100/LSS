@@ -89,6 +89,15 @@ class AdmissionRefused(RuntimeError):
     """The PC does not have the RAM / commit headroom to start this model now."""
 
 
+class PhysicalRamRefused(AdmissionRefused):
+    """Physical RAM alone blocked admission."""
+
+    def __init__(self, message, need_ram, min_commit):
+        super().__init__(message)
+        self.need_ram = need_ram
+        self.min_commit = min_commit
+
+
 class ServerFailed(RuntimeError):
     """llama-server exited or did not become healthy."""
 
@@ -216,6 +225,8 @@ def admit(model: Model, *, wait: bool = False, poll: float = 15.0, log=_log, cpu
         why = (f"{model.name} needs {need_ram:.1f} GB available RAM ({model.ram_gb:g} + {RAM_MARGIN_GB:g}) and "
                f"{gpu_run.MIN_COMMIT_GB:g} GB commit headroom; now {ram:.1f} GB RAM, {commit:.1f} GB commit")
         if not wait:
+            if commit >= gpu_run.MIN_COMMIT_GB and ram < need_ram:
+                raise PhysicalRamRefused(why, need_ram, gpu_run.MIN_COMMIT_GB)
             raise AdmissionRefused(why)
         if not shown:
             log(f"waiting: {why}")
@@ -554,7 +565,12 @@ def serving(name: str, *, ctx: int | None = None, purpose: str = "development", 
         problem = availability(model)
         if problem != "ok":
             raise RegistryError(f"{name}: {model.path} is {problem}")
-        admit(model, wait=wait_memory, log=log, **({"cpu": True} if cpu else {}))
+        try:
+            admit(model, wait=wait_memory, log=log, **({"cpu": True} if cpu else {}))
+        except PhysicalRamRefused:
+            if supervised_gpu:
+                _launcher()  # The controller should reclaim RAM only for an installed runtime.
+            raise
         t0 = time.time()
         path = Path(stage_path(model.path, purpose=f"local-llm:{name}"))
         row["stage_seconds"] = round(time.time() - t0, 2)

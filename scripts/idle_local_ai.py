@@ -13,6 +13,12 @@ Re-add a job with a new engine or model to measure it again. The first use of
 the queue adds the bundled trials once. Only passing patches enter the patch
 directory. The latest 200 attempts are saved in idle-local-ai-records.json
 next to the queue, including failed patches for diagnosis.
+The console runner checks pending app restores at startup and while polling input.
+Its development state holds idle-local-ai-away-apps-policy.json, with protected
+and closable executable names or path patterns. Closable defaults to an empty list,
+and protected patterns take precedence. The I/O limit is at most 256 KiB per 60 s.
+The report includes eligible apps omitted from the closable list.
+Windows read and write I/O counters include disk and device I/O as well as network I/O.
 """
 from __future__ import annotations
 
@@ -40,7 +46,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
-from scripts import dev_launch, devenv_vars, gpu_run, pc_state, product_checks, strata_ledger
+from scripts import away_apps, dev_launch, devenv_vars, gpu_run, pc_state, product_checks, strata_ledger
 from scripts.dev_quiet_mode import GPUDeferred, require_gpu_allowed
 from scripts.gpu_lease import WindowsMutexLease
 from scripts.storage_tiers import Lock
@@ -54,6 +60,7 @@ SEEDS = Path(__file__).with_name("idle_local_ai_jobs.json")
 POLL_SECONDS = 1
 RETRY_SECONDS = 30
 DEFERRED = 3
+AWAY_APPS_IDLE_SECONDS = 1800
 RECORD_LIMIT = 200
 RAW_OUTPUT_LIMIT = 64 * 1024
 JUDGE_TAIL_LINES = 200
@@ -342,8 +349,8 @@ def check_command(work, job, checkpoint, result):
 
 
 def report(queue, ledger):
-    rows = [row for row in strata_ledger._rows(ledger)
-            if row.get("source") == "idle-local-ai" and row.get("status") in ("PASS", "FAIL")]
+    idle_rows = [row for row in strata_ledger._rows(ledger) if row.get("source") == "idle-local-ai"]
+    rows = [row for row in idle_rows if row.get("status") in ("PASS", "FAIL")]
     recent = queue.records()
     attempts = {record["attempt"] for record in recent}
     rows = [row for row in rows if row.get("attempt") not in attempts] + recent
@@ -356,13 +363,38 @@ def report(queue, ledger):
         latest = next((row for row in reversed(trials) if row["status"] == "FAIL"), None)
         reason = (latest.get("reason") or "not recorded") if latest else "none"
         print(f"{kind} / {engine}: {passed} passed, {failed} failed, latest failure: {reason}")
+        for model in sorted({row["model"] for row in trials}):
+            runs = [row for row in trials if row["model"] == model]
+            print(f"  {model}: {sum(row['status'] == 'PASS' for row in runs)}/{len(runs)} passed")
+    would_close = defaultdict(list)
+    for row in idle_rows:
+        if row.get("event") == "would_close":
+            would_close[row["app"].casefold()].append(row["working_set_bytes"])
+        elif "event" in row:
+            fields = ("at", "trial", "event", "app", "reason")
+            line = " ".join(str(row[key]) for key in fields if key in row)
+            if "attempt" in row:
+                line += f" (attempt {row['attempt']})"
+            if row["event"] == "would_close_total":
+                line += f" {row['working_set_bytes']:,} bytes total working set"
+            print(line)
+    if would_close:
+        print("Eligible unlisted apps by peak working set:")
+        for app, sizes in sorted(would_close.items(), key=lambda item: (-max(item[1]), item[0])):
+            count = len(sizes)
+            print(f"  {app}: {max(sizes):,} bytes peak, {count} {'observation' if count == 1 else 'observations'}")
     untried = set(KINDS) | {job["kind"] for job in queue.jobs()}
     print("Untried kinds: " + (", ".join(sorted(untried - {row["kind"] for row in rows})) or "none"))
 
 
+def record_event(ledger, event, **details):
+    strata_ledger.append_rows([{"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                               "source": "idle-local-ai", "event": event, **details}], ledger=ledger)
+
+
 class Runner:
     def __init__(self, queue, ledger, *, idle_seconds=300, read_input=windows_input, lease=None,
-                 model=generate, check=check_command, admit=require_gpu_allowed):
+                 model=generate, check=check_command, admit=require_gpu_allowed, apps=None):
         self.queue = queue
         self.ledger = ledger
         self.idle_seconds = idle_seconds
@@ -371,17 +403,125 @@ class Runner:
         self.model = model
         self.check = check
         self.admit = admit
+        self.apps = apps
+        self.last_input = None
+        self.restore_reason = "startup"
+        self.next_restore = 0
+
+    def restore_apps(self, reason, reading=None):
+        if self.apps is None:
+            return True
+        self.restore_reason = reason
+        self.next_restore = time.monotonic() + RETRY_SECONDS
+        try:
+            # A fresh reading also confirms that this is still the interactive console.
+            if reading is None:
+                reading = self.read_input()
+            self.last_input = reading.tick
+            owner_away = reading.seconds >= AWAY_APPS_IDLE_SECONDS and reason != "owner returned"
+            if self.apps.restore(reason, owner_away=owner_away, seconds_since_input=reading.seconds):
+                self.restore_reason = None
+                return True
+        except (OSError, ValueError) as exc:
+            self.log("restore_failed", reason=f"{reason} ({type(exc).__name__})")
+        return False
+
+    def poll_owner(self):
+        try:
+            reading = self.read_input()
+        except OSError:
+            return None
+        if self.apps is not None:
+            if self.last_input is not None and reading.tick != self.last_input:
+                self.restore_apps("owner returned", reading)
+            elif self.restore_reason is not None and time.monotonic() >= self.next_restore:
+                self.restore_apps(self.restore_reason, reading)
+        self.last_input = reading.tick
+        return reading
+
+    def log(self, event, **details):
+        # A reporting error must not interrupt closing or recovery.
+        with suppress(OSError):
+            record_event(self.ledger, event, **details)
+
+    def run_model(self, work, checkpoint, trial):
+        def log(event, **details):
+            self.log(event, trial=trial, **details)
+
+        def reclaim_checkpoint():
+            checkpoint(AWAY_APPS_IDLE_SECONDS)
+            self.admit()
+
+        def before_post():
+            try:
+                checkpoint(AWAY_APPS_IDLE_SECONDS)
+            except OwnerReturned:
+                return False
+            return True
+
+        refusal = work / "admission.json"
+        for attempt in range(2):
+            checkpoint()
+            code = self.model(work, checkpoint)
+            if code != DEFERRED:
+                return code
+            try:
+                result = json_read(refusal)
+            except OSError:
+                log("admission_deferred", reason="could not read the admission receipt")
+                return code
+            log("admission_deferred", reason=result["reason"])
+            if self.apps is None or "need_ram" not in result:
+                return code
+            # Close the owner's apps only in a long absence such as sleep, not a short break.
+            try:
+                idle = self.read_input().seconds
+            except OSError:
+                idle = 0
+            if idle < AWAY_APPS_IDLE_SECONDS:
+                log("skipped", reason="owner idle too briefly to close apps")
+                return code
+            working_set = 0
+
+            def log_reclaim(event, **details):
+                nonlocal working_set
+                if event == "would_close":
+                    working_set += details["working_set_bytes"]
+                    details["attempt"] = attempt + 1
+                log(event, **details)
+
+            try:
+                retry = self.apps.reclaim(result["need_ram"], result["min_commit"], reclaim_checkpoint, log_reclaim,
+                                          before_post=before_post, allow_close=attempt == 0)
+            except away_apps.CloseInterrupted as exc:
+                raise OwnerReturned from exc
+            except (OSError, ValueError) as exc:
+                log("skipped", reason=f"app reclaim unavailable ({type(exc).__name__})")
+                return code
+            finally:
+                log("would_close_total", working_set_bytes=working_set, attempt=attempt + 1)
+                if attempt == 0 and self.restore_reason is None:
+                    self.restore_reason = "away restore"
+                    self.next_restore = time.monotonic() + RETRY_SECONDS
+            if attempt or not retry:
+                return code
+            try:
+                refusal.unlink(missing_ok=True)
+            except OSError:
+                log("skipped", reason="could not remove the admission receipt before retry")
+                return code
+            reclaim_checkpoint()
+        return code
 
     def run_job(self, job):
-        try:
-            started = self.read_input()
-        except OSError:
+        started = self.poll_owner()
+        if started is None:
             return "unavailable"
         if started.seconds < self.idle_seconds:
             return "active"
 
-        def checkpoint():
-            keep_idle(self.read_input, started, self.idle_seconds)
+        def checkpoint(minimum=self.idle_seconds):
+            keep_idle(self.read_input, started, max(self.idle_seconds, minimum))
 
         trial = job["trial"]
         previous = next((row for row in strata_ledger._rows(self.ledger)
@@ -403,6 +543,11 @@ class Runner:
                 return self._attempt(work, job, checkpoint)
         except (GPUDeferred, LeaseBusy):
             return "deferred"
+        except OSError as exc:
+            if exc.filename is None or Path(exc.filename).name != "admission.json":
+                raise
+            self.log("admission_deferred", trial=trial, reason="could not remove the admission receipt during cleanup")
+            return "deferred"
 
     def _attempt(self, work, job, checkpoint):
         before = None
@@ -415,16 +560,18 @@ class Runner:
             with self.lease.acquire(0, on_wait=no_wait, checkpoint=checkpoint):
                 checkpoint()
                 before = time.monotonic()
+                code = None
                 try:
-                    code = self.model(work, checkpoint)
+                    code = self.run_model(work, checkpoint, job["trial"])
                 finally:
-                    metadata = work / "receipt.json"
-                    if metadata.is_file():
-                        receipt = json_read(metadata)
-                    # Save the patch before the judge can change the files in the copy.
-                    patch = work / "candidate.patch"
-                    if patch.is_file():
-                        candidate = patch.read_bytes()
+                    if code != DEFERRED:
+                        metadata = work / "receipt.json"
+                        if metadata.is_file():
+                            receipt = json_read(metadata)
+                        # Save the patch before the judge can change the files in the copy.
+                        patch = work / "candidate.patch"
+                        if patch.is_file():
+                            candidate = patch.read_bytes()
             if code == DEFERRED:
                 return "deferred"
             if code != 0:
@@ -439,9 +586,9 @@ class Runner:
                     reason = f"judge exited with code {judge.exit_code}"
             checkpoint()
         except OwnerReturned:
-            if before is None:
-                return "requeued"
             reason = "owner returned"
+        except GPUDeferred:
+            return "deferred"
         except (subprocess.TimeoutExpired, TimeoutError):
             if before is None:
                 raise
@@ -451,11 +598,18 @@ class Runner:
                 raise
             reason = f"{stage} error ({type(exc).__name__})"
 
+        seconds = round(time.monotonic() - before, 3) if before is not None else None
+        requeued = reason == "owner returned"
+        if requeued:
+            self.restore_apps(reason)
+            if before is None:
+                return "requeued"
+
         record = {
             "attempt": uuid4().hex, "trial": job["trial"], "id": job["id"], "kind": job["kind"],
             "engine": receipt.get("engine", job["engine"]), "model": receipt.get("model", job["model"]),
-            "status": "FAIL" if reason else "PASS", "reason": reason, "requeued": reason == "owner returned",
-            "seconds": round(time.monotonic() - before, 3), "tokens": receipt.get("tokens", 0),
+            "status": "FAIL" if reason else "PASS", "reason": reason, "requeued": requeued,
+            "seconds": seconds, "tokens": receipt.get("tokens", 0),
             "prompt_bytes": receipt.get("prompt_bytes"), "raw_output": receipt.get("raw_output"),
             "raw_output_truncated": receipt.get("raw_output_truncated", False),
             "patch": candidate.decode("utf-8", errors="surrogateescape") if candidate is not None else None,
@@ -499,7 +653,7 @@ def source_file(root, name):
 
 def copy_inputs(job, work, root):
     copy = work / "copy"
-    copy.mkdir()
+    copy.mkdir(exist_ok=True)  # A memory deferral can retry the same untouched trial.
     bundle = job["input"]
     inputs = bundle.get("files", [])
     copied = set(inputs) | set(job.get("copy_files", []))
@@ -563,14 +717,28 @@ def model_session(job):
     if job["engine"] == "strata":
         import strata_dev
         import strata_queue
+        from scripts.local_llm import PhysicalRamRefused
 
         devenv_vars.set_both(os.environ, "STRATA_PROFILE", job["model"])
         profile = strata_dev.active_profile()
         variant = strata_dev.select_variant(profile)
         ram_needed, commit_needed = strata_dev.admission_requirements(profile)
+        ram_needed = max(ram_needed, gpu_run.MIN_RAM_GB)
+        commit_needed = max(commit_needed, gpu_run.MIN_COMMIT_GB)
         commit, ram = gpu_run.memory_headroom()
-        if ram < max(ram_needed, gpu_run.MIN_RAM_GB) or commit < max(commit_needed, gpu_run.MIN_COMMIT_GB):
+        if commit < commit_needed:
             raise GPUDeferred("Insufficient memory for the selected Strata profile")
+        if ram < ram_needed:
+            home, model_file = strata_dev.paths(profile)
+            terminal = home / "terminal" / "current"
+            if not (terminal / "strata.py").is_file() or not (terminal / "python" / "python.exe").is_file():
+                raise GPUDeferred("The selected Strata runtime is unavailable")
+            for name, _, length in strata_dev.PROFILES[profile]["files"]:
+                path = model_file.with_name(name)
+                if not path.is_file() or path.stat().st_size != length:
+                    raise GPUDeferred("The selected Strata model files are unavailable")
+            raise PhysicalRamRefused("Insufficient memory for the selected Strata profile",
+                                     ram_needed, commit_needed)
         require_gpu_allowed()
         picked = strata_dev.PROFILES[profile]
         model = f"{picked['repo']}@{picked['revision']} ({picked['quant']}, {variant})"
@@ -588,7 +756,7 @@ def model_session(job):
 
 
 def model_worker(work):
-    from scripts.local_llm import AdmissionRefused, _lease_holder_is_ancestor
+    from scripts.local_llm import AdmissionRefused, PhysicalRamRefused, _lease_holder_is_ancestor
     from scripts.strata_process_job import job_members
 
     owner_job = devenv_vars.get("OWNED_PROCESS_JOB")
@@ -625,7 +793,12 @@ def model_worker(work):
                     write_candidate(work, job["outputs"], reply.text)
                 except (ValueError, KeyError, TypeError) as exc:
                     receipt["reason"] = f"invalid model output ({type(exc).__name__})"
-    except (AdmissionRefused, GPUDeferred):
+    except (AdmissionRefused, GPUDeferred) as exc:
+        details = {"reason": str(exc)}
+        if isinstance(exc, PhysicalRamRefused):
+            details.update(need_ram=exc.need_ram, min_commit=exc.min_commit)
+        with suppress(OSError):
+            json_write(work / "admission.json", details)
         return DEFERRED
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         cause = exc.__cause__ or exc
@@ -662,7 +835,8 @@ def main(argv=None):
     actions.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     actions.add_argument("--schema-worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--idle-seconds", type=float, default=300)
-    parser.add_argument("--once", action="store_true", help="try each currently queued job once, then exit")
+    parser.add_argument("--once", action="store_true",
+                        help="try each currently queued job once, then exit with an error if apps remain pending")
     args = parser.parse_args(argv)
     if not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0:
         parser.error("--idle-seconds must be positive and finite")
@@ -687,21 +861,36 @@ def main(argv=None):
                 parser.error("The idle runner requires Windows")
             runner = Runner(queue, ledger, idle_seconds=args.idle_seconds)
             with Lock(queue.path.with_name("idle-local-ai-runner.lock")):
-                while True:
-                    for job in queue.jobs():
-                        try:
-                            result = runner.run_job(job)
-                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                            print(f"{job['id']} {job['trial']}: trial deferred ({type(exc).__name__})",
-                                  file=sys.stderr, flush=True)
-                            continue
-                        if result in ("active", "unavailable", "requeued"):
+                try:
+                    runner.apps = away_apps.AwayApps(ledger.parent, away_apps.WindowsDesktop(), runner.log)
+                    runner.apps.policy_settings()
+                except (OSError, ValueError) as exc:
+                    runner.log("skipped", reason=f"away-app setup unavailable ({type(exc).__name__})")
+                try:
+                    while True:
+                        runner.poll_owner()
+                        for job in queue.jobs():
+                            try:
+                                result = runner.run_job(job)
+                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                                print(f"{job['id']} {job['trial']}: trial deferred ({type(exc).__name__})",
+                                      file=sys.stderr, flush=True)
+                                continue
+                            if result in ("active", "unavailable", "requeued"):
+                                break
+                            if result != "deferred":
+                                print(f"{job['id']} {job['trial']}: {result}", flush=True)
+                        if args.once:
                             break
-                        if result != "deferred":
-                            print(f"{job['id']} {job['trial']}: {result}", flush=True)
-                    if args.once:
-                        return 0
-                    time.sleep(RETRY_SECONDS)
+                        for _ in range(RETRY_SECONDS):
+                            time.sleep(POLL_SECONDS)
+                            runner.poll_owner()
+                finally:
+                    restored = runner.restore_apps("runner stopped")
+                if ((runner.apps is None or not restored)
+                        and away_apps.read_json(ledger.parent / away_apps.RESTORE_FILE, []) != []):
+                    print("idle_local_ai: app restore entries are still pending", file=sys.stderr)
+                    return 2
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"idle_local_ai: {exc}", file=sys.stderr)
         return 2
