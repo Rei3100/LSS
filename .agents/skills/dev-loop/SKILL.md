@@ -39,7 +39,7 @@ Decide once per unit, in this order, and record the decision before the job star
 
 Usage is allocated within each five-hour window, not spent in a hurry. Codex may be used up at every reset; Claude ends each window close to its limit without reaching it. A Claude subagent is used only when Codex is exhausted and Claude would clearly be left over before its reset, with a lighter model and a bounded task, and never while Codex is working on the same unit. Record the reason when one is used.
 
-The brief states purpose, inputs, write scope, output and stop condition, and quotes the owner document's principles that bear on the job rather than restating them from memory. Reading jobs run with `-s read-only`. Codex cannot run this checkout's git; Claude runs tests, reviews and commits. PowerShell 7:
+The brief states purpose, inputs, write scope, output and stop condition, and quotes the owner document's principles that bear on the job rather than restating them from memory. Every job, reading jobs included, starts without `-s`, `--sandbox` or `-c sandbox_mode=...`, so Codex keeps the named `lss` permission profile and its deny-read entries; `-s read-only` would drop them. A reading job's brief forbids edits, and Claude checks `git status` in its worktree afterwards. Codex cannot run this checkout's git; Claude runs tests, reviews and commits. PowerShell 7:
 
 ```powershell
 $root = python scripts/devenv_vars.py PRIVATE_ROOT
