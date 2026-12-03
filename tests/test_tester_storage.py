@@ -38,7 +38,8 @@ def sweep_rows(root, *, apply=False):
 
 @pytest.mark.parametrize(("apply", "headless"), [(False, False), (True, False), (True, True)])
 def test_sweep_cli_records_rows_and_summary(tmp_path, monkeypatch, capsys, apply, headless):
-    monkeypatch.setenv("LSS_DEV_STATE", str(tmp_path))
+    monkeypatch.setenv("DEVENV_DEV_STATE", str(tmp_path))
+    monkeypatch.delenv("LSS_DEV_STATE", raising=False)
     status = "error" if apply else "would_delete"
     rows = [{"path": "first", "status": "kept"}, {"path": "second", "status": status}]
 
@@ -64,7 +65,8 @@ def test_sweep_cli_records_rows_and_summary(tmp_path, monkeypatch, capsys, apply
 
 
 def test_sweep_cli_records_exception_after_inventory_row(tmp_path, monkeypatch):
-    monkeypatch.setenv("LSS_DEV_STATE", str(tmp_path))
+    monkeypatch.setenv("DEVENV_DEV_STATE", str(tmp_path))
+    monkeypatch.delenv("LSS_DEV_STATE", raising=False)
 
     def inventory(*, apply):
         yield {"path": "first", "status": "kept"}
@@ -81,7 +83,8 @@ def test_sweep_cli_records_exception_after_inventory_row(tmp_path, monkeypatch):
 
 
 def test_sweep_cli_retains_newest_30_run_records_only(tmp_path, monkeypatch):
-    monkeypatch.setenv("LSS_DEV_STATE", str(tmp_path))
+    monkeypatch.setenv("DEVENV_DEV_STATE", str(tmp_path))
+    monkeypatch.delenv("LSS_DEV_STATE", raising=False)
     monkeypatch.setattr(storage_sweep, "inventory", lambda **kwargs: iter(()))
     directory = tmp_path / storage_sweep.RUN_RECORD_DIR
     directory.mkdir()
