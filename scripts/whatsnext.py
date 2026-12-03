@@ -3,36 +3,50 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from fnmatch import fnmatch
+import glob
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
+from queue import Empty, Queue, SimpleQueue
 import re
 import shutil
+import stat
 import subprocess
 import sys
+from threading import Thread
+import time
 
 try:
     from . import devenv_vars, pc_state, process_state
-    from .env_check import check, ROOT
-    from .storage_sweep import inventory, real_directory, space
+    from .env_check import check, gate_home, ROOT
+    from .machine_config import load_config
+    from .storage_sweep import inventory, linked, real_directory, space
 except ImportError:
-    import sys
     # Run as a script (also under -I, which leaves the script folder off sys.path).
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    script_dir = Path(__file__).resolve().parent
+    sys.path[:0] = [str(script_dir), str(script_dir.parent)]
     import devenv_vars
     import pc_state
     import process_state
-    from env_check import check, ROOT
-    from storage_sweep import inventory, real_directory, space
+    from env_check import check, gate_home, ROOT
+    from machine_config import load_config
+    from storage_sweep import inventory, linked, real_directory, space
+
+from gates import deploy_gated
 
 
 DRAFT_KINDS = ("code", "test", "harness")
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+LOOKUP_TIMEOUT = 0.8
 
 
 def command(root, args):
     try:
-        proc = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15,
+                              creationflags=NO_WINDOW, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
         return proc.stdout if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -78,6 +92,92 @@ def gpu_state(root):
         return {"status": "UNKNOWN"}
 
 
+def _invalid(reason):
+    return {"status": "INVALID", "reason": reason}
+
+
+def _lookup(read, failure_reason, invalid=_invalid):
+    """Bound each optional read without waiting for a blocked filesystem call on exit."""
+    result = Queue()
+
+    def run():
+        try:
+            result.put(read())
+        except Exception:  # An optional observation must not stop snapshot or expose a private path.
+            result.put(invalid(failure_reason))
+
+    try:
+        Thread(target=run, daemon=True).start()
+        return result.get(timeout=LOOKUP_TIMEOUT)
+    except Empty:
+        return invalid("Lookup timed out")
+    except RuntimeError:
+        return invalid("Could not start lookup")
+
+
+def _deployment_selection(env):
+    home = gate_home(env)
+    if home is None:
+        if env.get("LSS_DEPLOY_GATE_HOME"):
+            return _invalid("Gate directory must be an absolute path"), None
+        return {"status": "UNKNOWN", "reason": "Gate directory is not configured"}, None
+    try:
+        home = deploy_gated.root_path(home)
+        manifest = deploy_gated.load(deploy_gated.file_at(home, "gates-manifest.json"))
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Installed gate manifest not found"}, None
+    if manifest["schema_version"] != 2 or not Path(manifest["deploy_root"]).is_absolute():
+        return _invalid("Invalid installed gate manifest"), None
+    try:
+        root = deploy_gated.root_path(manifest["deploy_root"])
+        pointer = deploy_gated.file_at(root, "current.txt")
+        # The gate writes a single bundle ID. Limit the read in case the file is malformed.
+        with pointer.open(encoding="utf-8-sig") as stream:
+            identity = stream.read(4097)
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Deployment selection record not found"}, None
+    if len(identity) > 4096:
+        return _invalid("Deployment selection record is too large"), None
+    identity = identity.strip()
+    if not identity:
+        return {"status": "ABSENT", "reason": "Deployment selection record is empty"}, None
+    if not re.fullmatch(r"[0-9a-f]{64}", identity):
+        return _invalid("Invalid selected bundle ID"), None
+    return {"status": "PRESENT", "reason": "Deployment selection recorded", "bundle_id": identity}, (
+        home, root, identity)
+
+
+def _product_usage(selection, installed):
+    if installed is None:
+        if selection["status"] == "INVALID":
+            return _invalid("Could not determine the selected executable")
+        return {"status": "UNKNOWN", "reason": "No selected release identified"}
+    home, root, identity = installed
+    try:
+        layout = deploy_gated.load_layout(deploy_gated.file_at(home, "deploy-layout.json"))
+        release = deploy_gated.release_directory(root, identity)
+        executable = deploy_gated.file_at(release, layout["executable"])
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Installed layout or selected executable not found"}
+    if executable in deploy_gated.running_executables():
+        return {"status": "PRESENT", "reason": "Selected executable is running"}
+    return {"status": "ABSENT", "reason": "Selected executable not found in process listing"}
+
+
+def _evidence_resolution(env):
+    value = env.get("AN_EVIDENCE_DIR")
+    if not value:
+        return {"status": "UNKNOWN", "reason": "AN_EVIDENCE_DIR is not set"}
+    try:
+        with os.scandir(value) as entries:
+            first = next(entries, None)
+    except FileNotFoundError:
+        return {"status": "UNKNOWN", "reason": "Configured Evidence directory not found"}
+    if first is None:
+        return {"status": "ABSENT", "reason": "Configured Evidence directory is readable and empty"}
+    return {"status": "PRESENT", "reason": "Configured Evidence directory is readable and contains entries"}
+
+
 def snapshot(root=ROOT, environ=None, github=False):
     env = os.environ if environ is None else environ
     private_root = devenv_vars.get("PRIVATE_ROOT", env)
@@ -92,13 +192,19 @@ def snapshot(root=ROOT, environ=None, github=False):
             worktrees.append({"path": rows["worktree"], "head": rows.get("HEAD"),
                               "branch": rows.get("branch"),
                               "dirty": other != "" if other is not None else "UNKNOWN"})
+    selection, installed = _lookup(lambda: _deployment_selection(env),
+                                  "Deployment selection could not be read or is malformed",
+                                  lambda reason: (_invalid(reason), None))
     result = {"checkout": {"head": (command(root, ["git", "rev-parse", "HEAD"]) or "").strip() or None,
                            "branch": (command(root, ["git", "branch", "--show-current"]) or "").strip() or None,
                            "dirty": status != "" if status is not None else "UNKNOWN"},
               "worktrees": worktrees, "resume": resume(private_root),
               "gpu": gpu_state(root), "environment": check(root, env),
-              "github": {"status": "DISABLED"}, "deployed_version": "UNKNOWN",
-              "product_usage": "UNKNOWN", "evidence_resolution": "UNKNOWN",
+              "github": {"status": "DISABLED"}, "deployed_version": selection,
+              "product_usage": _lookup(lambda: _product_usage(selection, installed),
+                                       "Selected executable or process listing could not be read"),
+              "evidence_resolution": _lookup(lambda: _evidence_resolution(env),
+                                             "Could not read the configured Evidence directory"),
               "disk_free_bytes": shutil.disk_usage(root).free}
     if github:
         result["github"] = {"status": "UNKNOWN"}
@@ -327,10 +433,331 @@ def guarded(check):
         return {"status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"[:200]}
 
 
+STORAGE_POLICY = Path(__file__).resolve().with_name("storage_policy.json")
+TIME_LIMIT_REASON = "time limit exceeded"
+
+
+def tree_size(path, deadline, clock=time.monotonic):
+    """Bytes below ``path`` without following links or junctions; None when ``deadline`` passes first."""
+    if clock() >= deadline:
+        return None
+    info = path.lstat()
+    if linked(info):
+        return 0
+    if not stat.S_ISDIR(info.st_mode):
+        return info.st_size if clock() < deadline else None
+    total, pending = 0, [path]
+    while pending:
+        if clock() >= deadline:
+            return None
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if clock() >= deadline:
+                    return None
+                child = entry.stat(follow_symlinks=False)
+                if linked(child):
+                    continue
+                if stat.S_ISDIR(child.st_mode):
+                    pending.append(entry.path)
+                else:
+                    total += child.st_size
+    return total if clock() < deadline else None
+
+
+def _sized(path, deadline, clock):
+    try:
+        size = tree_size(path, deadline, clock)
+    except OSError as exc:
+        return {"path": str(path), "bytes": "UNKNOWN", "reason": type(exc).__name__}
+    if size is None:
+        return {"path": str(path), "bytes": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+    return {"path": str(path), "bytes": size}
+
+
+def free_space(floors, usage=shutil.disk_usage):
+    """Free bytes per configured drive and a warning for each drive below its floor (GB)."""
+    volumes, warnings = {}, []
+    for drive, floor in sorted(floors.items()):
+        if floor is None:
+            continue
+        if not re.fullmatch(r"[A-Za-z]", drive) or type(floor) not in (int, float) or not 0 <= floor < math.inf:
+            raise ValueError(f"free_floor_gb needs drive letters and finite nonnegative numbers: {drive!r}")
+        try:
+            free = usage(f"{drive}:/").free
+        except OSError:
+            free = None
+        volumes[drive] = {"free_bytes": "UNKNOWN" if free is None else free, "free_floor_gb": floor}
+        if free is not None and free < floor * 10**9:
+            warnings.append(f"{drive}: free space {free / 10**9:.1f} GB is below {floor} GB")
+    return volumes, warnings
+
+
+def place_path(place, env):
+    """Absolute path of a place and None, or None and the reason it cannot be resolved."""
+    relative = Path(place["path"])
+    if relative.is_absolute():
+        return relative, None
+    if relative.anchor or ".." in relative.parts:
+        raise ValueError(f"A place must stay under its root: {relative}")
+    variable = place.get("path_env")
+    if variable and env.get(variable):
+        path = Path(env[variable])
+        if not path.is_absolute():
+            return None, f"{variable} is not set to an absolute path"
+        return path, None
+    name = place.get("root_env")
+    if not name:
+        return None, "a relative place needs root_env"
+    root = devenv_vars.get(name, env)
+    if not root or not Path(root).is_absolute():
+        return None, f"{devenv_vars.label(name)} is not set to an absolute path"
+    return Path(root) / relative, None
+
+
+def _git(root, args, deadline, clock, stdin=None):
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise TimeoutError(TIME_LIMIT_REASON)
+    try:
+        proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=remaining,
+                              input=stdin, creationflags=NO_WINDOW,
+                              env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"})
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(TIME_LIMIT_REASON) from None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _merge_bases(git, base, heads):
+    """Find each tip's unique merge base in a single child-before-parent walk."""
+    bits = {head: 1 << index for index, head in enumerate(sorted(heads), 1)}
+    reachable = dict(bits)
+    reachable[base] = reachable.get(base, 0) | 1
+    covered, best = {}, {}
+    revisions = git(["rev-list", "--topo-order", "--parents", "--stdin"], b"\n".join(reachable) + b"\n")
+    for line in revisions.splitlines():
+        commit, *parents = line.split()
+        tips = reachable.pop(commit, 0)
+        seen = covered.pop(commit, 0)
+        if tips & 1:
+            # Bit 0 marks base history. Skip common ancestors of a better merge base.
+            common = tips & ~1
+            new = common & ~seen
+            while new:
+                bit = new & -new
+                best[bit] = None if bit in best else commit
+                new ^= bit
+            seen = common
+        for parent in parents:
+            reachable[parent] = reachable.get(parent, 0) | tips
+            covered[parent] = covered.get(parent, 0) | seen
+    return {head: best.get(bit) for head, bit in bits.items()}
+
+
+def _raw_diffs(git, revisions):
+    """Read exact changes together, including paths, modes and both full object IDs."""
+    raw = git(["diff-tree", "--stdin", "--always", "--root", "--raw", "--no-abbrev", "-r", "-z",
+               "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"],
+              b"\n".join(revisions) + b"\n")
+    fields = iter(raw.rstrip(b"\0").split(b"\0"))
+    diffs = {}
+    for field in fields:
+        if field.startswith(b":"):
+            changes.append((field, next(fields)))
+        elif field:
+            changes = diffs[field] = []
+    return {commit: tuple(changes) for commit, changes in diffs.items()}
+
+
+def merged_worktrees(repo, base, deadline, clock=time.monotonic, search=300):
+    """Registered worktrees (not the primary one, not ``repo``) whose branch is already in ``base``.
+
+    ``merged`` is "ancestor" when the branch head is in ``base`` or "squash" when one of its
+    last ``search`` commits has the same exact file changes as the whole branch. Reserve time for measuring
+    sizes and report how many worktrees the squash checks could not finish."""
+    base_id = _git(repo, ["rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], deadline, clock)
+    if base_id is None:
+        raise ValueError(f"could not resolve base ref {base}")
+    base_id = base_id.strip()
+    listing = _git(repo, ["worktree", "list", "--porcelain", "-z"], deadline, clock)
+    if listing is None:
+        raise ValueError("git could not list worktrees")
+    base_names = {base, base.split("/", 1)[-1]}
+    current = Path(repo).resolve()
+    candidates, worktrees = [], []
+    for block in listing.rstrip(b"\0").split(b"\0\0")[1:]:
+        rows = dict(field.partition(b" ")[::2] for field in block.split(b"\0"))
+        branch = rows.get(b"branch")
+        if not branch or b"prunable" in rows:
+            continue
+        path = Path(os.fsdecode(rows[b"worktree"]))
+        name = os.fsdecode(branch.removeprefix(b"refs/heads/"))
+        if name in base_names or path == current:
+            continue
+        worktrees.append((path, name, rows[b"HEAD"]))
+
+    unchecked = len(worktrees)
+    now = clock()
+    classify_until = deadline - min(1.0, (deadline - now) / 2)
+
+    def classify_git(args, stdin=None):
+        result = _git(repo, args, classify_until, clock, stdin)
+        if result is None:
+            raise ValueError("git could not compare squash patches")
+        return result
+
+    if worktrees:
+        try:
+            bases = _merge_bases(classify_git, base_id, {head for _, _, head in worktrees})
+            open_heads = {head for head, common in bases.items() if common is not None and common != head}
+            for path, name, head in worktrees:
+                if bases[head] == head:
+                    candidates.append((path, name, "ancestor"))
+                    unchecked -= 1
+            if open_heads:
+                history = classify_git(["rev-list", f"--max-count={search}", "--parents", base_id.decode("ascii")])
+                # Match single-parent and root commits, as in git log -p's default merge diff mode.
+                landed = [row for row in history.splitlines() if len(row.split()) <= 2]
+                revisions = landed + [head + b" " + bases[head] for head in sorted(open_heads)]
+                diffs = _raw_diffs(classify_git, revisions)
+                history_diffs = (diffs[row.split()[0]] for row in landed)
+                landed_diffs = {diff for diff in history_diffs if diff}
+                for path, name, head in worktrees:
+                    if head in open_heads:
+                        if diffs[head] in landed_diffs:
+                            candidates.append((path, name, "squash"))
+                        unchecked -= 1
+        except (OSError, ValueError):
+            pass
+    found = [{**_sized(path, deadline, clock), "branch": name, "merged": state}
+             for path, name, state in sorted(candidates, key=lambda row: str(row[0]))]
+    return found, unchecked
+
+
+def _entry_sizes(children, deadline, clock):
+    paths = set()
+    for path in children:
+        if clock() >= deadline:
+            return {"status": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+        paths.add(path)
+    if clock() >= deadline:
+        return {"status": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+    return {"status": "PRESENT", "entries": [_sized(path, deadline, clock) for path in sorted(paths)]}
+
+
+def _scratch_matches(parent, parts, deadline, clock, directories_only):
+    """Expand an absolute glob without hiding errors from unreadable directories."""
+    if clock() >= deadline:
+        raise TimeoutError(TIME_LIMIT_REASON)
+    try:
+        if not parts:
+            info = parent.stat() if directories_only else parent.lstat()
+            if not directories_only or stat.S_ISDIR(info.st_mode):
+                yield parent
+            return
+        pattern, *rest = parts
+        if not glob.has_magic(pattern):
+            yield from _scratch_matches(parent / pattern, rest, deadline, clock, directories_only)
+            return
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if clock() >= deadline:
+                    raise TimeoutError(TIME_LIMIT_REASON)
+                if (pattern.startswith(".") or not entry.name.startswith(".")) and fnmatch(entry.name, pattern):
+                    yield from _scratch_matches(Path(entry.path), rest, deadline, clock, directories_only)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+
+
+def leftover_place(name, place, env, repo, scratch_globs, deadline, clock):
+    kind = place.get("kind") if isinstance(place, dict) else None
+    row = {"name": name, "kind": kind}
+    if kind == "merged_worktrees":
+        entries, unchecked = merged_worktrees(repo, place.get("base_ref", "origin/main"), deadline, clock)
+        return {**row, "status": "PRESENT", "entries": entries, "unchecked_worktrees": unchecked}
+    if kind == "scratch_runs":
+        if not scratch_globs:
+            return {**row, "status": "UNKNOWN", "reason": "scratch_runs.globs is not configured"}
+        patterns = [Path(pattern) for pattern in scratch_globs]
+        if not all(pattern.is_absolute() for pattern in patterns):
+            raise ValueError("scratch_runs.globs requires absolute patterns")
+        separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+        paths = (path for raw, pattern in zip(scratch_globs, patterns)
+                 for path in _scratch_matches(Path(pattern.anchor), pattern.parts[1:], deadline, clock,
+                                              raw.endswith(separators)))
+        return {**row, **_entry_sizes(paths, deadline, clock)}
+    if kind not in ("size", "entries") or not isinstance(place.get("path"), str):
+        raise ValueError(f"place {name} needs kind size with a path, entries with a path, scratch_runs or merged_worktrees")
+    path, reason = place_path(place, env)
+    if path is None:
+        return {**row, "status": "UNKNOWN", "reason": reason}
+    row["path"] = str(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {**row, "status": "ABSENT"}
+    if kind == "size":
+        if linked(info):
+            return {**row, "status": "LINK", "bytes": "UNKNOWN"}
+        return {**row, "status": "PRESENT", **_sized(path, deadline, clock)}
+    if linked(info) or not stat.S_ISDIR(info.st_mode):
+        return {**row, "status": "UNKNOWN", "reason": "expected a directory without links"}
+    pattern = place.get("pattern")
+    # Path.iterdir() on Python 3.11 reads all names before yielding the first one.
+    with os.scandir(path) as entries:
+        children = (Path(entry.path) for entry in entries if pattern is None or re.fullmatch(pattern, entry.name))
+        return {**row, **_entry_sizes(children, deadline, clock)}
+
+
+def _time_limit(value):
+    if type(value) not in (int, float) or not 0 <= value < math.inf:
+        raise ValueError("storage time limits must be finite nonnegative numbers")
+    return value
+
+
+def _bounded_place(name, place, env, repo, scratch_globs, deadline, wait, clock):
+    # A read of a disconnected volume can block in the OS. The caller must still be able to return.
+    if wait > 0:
+        result = SimpleQueue()
+        worker = Thread(target=lambda: result.put(guarded(
+            lambda: leftover_place(name, place, env, repo, scratch_globs, deadline, clock))), daemon=True)
+        worker.start()
+        try:
+            return result.get(timeout=wait)
+        except Empty:
+            pass
+    row = {"status": "UNKNOWN", "reason": TIME_LIMIT_REASON}
+    if isinstance(place, dict) and place.get("kind") == "size":
+        row["bytes"] = "UNKNOWN"
+    return row
+
+
+def storage_report(config, env=None, repo=ROOT, usage=shutil.disk_usage, clock=time.monotonic):
+    """Free space and leftovers from the ``whatsnext_storage`` policy section. Reads only; deletes nothing.
+
+    Each place has ``time_limit_seconds`` (its own or the section's) and all places share ``total_time_limit_seconds``;
+    a size not measured in time is UNKNOWN. A place that cannot be read is UNKNOWN, not an error."""
+    env = os.environ if env is None else env
+    section = config["whatsnext_storage"]
+    volumes, warnings = free_space(section.get("free_floor_gb") or {}, usage)
+    limit = _time_limit(section.get("time_limit_seconds", 2))
+    total = clock() + _time_limit(section.get("total_time_limit_seconds", 8))
+    scratch_globs = (config.get("scratch_runs") or {}).get("globs", [])
+    leftovers = []
+    for name, place in (section.get("places") or {}).items():
+        if place is None:
+            continue
+        own_limit = _time_limit(place.get("time_limit_seconds", limit)) if isinstance(place, dict) else limit
+        started = clock()
+        deadline = min(started + own_limit, total)
+        row = _bounded_place(name, place, env, repo, scratch_globs, deadline, deadline - started, clock)
+        leftovers.append({"name": name, **row})
+    return {"storage_warnings": warnings, "volumes": volumes, "storage_leftovers": leftovers}
+
+
 def claude_usage(state_root=None, now=None):
     """Claude 5-hour and weekly use against the straight line to the owner's 99% (scripts/hooks/allocation_guard.py).
 
-    UNKNOWN until the statusLine has recorded rate limits in the last 15 minutes."""
+    Each window is UNKNOWN without a fresh statusLine reading."""
     import datetime as dt
     sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
     import allocation_guard
@@ -342,10 +769,13 @@ def claude_usage(state_root=None, now=None):
         doc = None
     found = allocation_guard.pace(doc, now)
     long_run = allocation_guard.long_run_active(root, now)
+    known = found["windows"] if found else {}
+    windows = {window: known.get(window, {"status": "UNKNOWN"}) for window in allocation_guard.WINDOWS}
     if found is None:
-        return {"status": "UNKNOWN", "reason": "no fresh statusLine usage record", "long_run": long_run}
+        return {"status": "UNKNOWN", "reason": "no fresh statusLine usage record", "long_run": long_run,
+                "windows": windows}
     return {"status": "MORE_WANTED" if found["more_wanted"] else ("NEAR_LIMIT" if found["near_limit"] else "ON_PACE"),
-            "long_run": long_run, "windows": found["windows"]}
+            "long_run": long_run, "windows": windows}
 
 
 def _strata_ledger():
@@ -375,14 +805,15 @@ def main():
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         return
-    volumes, warnings = space()
-    result = {"storage_warnings": warnings, "volumes": volumes}
+    result = guarded(lambda: storage_report(load_config(STORAGE_POLICY), repo=args.repo))
+    if "status" in result:
+        result = {"storage_warnings": [f"storage report UNKNOWN: {result['reason']}"], "volumes": "UNKNOWN",
+                  "storage_leftovers": []}
     result["reports"] = unread_reports(root)
     result.update(snapshot(args.repo, github=args.github))
     result["owner_load"] = pc_state.format_load(pc_state.observe_load())
     result["disk_load_scope"] = "physical-disks-minus-attributed-development-storage"
     result["deferred_batches"] = deferred_batches()
-    result["storage_leftovers"] = list(inventory())
     result["local_drafting"] = guarded(lambda: local_drafting(
         private_root, _strata_ledger().LEDGER, _strata_ledger().verdict))
     result["scheduled_tasks"] = guarded(lambda: watched_tasks(_strata_ledger().LEDGER.parent))
