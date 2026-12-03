@@ -429,6 +429,18 @@ def test_retire_checks_exact_squash_merge_head(retirement_repo, monkeypatch, res
         assert worktree.exists()
 
 
+def test_retire_reports_error_when_archive_config_names_old_path(retirement_repo):
+    repo, worktree = retirement_repo
+    head = commit_topic(worktree)
+    git_in(repo, "merge", "--ff-only", "topic")
+    git_in(repo, "config", "extensions.worktreeConfig", "true")
+    git_in(worktree, "config", "--worktree", "core.worktree", str(worktree))
+    result = storage_sweep.retire_worktree(worktree, repo=repo)
+    assert result["status"] == "error", result
+    assert result["error"] == "Git cannot use the archived worktree"
+    assert result["head"] == head and Path(result["archive_path"]).is_dir()
+
+
 @pytest.mark.parametrize("relative", ["target/output", ".state/output", "private.log"])
 def test_retire_only_archives_regenerable_ignored_content(retirement_repo, relative):
     repo, worktree = retirement_repo

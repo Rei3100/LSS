@@ -379,6 +379,13 @@ def retire_worktree(path, *, repo, github=False, check=False):
                 return {**result, **move_errors, "status": "error",
                         "error": "Git worktree links are inconsistent after archiving",
                         "registration_path": str(gitdir), "inconsistencies": issues}
+            # Per-worktree config such as core.worktree can still name the old path.
+            try:
+                git(archive, "status", "--porcelain")
+            except errors as error:
+                return {**result, **move_errors, "status": "error",
+                        "error": "Git cannot use the archived worktree",
+                        "detail": worktree_error(error)}
     except errors as error:
         return kept("archive_move_failed", detail=worktree_error(error))
     return {**result, "status": "archived"}
