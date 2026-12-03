@@ -1,0 +1,235 @@
+[
+  {
+    "id": "version-tests",
+    "kind": "test-draft",
+    "engine": "strata",
+    "model": "coder",
+    "input": {
+      "prompt": "Write a standalone unittest.TestCase module for scripts.strata_pin.version_tuple in tests/test_strata_pin_versions.py. Test that every numeric component is preserved and that malformed dotted strings raise ValueError. Import the real function from scripts.strata_pin. The file will run without pytest.",
+      "files": [
+        "scripts/strata_pin.py"
+      ]
+    },
+    "outputs": [
+      "tests/test_strata_pin_versions.py"
+    ],
+    "check": {
+      "argv": [
+        "{python}",
+        "scripts/idle_local_ai_checks.py",
+        "version-tests"
+      ]
+    },
+    "copy_files": [
+      "scripts/idle_local_ai_checks.py",
+      "scripts/dev_state.py",
+      "scripts/devenv_vars.py"
+    ],
+    "max_tokens": 4096
+  },
+  {
+    "id": "version-function",
+    "kind": "function-draft",
+    "engine": "strata",
+    "model": "coder",
+    "input": {
+      "prompt": "Update only version_tuple in scripts/strata_pin.py to accept version strings with one optional lowercase v prefix as well as existing numeric dotted versions. Return the same tuple of integers and still raise ValueError for malformed versions. Return the complete module.",
+      "files": [
+        "scripts/strata_pin.py"
+      ]
+    },
+    "outputs": [
+      "scripts/strata_pin.py"
+    ],
+    "check": {
+      "argv": [
+        "{python}",
+        "scripts/idle_local_ai_checks.py",
+        "version-function"
+      ]
+    },
+    "copy_files": [
+      "scripts/idle_local_ai_checks.py",
+      "scripts/dev_state.py",
+      "scripts/devenv_vars.py"
+    ],
+    "max_tokens": 4096
+  },
+  {
+    "id": "ci-timeout",
+    "kind": "multi-file-change",
+    "engine": "strata",
+    "model": "coder",
+    "input": {
+      "prompt": "Add an optional per-step timeout in seconds to the product CI runner and its config. A supplied timeout must be a positive integer excluding bool. Preserve it through load, pass it to the step runner only when supplied, and keep the first nonzero step exit behavior. Give the existing first windows step (Install pytest) a timeout of 120 seconds in the config. Return both complete files.",
+      "files": [
+        "scripts/product_checks.py",
+        ".github/product-checks.json"
+      ]
+    },
+    "outputs": [
+      "scripts/product_checks.py",
+      ".github/product-checks.json"
+    ],
+    "check": {
+      "argv": [
+        "{python}",
+        "scripts/idle_local_ai_checks.py",
+        "ci-timeout"
+      ]
+    },
+    "copy_files": [
+      "scripts/idle_local_ai_checks.py"
+    ],
+    "max_tokens": 4096
+  },
+  {
+    "id": "gate-owner-probe",
+    "kind": "bug-localisation",
+    "engine": "llama.cpp",
+    "model": "qwen3.5-9b-q4",
+    "input": {
+      "prompt": "Localise the old env_check failure fixed by PR #121. The old gate_home_owner ran `if folder is None or not folder.is_dir(): return 'UNKNOWN'` before entering a try/except OSError containing the PowerShell probe. When the gate folder is unreadable the status should be UNKNOWN. Return a JSON file with exactly file, function and operation strings. For operation give the failing expression as written.",
+      "files": []
+    },
+    "outputs": [
+      "trial-results/gate-owner-probe.json"
+    ],
+    "check": {
+      "schema": {
+        "const": {
+          "file": "scripts/env_check.py",
+          "function": "gate_home_owner",
+          "operation": "folder.is_dir()"
+        }
+      }
+    },
+    "copy_files": [],
+    "max_tokens": 768
+  },
+  {
+    "id": "freeze-review",
+    "kind": "review",
+    "engine": "strata",
+    "model": "general",
+    "input": {
+      "prompt": "Review the change in PR #116 in the supplied freeze_candidate.py. Identify the concrete failure it prevents when current.txt contains the well-formed identity of the installed bundle and --rollback names a different well-formed identity. Write JSON with exactly file, function, check and result keys. In check quote the boolean expression that enforces the condition. In result choose proceeds or refuses.",
+      "files": [
+        "scripts/freeze_candidate.py"
+      ]
+    },
+    "outputs": [
+      "trial-results/freeze-review.json"
+    ],
+    "check": {
+      "schema": {
+        "const": {
+          "file": "scripts/freeze_candidate.py",
+          "function": "check_deploy_state",
+          "check": "rollback == identity",
+          "result": "refuses"
+        }
+      }
+    },
+    "copy_files": [],
+    "max_tokens": 1024
+  },
+  {
+    "id": "product-ci-summary",
+    "kind": "summary",
+    "engine": "llama.cpp",
+    "model": "qwen3.5-9b-q4",
+    "input": {
+      "prompt": "Summarise the supplied product CI configuration into a JSON file that maps each configured job name to an object with step_count and working_directories. Count the configured steps and list each distinct working directory in alphabetical order. Treat a step without an explicit cwd as .",
+      "files": [
+        ".github/product-checks.json"
+      ]
+    },
+    "outputs": [
+      "trial-results/product-ci-summary.json"
+    ],
+    "check": {
+      "schema": {
+        "const": {
+          "worker": {
+            "step_count": 3,
+            "working_directories": [
+              ".",
+              "workers/separation"
+            ]
+          },
+          "windows": {
+            "step_count": 8,
+            "working_directories": [
+              ".",
+              "apps/desktop"
+            ]
+          }
+        }
+      }
+    },
+    "copy_files": [],
+    "max_tokens": 1024
+  },
+  {
+    "id": "env-vars-doc",
+    "kind": "doc-draft",
+    "engine": "strata",
+    "model": "coder",
+    "input": {
+      "prompt": "Add a short docstring to the get function in scripts/devenv_vars.py. Document DEVENV_ and former LSS_ lookup precedence, the default argument and when conflicting protected values produce ConflictError. Change no other code or docstrings. Return the complete module.",
+      "files": [
+        "scripts/devenv_vars.py"
+      ]
+    },
+    "outputs": [
+      "scripts/devenv_vars.py"
+    ],
+    "check": {
+      "argv": [
+        "{python}",
+        "scripts/idle_local_ai_checks.py",
+        "env-vars-doc"
+      ]
+    },
+    "copy_files": [
+      "scripts/idle_local_ai_checks.py"
+    ],
+    "max_tokens": 4096
+  },
+  {
+    "id": "released-span-evaluation",
+    "kind": "product-evaluation",
+    "engine": "strata",
+    "model": "general",
+    "input": {
+      "prompt": "Apply the released-music extraction rules in Product.md section 5 to three test cases. The first is a cue made solely from cut and reordered spans of the same verified clean release. The second has a matching released body and a program-only intro. The third has an unresolved region. Return JSON with exactly all_released, program_intro and unresolved keys. Each value is an object with a scope (whole, unmatched, or unresolved) and an action (identify or extract). For cases with both released and unreleased material report where extraction still has value.",
+      "files": [
+        "docs/PRODUCT.md"
+      ]
+    },
+    "outputs": [
+      "trial-results/released-span-evaluation.json"
+    ],
+    "check": {
+      "schema": {
+        "const": {
+          "all_released": {
+            "scope": "whole",
+            "action": "identify"
+          },
+          "program_intro": {
+            "scope": "unmatched",
+            "action": "extract"
+          },
+          "unresolved": {
+            "scope": "unresolved",
+            "action": "extract"
+          }
+        }
+      }
+    },
+    "copy_files": [],
+    "max_tokens": 1024
+  }
+]
