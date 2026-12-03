@@ -17,6 +17,11 @@ import storage_tiers as tiers
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def public_config_only(monkeypatch):
+    monkeypatch.setenv("LSS_TEST_MODE", "1")
+
+
 @pytest.fixture
 def files(tmp_path, monkeypatch):
     public = tmp_path / "public" / "storage_policy.json"
@@ -122,7 +127,7 @@ def test_mutating_entry_points_refuse_public_only_policy(tmp_path, monkeypatch, 
     import storage_layout as layout
     import storage_retention as retention
     policy = tiers.load_policy()
-    assert policy["_machine_overlay"] is None  # conftest enables test mode.
+    assert policy["_machine_overlay"] is None
     monkeypatch.setattr(tiers, "load_policy", lambda *args: policy)
     monkeypatch.setattr(tiers, "uncommitted_storage_code", lambda: [])
     source = tmp_path / "source.bin"
