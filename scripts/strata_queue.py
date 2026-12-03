@@ -243,7 +243,9 @@ def complete(_url, messages, schema, *, max_tokens, extra):
     except urllib.error.HTTPError as exc:
         # A generation failure is one attempt, never permission to change settings
         # and silently try the same job again. Preserve the failure for its receipt.
-        detail = exc.read().decode('utf-8', errors='replace')
+        with exc:
+            detail = exc.read().decode('utf-8', errors='replace')
+        exc.error_body = detail
         raise RuntimeError(f'Strata generation HTTP {exc.code}: {detail}') from exc
     if verify_owned_listener(runtime.PORT) != owner:
         raise RuntimeError('Strata listener ownership changed during request')
