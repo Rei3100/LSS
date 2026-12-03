@@ -17,6 +17,15 @@ strata = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(strata)
 
 
+@pytest.fixture(autouse=True)
+def strata_state(tmp_path, monkeypatch):
+    state = tmp_path / '.state'
+    state.mkdir()
+    monkeypatch.setenv('LSS_DEV_STATE', str(state))
+    monkeypatch.setattr(strata, 'ROOT', tmp_path)
+    return state
+
+
 def test_existing_unexpected_model_is_retained_without_download(tmp_path, monkeypatch):
     target = tmp_path / 'model.gguf'
     target.write_bytes(b'user bytes')
@@ -155,14 +164,9 @@ def test_bounded_variant_limits_memory_without_reducing_precision(tmp_path, monk
     assert 'quiet-bounded' in strata.environment(tmp_path)['STRATA_RUNTIME_DIR']
 
 
-def test_full_speed_policy_requires_reason_and_safe_output_tag(tmp_path, monkeypatch):
-    import json
-    monkeypatch.delenv('LSS_DEV_STATE', raising=False)
-    monkeypatch.setattr(strata, 'ROOT', tmp_path)
+def test_full_speed_policy_requires_reason_and_safe_output_tag(strata_state):
     assert strata.study_duty() == .1
-    state = tmp_path / '.state'
-    state.mkdir()
-    path = state / 'strata-development.json'
+    path = strata_state / 'strata-development.json'
     path.write_text(json.dumps({'process_duty': 1, 'run_tag': 'r2-full'}))
     with pytest.raises(ValueError, match='authorization'):
         strata.development_policy()
@@ -191,13 +195,9 @@ def test_official_profile_without_overrides_uses_verified_source_settings(tmp_pa
     assert strata.prepared_profile(tmp_path, model, 'coder') is None
 
 
-def test_hardware_variant_cannot_replace_model_or_precision_flags(tmp_path, monkeypatch):
-    import json
-    monkeypatch.delenv('LSS_DEV_STATE', raising=False)
-    monkeypatch.setattr(strata, 'ROOT', tmp_path)
+def test_hardware_variant_cannot_replace_model_or_precision_flags(strata_state, monkeypatch):
     monkeypatch.setattr(strata, 'ACTIVE_VARIANT', 'hardware-max')
-    (tmp_path / '.state').mkdir()
-    path = tmp_path / '.state/strata-development.json'
+    path = strata_state / 'strata-development.json'
     path.write_text(json.dumps({'hardware_args': {'--prefill': 'auto', '--resident-budget-gib': '8', '--vram-reserve-mib': '512'}}))
     assert strata.variant_args()['--prefill'] == 'auto'
     assert strata.variant_args()['--conversation-cache-mib'] == '0'
@@ -206,13 +206,9 @@ def test_hardware_variant_cannot_replace_model_or_precision_flags(tmp_path, monk
         strata.variant_args()
 
 
-def test_image_encoder_threads_use_explicit_pc_capacity_and_reject_invalid_count(tmp_path, monkeypatch):
-    import json
-    monkeypatch.delenv('LSS_DEV_STATE', raising=False)
-    monkeypatch.setattr(strata, 'ROOT', tmp_path)
+def test_image_encoder_threads_use_explicit_pc_capacity_and_reject_invalid_count(strata_state, monkeypatch):
     monkeypatch.setattr(strata.os, 'cpu_count', lambda: 16)
-    (tmp_path / '.state').mkdir()
-    path = tmp_path / '.state/strata-development.json'
+    path = strata_state / 'strata-development.json'
     path.write_text(json.dumps({'process_duty': 1, 'reason': 'User requests PC maximum', 'vision_threads': 8}))
     assert strata.vision_thread_count() == 8
     path.write_text(json.dumps({'vision_threads': 0}))
