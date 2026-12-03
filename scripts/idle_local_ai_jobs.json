@@ -92,7 +92,7 @@
     "engine": "llama.cpp",
     "model": "qwen3.5-9b-q4",
     "input": {
-      "prompt": "Localise the old env_check failure fixed by PR #121. The old gate_home_owner ran `if folder is None or not folder.is_dir(): return 'UNKNOWN'` before entering a try/except OSError containing the PowerShell probe. When the gate folder is unreadable the status should be UNKNOWN. Return a JSON file with exactly file, function and operation strings. For operation give the failing expression as written.",
+      "prompt": "Localise the old failure fixed by PR #121 in `scripts/env_check.py`. In `gate_home_owner`, the guard `if folder is None or not folder.is_dir(): return \"UNKNOWN\"` ran before the try/except OSError that covered the PowerShell probe. An unreadable gate folder should yield UNKNOWN. Return a JSON object with exactly the keys `file`, `function` and `operation`, all with string values. Use the repository-relative path with forward slashes for `file`. For `operation`, quote only the call in the old guard that can raise OSError.",
       "files": []
     },
     "outputs": [
@@ -143,7 +143,7 @@
     "engine": "llama.cpp",
     "model": "qwen3.5-9b-q4",
     "input": {
-      "prompt": "Summarise the supplied product CI configuration into a JSON file that maps each configured job name to an object with step_count and working_directories. Count the configured steps and list each distinct working directory in alphabetical order. Treat a step without an explicit cwd as .",
+      "prompt": "Summarise the `jobs` in the supplied product CI configuration as JSON. Map each configured job name to an object with only `step_count` and `working_directories`. Count the configured steps and list each distinct working directory in alphabetical order. Use `.` when a step omits `cwd`. Put the job-name map either at the JSON root or under `jobs`. If you use `jobs`, you may also include the source `schema_version` and an `about` string as the only other root keys.",
       "files": [
         ".github/product-checks.json"
       ]
@@ -153,21 +153,38 @@
     ],
     "check": {
       "schema": {
-        "const": {
-          "worker": {
-            "step_count": 3,
-            "working_directories": [
-              ".",
-              "workers/separation"
-            ]
-          },
-          "windows": {
-            "step_count": 8,
-            "working_directories": [
-              ".",
-              "apps/desktop"
-            ]
+        "$defs": {
+          "summaries": {
+            "const": {
+              "worker": {
+                "step_count": 3,
+                "working_directories": [
+                  ".",
+                  "workers/separation"
+                ]
+              },
+              "windows": {
+                "step_count": 8,
+                "working_directories": [
+                  ".",
+                  "apps/desktop"
+                ]
+              }
+            }
           }
+        },
+        "type": "object",
+        "if": {"required": ["jobs"]},
+        "then": {
+          "properties": {
+            "jobs": {"$ref": "#/$defs/summaries"},
+            "schema_version": {"const": 1},
+            "about": {"type": "string"}
+          },
+          "additionalProperties": false
+        },
+        "else": {
+          "$ref": "#/$defs/summaries"
         }
       }
     },
@@ -207,7 +224,7 @@
     "engine": "strata",
     "model": "general",
     "input": {
-      "prompt": "Apply the released-music extraction rules in Product.md section 5 to three test cases. The first is a cue made solely from cut and reordered spans of the same verified clean release. The second has a matching released body and a program-only intro. The third has an unresolved region. Return JSON with exactly all_released, program_intro and unresolved keys. Each value is an object with a scope (whole, unmatched, or unresolved) and an action (identify or extract). For cases with both released and unreleased material report where extraction still has value.",
+      "prompt": "Apply the released-music extraction rules in section 5 of `docs/PRODUCT.md`. Evaluate a cue made solely from cut and reordered spans of the same verified clean release (`all_released`), a cue with a matching released body and a program-only intro (`program_intro`), and an unresolved region in a cue (`unresolved`). Return a JSON object with exactly those three keys. For each case return `scope` (`whole`, `unmatched`, or `unresolved`) and `action` (`identify` or `extract`), with an optional `reasoning` string. Set `scope` to the extent to which the reported action applies. When only part of a cue still has extraction value, report that part. For the third case, evaluate the specified region itself.",
       "files": [
         "docs/PRODUCT.md"
       ]
@@ -217,18 +234,42 @@
     ],
     "check": {
       "schema": {
-        "const": {
+        "$defs": {
+          "decision": {
+            "type": "object",
+            "required": ["scope", "action"],
+            "properties": {
+              "scope": {"type": "string"},
+              "action": {"type": "string"},
+              "reasoning": {"type": "string"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "type": "object",
+        "required": ["all_released", "program_intro", "unresolved"],
+        "additionalProperties": false,
+        "properties": {
           "all_released": {
-            "scope": "whole",
-            "action": "identify"
+            "$ref": "#/$defs/decision",
+            "properties": {
+              "scope": {"const": "whole"},
+              "action": {"const": "identify"}
+            }
           },
           "program_intro": {
-            "scope": "unmatched",
-            "action": "extract"
+            "$ref": "#/$defs/decision",
+            "properties": {
+              "scope": {"const": "unmatched"},
+              "action": {"const": "extract"}
+            }
           },
           "unresolved": {
-            "scope": "unresolved",
-            "action": "extract"
+            "$ref": "#/$defs/decision",
+            "properties": {
+              "scope": {"const": "unresolved"},
+              "action": {"const": "extract"}
+            }
           }
         }
       }
