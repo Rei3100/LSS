@@ -88,11 +88,9 @@ def gate_home_owner(folder: Path | None) -> str:
     The permission rules allow the entry points at a fixed path, so a directory the ordinary user
     created or can write there would run without a prompt; this is reported at every start.
     """
-    if folder is None or not folder.is_dir():
-        return "UNKNOWN"
-    if not shutil.which("pwsh"):
-        return "UNKNOWN"
     try:
+        if folder is None or not folder.is_dir() or not shutil.which("pwsh"):
+            return "UNKNOWN"
         proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", GATE_OWNER_SCRIPT],
                               capture_output=True, text=True, timeout=30,
                               env={**os.environ, "ENV_CHECK_GATE_HOME": str(folder)})
@@ -168,10 +166,11 @@ def check(root: Path = ROOT, environ=None) -> dict:
     checks["gate_manifest"] = "UNKNOWN"
     manifest_path = folder / "gates-manifest.json" if folder is not None else None
     try:
-        manifest_available = manifest_path is not None and manifest_path.is_file()
+        manifest_exists = manifest_path is not None and manifest_path.is_file()
     except OSError:
-        manifest_available = False
-    if manifest_available:
+        checks["gate_manifest"] = "FAIL"
+        manifest_exists = False
+    if manifest_exists:
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
             files = manifest["files"]
