@@ -25,16 +25,12 @@ POLICY_FILE = "idle-local-ai-away-apps-policy.json"
 RESTORE_FILE = "idle-local-ai-away-apps-restore.json"
 IO_SECONDS = 60
 CLOSE_SECONDS = 20
-CLOSE_RETURN_SECONDS = 120
 RELAUNCH_SECONDS = 60
 RELAUNCH_RETRY_SECONDS = (60, 300, 900, 3600)
-RESTORE_MAX_AGE = 7 * 24 * 3600
 CLOSABLE_RULES = ("Never add browsers, editors with in-memory drafts, or games to the closable list. "
                   "Unsaved state cannot be detected reliably.")
 DEFAULT_IO_BYTES_PER_MINUTE = 256 * 1024
-# Closing stays off until the open review findings on listed apps are resolved (the restore journal after a long
-# close, error-dialog relaunches, the 7-day cut-off, a closable list changed during observation, audio starting
-# just before WM_CLOSE). Until then the runner only records would_close events.
+# Leave closing disabled until explicitly enabled after review.
 CLOSING_ENABLED = False
 GAME_LAUNCHERS = frozenset({
     "steam.exe", "epicgameslauncher.exe",
@@ -126,8 +122,10 @@ class Restart:
     attempts: int = 0
     relaunched: tuple[int, int, float] | None = None
     requested_wall_at: float | None = None
-    return_deadline: float | None = None
+    return_deadline: float | None = None  # Read older journals that used a return deadline.
     retry_at: float | None = None
+    windows: tuple[tuple[int, str], ...] = ()
+    show_requested: bool = False
 
     def __post_init__(self):
         if (type(self.pid) is not int or self.pid <= 0 or type(self.created) is not int
@@ -147,6 +145,12 @@ class Restart:
                     or type(self.relaunched[2]) not in (int, float) or not math.isfinite(self.relaunched[2])):
                 raise ValueError("Invalid app relaunch identity")
             object.__setattr__(self, "relaunched", tuple(self.relaunched))
+        if (type(self.show_requested) is not bool or not isinstance(self.windows, (tuple, list))
+                or not all(isinstance(window, (tuple, list)) and len(window) == 2
+                           and type(window[0]) is int and window[0] > 0
+                           and isinstance(window[1], str) and "\0" not in window[1] for window in self.windows)):
+            raise ValueError("Invalid app restore windows")
+        object.__setattr__(self, "windows", tuple(tuple(window) for window in self.windows))
 
 
 def unsaved(titles):
@@ -164,9 +168,9 @@ class AwayApps:
         self.sleep = sleep
         self.unwritten_launches = {}
 
-    def policy_settings(self):
+    def policy_settings(self, *, initialize=True):
         policy = read_json(self.policy, None)
-        if policy is None and not self.policy.exists():
+        if initialize and policy is None and not self.policy.exists():
             policy = {"protected": list(REQUIRED_PROTECTION), "closable": [], "closable_rules": CLOSABLE_RULES,
                       "read_bytes_per_minute": DEFAULT_IO_BYTES_PER_MINUTE}
             pc_state.write_state(self.policy, policy)
@@ -183,6 +187,8 @@ class AwayApps:
 
         protected = set(REQUIRED_PROTECTION) | patterns(policy.get("protected"))
         closable = patterns(policy.get("closable", []))
+        if initialize and "closable_rules" not in policy:
+            pc_state.write_state(self.policy, {**policy, "closable_rules": CLOSABLE_RULES})
         if not CLOSING_ENABLED:
             closable = set()
         return protected, closable, min(threshold, DEFAULT_IO_BYTES_PER_MINUTE)
@@ -199,12 +205,9 @@ class AwayApps:
     def save(self, records):
         pc_state.write_state(self.journal, [asdict(record) for record in records])
 
-    def restore(self, reason, *, owner_away, seconds_since_input=0):
+    def restore(self, reason, *, owner_away):
         """Return whether all entries for this user have been resolved."""
         records = self.read_journal()
-        now = self.wall_clock()
-        returned_at = now - seconds_since_input
-        monotonic_now = self.clock()
         for index, record in enumerate(records):
             if record.owner != self.desktop.owner:
                 continue
@@ -219,30 +222,12 @@ class AwayApps:
 
             try:
                 record = self.unwritten_launches.get(key, record)
-                if record.requested_wall_at is None:
-                    # Older journals stored only uptime. Preserve the age when that reading is usable.
-                    age = monotonic_now - record.requested_at if 0 < record.requested_at <= monotonic_now else 0
-                    record = replace(record, requested_wall_at=now - age)
-                    update(record)
-                age = now - record.requested_wall_at
-                if age > RESTORE_MAX_AGE:
-                    update(None)
-                    self.unwritten_launches.pop(key, None)
-                    self.log("restore_dropped", app=app, reason="close request older than 7 days")
-                elif self.desktop.running(record):
-                    deadline = record.return_deadline
-                    if deadline is None:
-                        if owner_away:
-                            continue
-                        deadline = returned_at + CLOSE_RETURN_SECONDS
-                        before_return = returned_at - record.requested_wall_at
-                        if 0 <= before_return < CLOSE_RETURN_SECONDS and now < deadline:
-                            update(replace(record, return_deadline=deadline))
-                            continue
-                    elif now < deadline:
-                        continue
-                    update(None)
-                    self.log("restore_dropped", app=app, reason="original process still running")
+                if self.desktop.running(record):
+                    # A live process can still act on WM_CLOSE after this poll.
+                    if not owner_away and record.windows and self.desktop.restore_hidden(
+                            record, lambda: update(replace(record, show_requested=True))):
+                        update(None)
+                        self.log("window_restored", app=app, reason=reason)
                 else:
                     self.restore_exited(record, key, app, reason, update)
             except OSError:
@@ -253,7 +238,7 @@ class AwayApps:
         def retry_delay(attempts):
             return RELAUNCH_RETRY_SECONDS[min(attempts, len(RELAUNCH_RETRY_SECONDS)) - 1]
 
-        failure = "no visible top-level window within 60 seconds"
+        failure = "no visible application window within 60 seconds"
         if record.relaunched is None:
             if record.retry_at is not None and self.wall_clock() < record.retry_at:
                 return
@@ -274,14 +259,14 @@ class AwayApps:
             pid, created, started = record.relaunched
             descendants = {}
             deadline = started + RELAUNCH_SECONDS
-            while started <= self.clock() <= deadline:
+            while True:
                 if self.desktop.relaunch_visible(pid, created, descendants):
                     update(None)
                     self.unwritten_launches.pop(key, None)
                     self.log("relaunched", app=app, reason=reason)
                     return
                 remaining = deadline - self.clock()
-                if remaining <= 0:
+                if not 0 < remaining <= RELAUNCH_SECONDS:
                     break
                 self.sleep(min(1, remaining))
         record = replace(record, relaunched=None, retry_at=self.wall_clock() + retry_delay(record.attempts))
@@ -291,22 +276,26 @@ class AwayApps:
 
     def reclaim(self, need_ram, min_commit, checkpoint, log, *, before_post=lambda: True, allow_close=True):
         """Try each eligible app once and measure available RAM after every close."""
+        def audio_skip_reason():
+            try:
+                active_audio = self.desktop.audio_active()
+            except OSError:
+                return "audio session status unavailable"
+            if active_audio is True:
+                return "active audio session"
+            if active_audio is not False:
+                return "audio session status unavailable"
+            return None
+
         def memory_status():
             checkpoint()
             commit, ram = self.desktop.memory()
             if commit < min_commit:
                 log("skipped", reason="insufficient commit headroom")
                 return "blocked"
-            try:
-                active_audio = self.desktop.audio_active()
-            except OSError:
-                log("skipped", reason="audio session status unavailable")
-                return "blocked"
-            if active_audio:
-                log("skipped", reason="active audio session")
-                return "blocked"
-            if active_audio is not False:
-                log("skipped", reason="audio session status unavailable")
+            reason = audio_skip_reason()
+            if reason is not None:
+                log("skipped", reason=reason)
                 return "blocked"
             return "ready" if ram >= need_ram else "shortfall"
 
@@ -353,7 +342,7 @@ class AwayApps:
             checkpoint()
             sample()
 
-        def io_skip_reason(app):
+        def io_skip_reason(app, limit):
             before = history[0][1].get(app.pid)
             after = self.desktop.io_snapshot([app]).get(app.pid)
             if (not before or not after or before.keys() != after.keys()
@@ -361,7 +350,7 @@ class AwayApps:
                            for _, snapshot in history)):
                 return "incomplete process I/O history"
             deltas = [after[key] - before[key] for key in after]
-            if any(delta < 0 for delta in deltas) or sum(deltas) > threshold:
+            if any(delta < 0 for delta in deltas) or sum(deltas) > limit:
                 return "recent download or other disk I/O"
             return None
 
@@ -373,12 +362,12 @@ class AwayApps:
                 return status == "ready"
             sample()
 
-        def skip_reason(app):
-            return self.desktop.tree_protection(app, protected) or io_skip_reason(app)
+        def skip_reason(app, protected, limit):
+            return self.desktop.tree_protection(app, protected) or io_skip_reason(app, limit)
 
-        def restart_candidate(app):
+        def restart_candidate(app, limit):
             try:
-                reason = skip_reason(app)
+                reason = skip_reason(app, protected, limit)
             except OSError:
                 reason = "process tree information unavailable"
             if reason:
@@ -393,7 +382,7 @@ class AwayApps:
         for app in unlisted:
             checkpoint()
             sample()
-            if restart_candidate(app) is not None:
+            if restart_candidate(app, threshold) is not None:
                 log("would_close", app=app.name, working_set_bytes=app.working_set,
                     reason="not on the closable list")
 
@@ -402,7 +391,8 @@ class AwayApps:
             if status != "shortfall":
                 return status == "ready"
             sample()
-            record = restart_candidate(app)
+            # Even a slow transfer can be interrupted by closing the app.
+            record = restart_candidate(app, 0)
             if record is None:
                 continue
             status = memory_status()
@@ -418,16 +408,13 @@ class AwayApps:
                 except OSError:
                     self.log("restore_failed", app=app.name, reason="could not update app restore journal")
 
-            def confirm():
-                nonlocal reason, record, journal_error
+            def confirm(windows=()):
+                nonlocal record, journal_error
                 if memory_status() != "shortfall":
                     return False
-                reason = skip_reason(app)
-                checkpoint()
-                if reason is not None:
-                    return False
                 # Window and process checks are complete. Persist the close time before the first post.
-                record = replace(record, requested_at=self.clock(), requested_wall_at=self.wall_clock())
+                record = replace(record, requested_at=self.clock(), requested_wall_at=self.wall_clock(),
+                                 windows=windows)
                 try:
                     self.save([*records, record])
                 except OSError as exc:
@@ -436,18 +423,31 @@ class AwayApps:
                 records.append(record)
                 return True
 
-            reason = None
+            def authorize_post():
+                try:
+                    current_protected, current_closable, _ = self.policy_settings(initialize=False)
+                    if matches_closable(app, current_closable) and not matches(app.exe, current_protected):
+                        reason = skip_reason(app, current_protected, 0)
+                    else:
+                        reason = "app approval changed before WM_CLOSE"
+                except (OSError, ValueError) as exc:
+                    raise CloseNotSent("policy or app status unavailable before WM_CLOSE") from exc
+                reason = reason or audio_skip_reason()
+                if reason is not None:
+                    raise CloseNotSent(reason)
+                return before_post()
+
             journal_error = None
             try:
                 closed = self.desktop.close(app, observe_close, timeout=CLOSE_SECONDS, confirm=confirm,
-                                            before_post=before_post)
+                                            before_post=authorize_post)
             except CloseInterrupted as exc:
                 if not exc.posted:
                     discard_unposted()
                 raise
             except CloseNotSent as exc:
                 discard_unposted()
-                log("skipped", app=app.name, reason=reason or str(exc) or "app changed before WM_CLOSE")
+                log("skipped", app=app.name, reason=str(exc) or "app changed before WM_CLOSE")
             except OSError as exc:
                 if exc is journal_error:
                     raise
@@ -564,6 +564,7 @@ class WindowsDesktop:
         self.monitor = api(user, "MonitorFromWindow", W.HMONITOR, W.HWND, W.DWORD)
         self.monitor_info = api(user, "GetMonitorInfoW", W.BOOL, W.HMONITOR, C.POINTER(MonitorInfo))
         self.post = api(user, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+        self.show = api(user, "ShowWindowAsync", W.BOOL, W.HWND, C.c_int)
         self.cloak = api(C.WinDLL("dwmapi"), "DwmGetWindowAttribute", C.c_long,
                          W.HWND, W.DWORD, C.c_void_p, W.DWORD)
         system = C.create_unicode_buffer(32768)
@@ -620,8 +621,10 @@ class WindowsDesktop:
             self.cloak(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked))
             style = self.style(hwnd, -20)  # GWL_EXSTYLE
             visible = self.visible(hwnd) and not cloaked.value
-            main = visible and (for_restore or (not self.window_owner(hwnd, 4) and (
-                not style & 0x80 or bool(style & 0x40000))))  # GW_OWNER, TOOLWINDOW, APPWINDOW
+            main = visible and not self.window_owner(hwnd, 4) and (
+                not style & 0x80 or bool(style & 0x40000))  # GW_OWNER, TOOLWINDOW, APPWINDOW
+            if for_restore and (name.value == "#32770" or style & 0x1):  # Dialog, WS_EX_DLGMODALFRAME
+                main = False
             windows[pid.value].append((hwnd, title.value, name.value, main))
             return True
 
@@ -828,16 +831,23 @@ class WindowsDesktop:
                 raise CloseNotSent("unsaved window title")
             if any(main and self.fullscreen(hwnd) for hwnd, _, _, main in windows):
                 raise CloseNotSent("fullscreen window")
-            if not confirm():
+            main_windows = tuple((hwnd, name) for hwnd, _, name, main in windows if main)
+            if not main_windows or not confirm(main_windows):
                 raise CloseNotSent("admission conditions changed")
             posted = False
-            for hwnd, _, _, main in windows:
+            for hwnd, _ in main_windows:
+                try:
+                    approved = before_post()
+                except CloseNotSent:
+                    if not posted:
+                        raise
+                    break
+                if not approved:
+                    raise CloseInterrupted(posted)
+                if self.wait(handle, 0) != 258:  # WAIT_TIMEOUT
+                    break
                 pid = W.DWORD()
-                if main and self.window_pid(hwnd, C.byref(pid)) and pid.value == app.pid:
-                    if self.wait(handle, 0) != 258:  # WAIT_TIMEOUT
-                        break
-                    if not before_post():
-                        raise CloseInterrupted(posted)
+                if self.window_pid(hwnd, C.byref(pid)) and pid.value == app.pid:
                     posted |= bool(self.post(hwnd, 0x0010, 0, 0))  # WM_CLOSE
             if not posted:
                 raise CloseNotSent("no WM_CLOSE delivered")
@@ -867,6 +877,27 @@ class WindowsDesktop:
                 return False
             raise
 
+    def restore_hidden(self, record, mark_requested):
+        with self.process(record.pid, self.QUERY | self.SYNCHRONIZE) as handle:
+            if self.created(handle) != record.created or self.sid(handle) != self.owner:
+                return False
+            windows = self.windows(for_restore=True).get(record.pid, ())
+            if any(main for _, _, _, main in windows):
+                return record.show_requested and any(
+                    main and (hwnd, name) in record.windows for hwnd, _, name, main in windows)
+            hidden = [(hwnd, name) for hwnd, _, name, _ in windows
+                      if (hwnd, name) in record.windows and not self.visible(hwnd)]
+            if hidden and not record.show_requested:
+                mark_requested()
+            for hwnd, expected_class in hidden:
+                pid = W.DWORD()
+                name = C.create_unicode_buffer(256)
+                if (self.wait(handle, 0) == 258 and self.window_pid(hwnd, C.byref(pid))
+                        and pid.value == record.pid and self.window_class(hwnd, name, len(name))
+                        and name.value == expected_class and not self.visible(hwnd)):
+                    self.show(hwnd, 4)  # SW_SHOWNOACTIVATE
+            return False
+
     def launch(self, record):
         self.check_local(record)
         startup = subprocess.STARTUPINFO()
@@ -881,8 +912,10 @@ class WindowsDesktop:
     def relaunch_visible(self, pid, created, descendants):
         from .local_llm import process_table
 
+        # Custom startup dialogs may lack the standard dialog class and styles.
         visible = {owner for owner, windows in self.windows(for_restore=True).items()
-                   if any(window[3] for window in windows)}
+                   if any(main and not name.casefold().endswith(("dialog", "error"))
+                          for _, _, name, main in windows)}
         table = process_table()
         children = self.process_children(table)
         pending = [(child, stamp, None) for child, stamp in descendants.items()]
