@@ -926,6 +926,51 @@ def test_installer_plan_and_non_elevated_refusal(tmp_path):
     assert not target.exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows installer")
+@pytest.mark.parametrize("case", ["explicit-refused", "path-shim", "explicit-trusted", "missing-git"])
+def test_installer_plan_checks_tool_paths(tmp_path, case):
+    script = ROOT / "gates" / "install_gates.ps1"
+    target = tmp_path / "gate"
+    shell = ["pwsh", "-NoProfile", "-NonInteractive"]
+    command = [*shell, "-File", str(script), "-Target", str(target), "-WhatIf"]
+    env = os.environ.copy()
+    name = "gh"
+    path = tmp_path / "gh.exe"
+    if case in ("explicit-refused", "path-shim"):
+        path.touch()
+        if case == "path-shim":
+            env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+        else:
+            command += ["-Gh", str(path)]
+    elif case == "explicit-trusted":
+        path = Path(os.environ["SystemRoot"]) / "System32" / "where.exe"
+        command += ["-Gh", str(path)]
+    else:
+        name = "git"
+        path = tmp_path / "missing-git.exe"
+        command += ["-Git", str(path)]
+
+    result = subprocess.run(command, env=env, capture_output=True, encoding="utf-8", timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    assert result.returncode == 0, result.stderr
+    tool = json.loads(result.stdout)["tools"][name]
+    assert tool["path"] == str(path)
+    assert not target.exists()
+    if case == "explicit-trusted":
+        expected = subprocess.run([
+            *shell, "-Command",
+            "(Get-FileHash -LiteralPath (Join-Path $env:SystemRoot 'System32/where.exe') -Algorithm SHA256).Hash",
+        ], check=True, capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        assert "refused" not in tool
+        assert len(tool["sha256"]) == 64
+        assert tool["sha256"] == expected.stdout.strip().lower()
+    else:
+        assert "sha256" not in tool
+        assert tool["refused"]
+        if case in ("explicit-refused", "path-shim"):
+            assert "administrator" in tool["refused"]
+
+
 @pytest.mark.parametrize("arguments", [
     ["issue-close", "--issue", "7", "--reason-file", "BODY"],
     ["issue-edit", "--issue", "7", "--add-label", "queued"],
