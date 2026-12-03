@@ -1,17 +1,7 @@
 """Counterexamples that the earlier independent inventory oracle cannot reject."""
-try:
-    from scripts.dev_state import dev_evidence_root
-except ModuleNotFoundError:  # Direct execution outside the checkout root.
-    from dev_state import dev_evidence_root
+from tests.strata_evidence_import import load_strata_evidence
 
-import importlib.util
-from pathlib import Path
-
-
-ARTIFACT = dev_evidence_root(Path(__file__).resolve().parents[1]) / 'release-evidence/strata-matrix-20261029/vision_binding.py'
-spec = importlib.util.spec_from_file_location('strata_binding_controls', ARTIFACT)
-binding = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(binding)
+binding = load_strata_evidence('vision_binding')
 
 
 def test_same_inventories_with_wrong_object_pairs_fail(tmp_path):

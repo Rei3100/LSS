@@ -1,18 +1,9 @@
 """A previous answer or the OLD_ field cannot satisfy fresh retrieval controls."""
-try:
-    from scripts.dev_state import dev_evidence_root
-except ModuleNotFoundError:  # Direct execution outside the checkout root.
-    from dev_state import dev_evidence_root
-
 import ast
-import importlib.util
-from pathlib import Path
 
+from tests.strata_evidence_import import load_strata_evidence
 
-ARTIFACT = dev_evidence_root(Path(__file__).resolve().parents[1]) / 'release-evidence/strata-matrix-20261029/context_nonce.py'
-spec = importlib.util.spec_from_file_location('strata_nonce_controls', ARTIFACT)
-nonce = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(nonce)
+nonce = load_strata_evidence('context_nonce')
 
 
 def test_counterfactual_pairs_change_only_the_target_value():
