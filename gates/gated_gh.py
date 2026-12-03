@@ -180,10 +180,10 @@ def main(argv=None, *, runner=run):
             return runner(command_argv(parts), cwd=cwd, input=input, **options)
 
         # owner/name comes from the machine, not the public tree (no account names in it).
-        REPOSITORY = os.environ["LSS_GITHUB_REPOSITORY"]
+        REPOSITORY = guard.required_environment("GITHUB_REPOSITORY")
         if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", REPOSITORY):
             raise ValueError("Invalid repository name")
-        repo = Path(os.environ["LSS_REPO_ROOT"]).resolve(strict=True)
+        repo = Path(guard.required_environment("REPO_ROOT")).resolve(strict=True)
         def git(*parts):
             return invoke(["git", "-C", str(repo), *parts], cwd=repo).stdout.strip()
         origin = git("remote", "get-url", "origin")
@@ -194,14 +194,14 @@ def main(argv=None, *, runner=run):
         if args.operation not in ("issue-create", "issue-comment", "issue-close", "issue-edit",
                                   "pr-comment", "comment-delete"):
             branch = git("symbolic-ref", "--short", "HEAD")
-            if (branch != os.environ["LSS_AGENT_BRANCH"] or
+            if (branch != guard.required_environment("AGENT_BRANCH") or
                     not re.fullmatch(r"(?:codex|claude)/[A-Za-z0-9][A-Za-z0-9._/-]*", branch)):
                 raise ValueError("Not the assigned agent branch")
             head = git("rev-parse", "HEAD")
             if not re.fullmatch(r"[0-9a-f]{40,64}", head):
                 raise ValueError("Invalid HEAD")
-        reporter = guard.Reporter(guard.load_denylist(Path(os.environ.get(
-            "LSS_PUBLISH_DENYLIST", guard.DEFAULT_DENYLIST))))
+        reporter = guard.Reporter(guard.load_denylist(Path(
+            guard.environment("PUBLISH_DENYLIST") or guard.DEFAULT_DENYLIST)))
         commands = []
         def outgoing(parts, text=None, *, allow_canary=False):
             reporter.text("<outgoing>", json.dumps(parts, ensure_ascii=False))
@@ -457,7 +457,7 @@ def main(argv=None, *, runner=run):
         return 0
     except (KeyError, TypeError, OSError, ValueError, guard.GuardError, subprocess.SubprocessError) as error:
         # A listing keeps stdout for thread lines only.
-        reason = (str(error) if isinstance(error, guard.ToolVerificationError)
+        reason = (str(error) if isinstance(error, (guard.ToolVerificationError, guard.MissingEnvironmentError))
                   else "Repository, identity, guard or command check failed")
         print(json.dumps({"result": "BLOCK", "reason": reason}),
               file=sys.stderr if getattr(args, "operation", None) == "thread-list" else sys.stdout)
