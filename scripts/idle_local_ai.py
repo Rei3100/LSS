@@ -419,7 +419,7 @@ class Runner:
                 reading = self.read_input()
             self.last_input = reading.tick
             owner_away = reading.seconds >= AWAY_APPS_IDLE_SECONDS and reason != "owner returned"
-            if self.apps.restore(reason, owner_away=owner_away):
+            if self.apps.restore(reason, owner_away=owner_away, seconds_since_input=reading.seconds):
                 self.restore_reason = None
                 return True
         except (OSError, ValueError) as exc:
@@ -560,16 +560,18 @@ class Runner:
             with self.lease.acquire(0, on_wait=no_wait, checkpoint=checkpoint):
                 checkpoint()
                 before = time.monotonic()
+                code = None
                 try:
                     code = self.run_model(work, checkpoint, job["trial"])
                 finally:
-                    metadata = work / "receipt.json"
-                    if metadata.is_file():
-                        receipt = json_read(metadata)
-                    # Save the patch before the judge can change the files in the copy.
-                    patch = work / "candidate.patch"
-                    if patch.is_file():
-                        candidate = patch.read_bytes()
+                    if code != DEFERRED:
+                        metadata = work / "receipt.json"
+                        if metadata.is_file():
+                            receipt = json_read(metadata)
+                        # Save the patch before the judge can change the files in the copy.
+                        patch = work / "candidate.patch"
+                        if patch.is_file():
+                            candidate = patch.read_bytes()
             if code == DEFERRED:
                 return "deferred"
             if code != 0:

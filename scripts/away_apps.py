@@ -1,4 +1,8 @@
-"""Free physical RAM by gracefully closing restorable apps in the owner's desktop."""
+"""Free physical RAM by gracefully closing restorable apps in the owner's desktop.
+
+Never add browsers, editors with in-memory drafts, or games to the closable
+list. Unsaved state cannot be detected reliably.
+"""
 from collections import defaultdict, deque
 from contextlib import ExitStack, closing, contextmanager
 import ctypes as C
@@ -21,8 +25,12 @@ POLICY_FILE = "idle-local-ai-away-apps-policy.json"
 RESTORE_FILE = "idle-local-ai-away-apps-restore.json"
 IO_SECONDS = 60
 CLOSE_SECONDS = 20
-RELAUNCH_SECONDS = 10
-RELAUNCH_ATTEMPTS = 3
+CLOSE_RETURN_SECONDS = 120
+RELAUNCH_SECONDS = 60
+RELAUNCH_RETRY_SECONDS = (60, 300, 900, 3600)
+RESTORE_MAX_AGE = 7 * 24 * 3600
+CLOSABLE_RULES = ("Never add browsers, editors with in-memory drafts, or games to the closable list. "
+                  "Unsaved state cannot be detected reliably.")
 DEFAULT_IO_BYTES_PER_MINUTE = 256 * 1024
 GAME_LAUNCHERS = frozenset({
     "steam.exe", "epicgameslauncher.exe",
@@ -113,6 +121,9 @@ class Restart:
     requested_at: float = 0
     attempts: int = 0
     relaunched: tuple[int, int, float] | None = None
+    requested_wall_at: float | None = None
+    return_deadline: float | None = None
+    retry_at: float | None = None
 
     def __post_init__(self):
         if (type(self.pid) is not int or self.pid <= 0 or type(self.created) is not int
@@ -122,7 +133,9 @@ class Restart:
                 or not isinstance(self.args, list)
                 or not all(isinstance(arg, str) and "\0" not in arg for arg in self.args)
                 or type(self.requested_at) not in (int, float) or not math.isfinite(self.requested_at)
-                or type(self.attempts) is not int or not 0 <= self.attempts <= RELAUNCH_ATTEMPTS):
+                or type(self.attempts) is not int or self.attempts < 0
+                or any(value is not None and (type(value) not in (int, float) or not math.isfinite(value))
+                       for value in (self.requested_wall_at, self.return_deadline, self.retry_at))):
             raise ValueError("Invalid app restore entry")
         if self.relaunched is not None:
             if (not self.attempts or not isinstance(self.relaunched, (tuple, list)) or len(self.relaunched) != 3
@@ -137,19 +150,20 @@ def unsaved(titles):
 
 
 class AwayApps:
-    def __init__(self, state, desktop, log, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, state, desktop, log, *, clock=time.monotonic, wall_clock=time.time, sleep=time.sleep):
         self.policy = state / POLICY_FILE
         self.journal = state / RESTORE_FILE
         self.desktop = desktop
         self.log = log
         self.clock = clock
+        self.wall_clock = wall_clock
         self.sleep = sleep
         self.unwritten_launches = {}
 
     def policy_settings(self):
         policy = read_json(self.policy, None)
         if policy is None and not self.policy.exists():
-            policy = {"protected": list(REQUIRED_PROTECTION), "closable": [],
+            policy = {"protected": list(REQUIRED_PROTECTION), "closable": [], "closable_rules": CLOSABLE_RULES,
                       "read_bytes_per_minute": DEFAULT_IO_BYTES_PER_MINUTE}
             pc_state.write_state(self.policy, policy)
         if not isinstance(policy, dict):
@@ -179,9 +193,12 @@ class AwayApps:
     def save(self, records):
         pc_state.write_state(self.journal, [asdict(record) for record in records])
 
-    def restore(self, reason, *, owner_away):
+    def restore(self, reason, *, owner_away, seconds_since_input=0):
         """Return whether all entries for this user have been resolved."""
         records = self.read_journal()
+        now = self.wall_clock()
+        returned_at = now - seconds_since_input
+        monotonic_now = self.clock()
         for index, record in enumerate(records):
             if record.owner != self.desktop.owner:
                 continue
@@ -196,10 +213,30 @@ class AwayApps:
 
             try:
                 record = self.unwritten_launches.get(key, record)
-                if self.desktop.running(record):
-                    if not owner_away:
-                        update(None)
-                        self.log("restore_dropped", app=app, reason="original process still running")
+                if record.requested_wall_at is None:
+                    # Older journals stored only uptime. Preserve the age when that reading is usable.
+                    age = monotonic_now - record.requested_at if 0 < record.requested_at <= monotonic_now else 0
+                    record = replace(record, requested_wall_at=now - age)
+                    update(record)
+                age = now - record.requested_wall_at
+                if age > RESTORE_MAX_AGE:
+                    update(None)
+                    self.unwritten_launches.pop(key, None)
+                    self.log("restore_dropped", app=app, reason="close request older than 7 days")
+                elif self.desktop.running(record):
+                    deadline = record.return_deadline
+                    if deadline is None:
+                        if owner_away:
+                            continue
+                        deadline = returned_at + CLOSE_RETURN_SECONDS
+                        before_return = returned_at - record.requested_wall_at
+                        if 0 <= before_return < CLOSE_RETURN_SECONDS and now < deadline:
+                            update(replace(record, return_deadline=deadline))
+                            continue
+                    elif now < deadline:
+                        continue
+                    update(None)
+                    self.log("restore_dropped", app=app, reason="original process still running")
                 else:
                     self.restore_exited(record, key, app, reason, update)
             except OSError:
@@ -207,37 +244,43 @@ class AwayApps:
         return not any(record is not None and record.owner == self.desktop.owner for record in records)
 
     def restore_exited(self, record, key, app, reason, update):
-        failure = "relaunch attempt did not finish"
-        if record.relaunched is None and record.attempts < RELAUNCH_ATTEMPTS:
-            record = replace(record, attempts=record.attempts + 1)
+        def retry_delay(attempts):
+            return RELAUNCH_RETRY_SECONDS[min(attempts, len(RELAUNCH_RETRY_SECONDS)) - 1]
+
+        failure = "no visible top-level window within 60 seconds"
+        if record.relaunched is None:
+            if record.retry_at is not None and self.wall_clock() < record.retry_at:
+                return
+            attempt = record.attempts + 1
+            record = replace(record, attempts=attempt, retry_at=self.wall_clock() + retry_delay(attempt))
             update(record)
+            started = self.clock()
             try:
                 pid, created = self.desktop.launch(record)
             except OSError:
-                failure = "could not start a running process"
+                failure = "could not start process"
             else:
-                record = replace(record, relaunched=(pid, created, self.clock()))
+                record = replace(record, relaunched=(pid, created, started))
                 self.unwritten_launches[key] = record
                 update(record)
                 self.unwritten_launches.pop(key, None)
         if record.relaunched is not None:
             pid, created, started = record.relaunched
-            remaining = RELAUNCH_SECONDS - (self.clock() - started)
-            if remaining > 0:
-                self.sleep(min(remaining, RELAUNCH_SECONDS))
-            if self.desktop.running(replace(record, pid=pid, created=created)):
-                update(None)
-                self.unwritten_launches.pop(key, None)
-                self.log("relaunched", app=app, reason=reason)
-                return
-            record = replace(record, relaunched=None)
-            failure = "relaunched process exited before verification"
-        if record.attempts >= RELAUNCH_ATTEMPTS:
-            update(None)
-            self.log("restore_dropped", app=app, reason=f"{failure} (attempt limit reached)")
-        else:
-            update(record)
-            self.log("relaunch_failed", app=app, reason=failure, attempt=record.attempts)
+            descendants = {}
+            deadline = started + RELAUNCH_SECONDS
+            while started <= self.clock() <= deadline:
+                if self.desktop.relaunch_visible(pid, created, descendants):
+                    update(None)
+                    self.unwritten_launches.pop(key, None)
+                    self.log("relaunched", app=app, reason=reason)
+                    return
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    break
+                self.sleep(min(1, remaining))
+        record = replace(record, relaunched=None, retry_at=self.wall_clock() + retry_delay(record.attempts))
+        update(record)
+        self.log("relaunch_failed", app=app, reason=failure, attempt=record.attempts)
         self.unwritten_launches.pop(key, None)
 
     def reclaim(self, need_ram, min_commit, checkpoint, log, *, before_post=lambda: True, allow_close=True):
@@ -359,11 +402,10 @@ class AwayApps:
             status = memory_status()
             if status != "shortfall":
                 return status == "ready"
-            record = replace(record, requested_at=self.clock())
-            self.save([*records, record])
-            records.append(record)
 
             def discard_unposted():
+                if not records or records[-1] is not record:
+                    return
                 records.pop()
                 try:
                     self.save(records)
@@ -371,19 +413,25 @@ class AwayApps:
                     self.log("restore_failed", app=app.name, reason="could not update app restore journal")
 
             def confirm():
-                nonlocal reason
+                nonlocal reason, record, journal_error
+                if memory_status() != "shortfall":
+                    return False
+                reason = skip_reason(app)
+                checkpoint()
+                if reason is not None:
+                    return False
+                # Window and process checks are complete. Persist the close time before the first post.
+                record = replace(record, requested_at=self.clock(), requested_wall_at=self.wall_clock())
                 try:
-                    if memory_status() != "shortfall":
-                        return False
-                    reason = skip_reason(app)
-                    checkpoint()
-                    return reason is None
-                except Exception:
-                    # Confirmation runs before any WM_CLOSE, including when input interrupts it.
-                    discard_unposted()
+                    self.save([*records, record])
+                except OSError as exc:
+                    journal_error = exc
                     raise
+                records.append(record)
+                return True
 
             reason = None
+            journal_error = None
             try:
                 closed = self.desktop.close(app, observe_close, timeout=CLOSE_SECONDS, confirm=confirm,
                                             before_post=before_post)
@@ -392,10 +440,11 @@ class AwayApps:
                     discard_unposted()
                 raise
             except CloseNotSent as exc:
-                records.pop()
-                self.save(records)
+                discard_unposted()
                 log("skipped", app=app.name, reason=reason or str(exc) or "app changed before WM_CLOSE")
-            except OSError:
+            except OSError as exc:
+                if exc is journal_error:
+                    raise
                 log("skipped", app=app.name, reason="close could not be verified")
             else:
                 if closed:
@@ -550,7 +599,7 @@ class WindowsDesktop:
             raise OSError("Process creation time unavailable")
         return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
 
-    def windows(self):
+    def windows(self, *, for_restore=False):
         windows = defaultdict(list)
 
         @self.enum_callback
@@ -564,8 +613,9 @@ class WindowsDesktop:
             cloaked = W.DWORD()
             self.cloak(hwnd, 14, C.byref(cloaked), C.sizeof(cloaked))
             style = self.style(hwnd, -20)  # GWL_EXSTYLE
-            main = self.visible(hwnd) and not cloaked.value and not self.window_owner(hwnd, 4) and (
-                not style & 0x80 or bool(style & 0x40000))  # GW_OWNER, TOOLWINDOW, APPWINDOW
+            visible = self.visible(hwnd) and not cloaked.value
+            main = visible and (for_restore or (not self.window_owner(hwnd, 4) and (
+                not style & 0x80 or bool(style & 0x40000))))  # GW_OWNER, TOOLWINDOW, APPWINDOW
             windows[pid.value].append((hwnd, title.value, name.value, main))
             return True
 
@@ -819,8 +869,41 @@ class WindowsDesktop:
         process = subprocess.Popen([record.exe, *record.args], executable=record.exe, cwd=record.cwd,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    startupinfo=startup)
-        with self.process(process.pid) as handle:
-            created = self.created(handle)
-        if process.poll() is not None:
-            raise OSError("Relaunched process exited at startup")
-        return process.pid, created
+        # Popen retains the process handle even when a launcher has already exited.
+        return process.pid, self.created(int(process._handle))
+
+    def relaunch_visible(self, pid, created, descendants):
+        from .local_llm import process_table
+
+        visible = {owner for owner, windows in self.windows(for_restore=True).items()
+                   if any(window[3] for window in windows)}
+        table = process_table()
+        children = self.process_children(table)
+        pending = [(child, stamp, None) for child, stamp in descendants.items()]
+        pending.append((pid, created, None))
+        seen = set()
+        while pending:
+            current, expected, parent_created = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if current in table:
+                try:
+                    with self.process(current) as handle:
+                        stamp = self.created(handle)
+                        if (expected is not None and stamp != expected
+                                or parent_created is not None and stamp < parent_created):
+                            continue
+                        if current in visible and self.sid(handle) == self.owner:
+                            return True
+                        if current != pid:
+                            descendants[current] = stamp
+                except OSError:
+                    continue
+            elif expected is not None:
+                # Toolhelp keeps the parent PID in a child after its parent exits.
+                stamp = expected
+            else:
+                continue
+            pending.extend((child, descendants.get(child), stamp) for child in children[current])
+        return False

@@ -26,7 +26,7 @@ class Desktop:
         self.launches = []
         self.refuse_close = set()
         self.refuse_launch = set()
-        self.crash_launch = set()
+        self.window_delay = 0
         self.launch_checks = []
         self.restarted = {}
         self.events = []
@@ -70,14 +70,14 @@ class Desktop:
         return away_apps.Restart(app.pid, app.created, app.exe, ["file with spaces", ""], r"C:\work", self.owner)
 
     def close(self, app, observe, *, timeout, confirm, before_post):
+        assert self.now >= 160 and timeout == 20
+        if not confirm():
+            raise away_apps.CloseNotSent
         records = json.loads((self.state / away_apps.RESTORE_FILE).read_text())
         assert records[-1]["pid"] == app.pid
         assert records[-1]["exe"] == app.exe
         assert records[-1]["args"] == ["file with spaces", ""]
         assert records[-1]["cwd"] == r"C:\work"
-        assert self.now >= 160 and timeout == 20
-        if not confirm():
-            raise away_apps.CloseNotSent
         if not before_post():
             raise away_apps.CloseInterrupted(False)
         self.close_attempts.append(app.name)
@@ -93,10 +93,6 @@ class Desktop:
         return True
 
     def running(self, record):
-        if record.pid in self.restarted:
-            original, started = self.restarted[record.pid]
-            self.launch_checks.append(self.now - started)
-            return original not in self.crash_launch
         return record.pid in self.running_pids
 
     def launch(self, record):
@@ -104,11 +100,18 @@ class Desktop:
             raise OSError("fake start failure")
         self.launches.append((record.exe, record.args, record.cwd))
         pid = 1000 + len(self.launches)
-        self.restarted[pid] = record.pid, self.now
+        self.running_pids.add(pid)
+        self.restarted[pid] = self.now
         return pid, record.created + 1
 
+    def relaunch_visible(self, pid, created, descendants):
+        elapsed = self.now - self.restarted[pid]
+        self.launch_checks.append(elapsed)
+        return elapsed >= self.window_delay
+
     def controller(self, log=None):
-        return away_apps.AwayApps(self.state, self, log or self.log, clock=self.clock, sleep=self.sleep)
+        return away_apps.AwayApps(self.state, self, log or self.log, clock=self.clock, wall_clock=self.clock,
+                                  sleep=self.sleep)
 
 
 def app(pid, name, memory=100, *, title="Example", protected=None):
@@ -154,7 +157,11 @@ def test_unlisted_apps_are_observed_but_never_closed(tmp_path, legacy_policy):
         idle_local_ai.json_write(manager.policy, {"protected": [], "read_bytes_per_minute": 1024 * 1024})
     else:
         manager.policy_settings()
-        assert idle_local_ai.json_read(manager.policy)["closable"] == []
+        policy = idle_local_ai.json_read(manager.policy)
+        assert policy["closable"] == []
+        note = policy["closable_rules"]
+        assert note in " ".join(away_apps.__doc__.split())
+        assert all(term in note for term in ("browsers", "editors with in-memory drafts", "games", "Unsaved state"))
 
     assert not manager.reclaim(5, 4, lambda: None, desktop.log)
     assert desktop.close_attempts == []
@@ -231,10 +238,31 @@ def test_timeout_keeps_app_running_and_uses_measured_ram(tmp_path):
     assert desktop.close_attempts == ["stays-open.exe", "exits.exe"]
     assert desktop.running_pids == {1}
     assert ("skipped", {"app": "stays-open.exe", "reason": "still running after WM_CLOSE"}) in desktop.events
-    assert manager.restore("owner returned", owner_away=False)
+    assert not manager.restore("owner returned", owner_away=False)
     assert desktop.launches == [(r"C:\apps\exits.exe", ["file with spaces", ""], r"C:\work")]
+    desktop.sleep(120)
+    assert manager.restore("owner returned", owner_away=False)
     assert manager.read_journal() == []
     assert ("restore_dropped", {"app": "stays-open.exe", "reason": "original process still running"}) in desktop.events
+
+
+def test_close_grace_uses_the_send_time_after_slow_window_checks(tmp_path):
+    desktop = Desktop(tmp_path, [app(1, "stays-open.exe")])
+    desktop.allow("stays-open.exe")
+    desktop.refuse_close.add(1)
+    close = desktop.close
+
+    def slow_close(*args, **kwargs):
+        desktop.sleep(125)
+        return close(*args, **kwargs)
+
+    desktop.close = slow_close
+    manager = desktop.controller()
+    assert not manager.reclaim(5, 4, lambda: None, desktop.log)
+    assert not manager.restore("owner returned", owner_away=False)
+    record, = manager.read_journal()
+    assert desktop.now - record.requested_wall_at == 20
+    assert record.return_deadline == desktop.now + 120
 
 
 def test_impossible_ram_requirement_does_not_close_any_apps(tmp_path):
@@ -271,11 +299,12 @@ def test_restart_restores_all_apps_and_keeps_failed_starts(tmp_path):
     restarted = desktop.controller()
     assert not restarted.restore("startup", owner_away=True)
     assert [(entry.pid, entry.attempts) for entry in restarted.read_journal()] == [(1, 1)]
-    assert ("relaunch_failed", {"app": "first.exe", "reason": "could not start a running process",
+    assert ("relaunch_failed", {"app": "first.exe", "reason": "could not start process",
                                 "attempt": 1}) in desktop.events
     assert ("relaunched", {"app": "second.exe", "reason": "startup"}) in desktop.events
 
     desktop.refuse_launch.clear()
+    desktop.sleep(60)
     assert desktop.controller().restore("startup", owner_away=True)
     assert restarted.read_journal() == []
     assert len(desktop.launches) == 2
@@ -299,34 +328,73 @@ def test_restart_keeps_an_in_flight_close_until_it_can_check_the_outcome(tmp_pat
     desktop.running_pids.clear()
     assert restarted.restore("startup", owner_away=True)
     assert len(desktop.launches) == 1
-    assert desktop.launch_checks == [10]
+    assert desktop.launch_checks == [0]
 
 
-def test_relaunch_that_exits_is_retried_at_most_three_times_across_restarts(tmp_path):
+def test_relaunch_keeps_retrying_with_persisted_backoff_across_restarts(tmp_path):
     desktop = Desktop(tmp_path)
-    desktop.crash_launch.add(1)
+    desktop.refuse_launch.add(1)
     desktop.controller().save([desktop.restart_info(app(1, "failing.exe"))])
 
-    for attempt in (1, 2):
+    for attempt, delay in enumerate((60, 300, 900, 3600, 3600), 1):
         manager = desktop.controller()
         assert not manager.restore("startup", owner_away=True)
         record, = manager.read_journal()
         assert record.attempts == attempt and record.relaunched is None
-        assert len(desktop.launches) == attempt
+        assert record.retry_at == desktop.now + delay
+        desktop.sleep(delay - 1)
+        assert not desktop.controller().restore("owner returned", owner_away=False)
+        assert manager.read_journal() == [record]
+        desktop.sleep(1)
+
+    desktop.refuse_launch.clear()
     manager = desktop.controller()
     assert manager.restore("owner returned", owner_away=False)
     assert manager.read_journal() == []
-    assert manager.restore("startup", owner_away=False)
-    assert desktop.launch_checks == [10, 10, 10]
-    assert len(desktop.launches) == 3
+    assert len(desktop.launches) == 1
+
+
+def test_running_relaunch_without_a_window_is_kept_and_retried(tmp_path):
+    desktop = Desktop(tmp_path)
+    desktop.window_delay = 61
+    manager = desktop.controller()
+    manager.save([desktop.restart_info(app(1, "starting.exe"))])
+
+    assert not manager.restore("startup", owner_away=True)
+    assert desktop.launch_checks == list(range(61))
+    assert desktop.running_pids == {1001}
     assert not any(event == "relaunched" for event, _ in desktop.events)
-    assert ("restore_dropped", {"app": "failing.exe",
-                               "reason": "relaunched process exited before verification (attempt limit reached)"}
-            ) in desktop.events
+    assert ("relaunch_failed", {"app": "starting.exe", "reason": "no visible top-level window within 60 seconds",
+                                "attempt": 1}) in desktop.events
+    record, = manager.read_journal()
+    assert record.relaunched is None and record.retry_at == desktop.now + 60
+
+    desktop.sleep(60)
+    desktop.window_delay = 60
+    assert desktop.controller().restore("startup", owner_away=True)
+    assert manager.read_journal() == []
+    assert len(desktop.launches) == 2
+    assert desktop.launch_checks[-1] == 60
+
+
+def test_failed_relaunch_expires_only_when_older_than_seven_days(tmp_path):
+    desktop = Desktop(tmp_path)
+    manager = desktop.controller()
+    record = desktop.restart_info(app(1, "failing.exe"))
+    manager.save([replace(record, requested_wall_at=desktop.now, attempts=170,
+                          retry_at=desktop.now + 8 * 86400)])
+    desktop.sleep(7 * 86400)
+    assert not manager.restore("startup", owner_away=True)
+    desktop.sleep(1)
+    assert desktop.controller().restore("startup", owner_away=True)
+    assert manager.read_journal() == []
+    assert not desktop.launches
+    assert ("restore_dropped", {"app": "failing.exe", "reason": "close request older than 7 days"}) in desktop.events
 
 
 def test_runner_restart_resumes_a_relaunch_that_is_already_in_progress(tmp_path):
     desktop = Desktop(tmp_path)
+    desktop.window_delay = 5
     manager = desktop.controller()
     record = desktop.restart_info(app(1, "starting.exe"))
     pid, created = desktop.launch(record)
@@ -334,7 +402,7 @@ def test_runner_restart_resumes_a_relaunch_that_is_already_in_progress(tmp_path)
     desktop.sleep(3)
 
     assert desktop.controller().restore("startup", owner_away=True)
-    assert desktop.launch_checks == [10]
+    assert desktop.launch_checks == [3, 4, 5]
     assert len(desktop.launches) == 1
     assert manager.read_journal() == []
 
@@ -357,7 +425,7 @@ def test_restore_journal_write_failure_does_not_launch_a_duplicate(tmp_path, mon
     monkeypatch.setattr(manager, "save", save)
     assert manager.restore("startup", owner_away=True)
     assert manager.read_journal() == []
-    assert desktop.launch_checks == [10]
+    assert desktop.launch_checks == [0]
     assert len(desktop.launches) == 1
 
 
@@ -506,22 +574,55 @@ def test_windows_launch_uses_exact_arguments_and_normal_window(monkeypatch):
     calls = []
     def popen(argv, **options):
         calls.append((argv, options))
-        return SimpleNamespace(pid=10, poll=lambda: None)
+        return SimpleNamespace(pid=10, _handle=15)
 
     monkeypatch.setattr(away_apps.subprocess, "Popen", popen)
-    monkeypatch.setattr(desktop, "process", nullcontext)
-    monkeypatch.setattr(desktop, "created", lambda pid: pid + 5)
+    monkeypatch.setattr(desktop, "created", lambda handle: handle + 5)
     monkeypatch.setattr(away_apps.subprocess, "STARTUPINFO", lambda: SimpleNamespace(dwFlags=0), raising=False)
     monkeypatch.setattr(away_apps.subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
     record = away_apps.Restart(1, 1, r"C:\app\example.exe", ["path with spaces", ""], r"C:\work", "owner")
 
-    assert desktop.launch(record) == (10, 15)
+    assert desktop.launch(record) == (10, 20)
 
     (argv, options), = calls
     assert argv == [record.exe, *record.args]
     assert options["cwd"] == record.cwd and options["executable"] == record.exe
     assert options["startupinfo"].dwFlags & 1 and options["startupinfo"].wShowWindow == 1
     assert not options.get("shell") and not options.get("creationflags")
+
+
+def test_windows_relaunch_accepts_a_visible_child_after_a_launcher_exits(monkeypatch):
+    desktop = object.__new__(away_apps.WindowsDesktop)
+    desktop.owner = "owner"
+    table = {10: (0, "launcher.exe"), 20: (10, "helper.exe"), 30: (0, "unrelated.exe")}
+    created = {10: 100, 20: 110, 30: 120}
+    windows = {20: [(2, "Hidden helper", "", False)], 30: [(3, "Unrelated", "", True)]}
+
+    def desktop_windows(*, for_restore):
+        assert for_restore
+        return windows
+
+    monkeypatch.setattr(local_llm, "process_table", lambda: table)
+    monkeypatch.setattr(desktop, "process", nullcontext)
+    monkeypatch.setattr(desktop, "created", created.__getitem__)
+    monkeypatch.setattr(desktop, "sid", lambda _: "owner")
+    monkeypatch.setattr(desktop, "windows", desktop_windows)
+    descendants = {}
+
+    assert not desktop.relaunch_visible(10, 100, descendants)
+    del table[20]
+    del table[10]
+    table[40] = (20, "app.exe")
+    created[40] = 130
+    windows[40] = [(4, "App", "", True)]
+    assert desktop.relaunch_visible(10, 100, descendants)
+    assert not desktop.relaunch_visible(10, 100, {})
+
+    table[40] = (10, "app.exe")
+    assert desktop.relaunch_visible(10, 100, {})
+    table[10] = (0, "unrelated.exe")
+    created[10] = 125
+    assert not desktop.relaunch_visible(10, 100, {})
 
 
 class Lease:
@@ -659,6 +760,30 @@ def test_admission_receipt_sharing_violation_leaves_trial_queued(tmp_path, monke
     assert "FAIL" not in output
 
 
+def test_deferral_with_unreadable_model_receipt_leaves_trial_queued(tmp_path, monkeypatch):
+    desktop = Desktop(tmp_path)
+
+    def model(work, checkpoint):
+        idle_local_ai.json_write(work / "admission.json", {"reason": "RAM", "need_ram": 5, "min_commit": 4})
+        idle_local_ai.json_write(work / "receipt.json", {"engine": "fake"})
+        return idle_local_ai.DEFERRED
+
+    original = Path.read_text
+
+    def locked_receipt(path, *args, **kwargs):
+        if path.name == "receipt.json":
+            raise PermissionError(13, "sharing violation", str(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locked_receipt)
+    runner = make_runner(tmp_path, desktop, model, lambda: idle_local_ai.InputReading(1, 300))
+    trial, = runner.queue.jobs()
+    assert runner.run_job(trial) == "deferred"
+    assert runner.queue.jobs() == [trial]
+    assert runner.queue.records() == []
+    assert any(row.get("event") == "admission_deferred" for row in strata_ledger._rows(runner.ledger))
+
+
 @pytest.mark.parametrize(("when", "returned"), [
     ("confirm", idle_local_ai.InputReading(2, 0)),
     ("enumerate", idle_local_ai.InputReading(2, 0)),
@@ -708,7 +833,7 @@ def test_owner_input_at_post_time_stops_closing_and_restores_apps(
 
     assert runner.run_job(trial) == "requeued"
     assert posts == ([(10, 0x0010, 0, 0)] if when == "post" else [])
-    assert runner.apps.read_journal() == []
+    assert [record.pid for record in runner.apps.read_journal()] == ([1] if when == "post" else [])
     assert [launch[0] for launch in desktop.launches] == [r"C:\apps\first.exe"]
     assert runner.queue.jobs() == [trial]
 
@@ -760,7 +885,8 @@ def test_new_runner_restores_before_doing_any_work(tmp_path):
     assert any(row.get("reason") == "startup" for row in strata_ledger._rows(runner.ledger))
 
 
-def test_owner_return_interrupts_close_wait_and_drops_the_running_app(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exits_during_grace", [True, False])
+def test_owner_return_interrupts_close_wait_and_tracks_the_running_app(tmp_path, monkeypatch, exits_during_grace):
     desktop = Desktop(tmp_path, [app(1, "first.exe", 400), app(2, "second.exe", 300), app(3, "third.exe")])
     desktop.allow("first.exe", "second.exe", "third.exe")
     desktop.refuse_close.add(2)
@@ -780,19 +906,31 @@ def test_owner_return_interrupts_close_wait_and_drops_the_running_app(tmp_path, 
     trial, = runner.queue.jobs()
 
     assert runner.run_job(trial) == "requeued"
-    assert desktop.now == 171
+    assert desktop.now == 161
     assert desktop.close_attempts == ["first.exe", "second.exe"]
-    assert runner.apps.read_journal() == []
+    record, = runner.apps.read_journal()
+    assert record.pid == 2 and record.return_deadline == desktop.now + 120
     assert [launch[0] for launch in desktop.launches] == [r"C:\apps\first.exe"]
 
-    desktop.running_pids.remove(2)
-    desktop.sleep(idle_local_ai.RETRY_SECONDS)
+    desktop.sleep(90)
+    reading = idle_local_ai.InputReading(3, 0)
+    runner.poll_owner()
+    assert runner.apps.read_journal() == [record]
+    if exits_during_grace:
+        desktop.running_pids.remove(2)
+        desktop.sleep(29)
+        reading = idle_local_ai.InputReading(4, 0)
+    else:
+        desktop.sleep(30)
     runner.poll_owner()
 
-    assert [launch[0] for launch in desktop.launches] == [r"C:\apps\first.exe"]
+    launches = [r"C:\apps\first.exe"]
+    if exits_during_grace:
+        launches.append(r"C:\apps\second.exe")
+    assert [launch[0] for launch in desktop.launches] == launches
     assert runner.apps.read_journal() == []
     assert any(row.get("event") == "restore_dropped" and row.get("app") == "second.exe"
-               for row in strata_ledger._rows(runner.ledger))
+               for row in strata_ledger._rows(runner.ledger)) == (not exits_during_grace)
 
 
 def test_runner_polls_late_exit_while_owner_remains_away(tmp_path, monkeypatch):
@@ -815,25 +953,48 @@ def test_runner_polls_late_exit_while_owner_remains_away(tmp_path, monkeypatch):
     desktop.running_pids.clear()
     desktop.sleep(idle_local_ai.RETRY_SECONDS)
     runner.poll_owner()
-    assert desktop.launch_checks == [10]
+    assert desktop.launch_checks == [0]
     assert runner.apps.read_journal() == []
 
 
-@pytest.mark.parametrize(("idle", "setup_available", "expected"), [
-    (300, True, 2),
-    (0, True, 0),
-    (0, False, 2),
+@pytest.mark.parametrize(("seconds_since_close", "expected"), [(119, False), (120, True)])
+def test_return_grace_uses_input_time_and_survives_runner_restart(tmp_path, seconds_since_close, expected):
+    desktop = Desktop(tmp_path, [app(1, "slow.exe")])
+    controller = desktop.controller()
+    controller.save([replace(desktop.restart_info(desktop.candidates[0]), requested_wall_at=desktop.now)])
+    desktop.sleep(seconds_since_close)
+    returned_at = desktop.now
+    desktop.sleep(20)
+    runner = make_runner(tmp_path, desktop, lambda *_: pytest.fail("unexpected model start"),
+                         lambda: idle_local_ai.InputReading(1, 20))
+
+    assert runner.restore_apps("startup") is expected
+    if expected:
+        assert controller.read_journal() == []
+    else:
+        record, = controller.read_journal()
+        assert record.return_deadline == returned_at + 120
+        desktop.sleep(100)
+        assert desktop.controller().restore("startup", owner_away=False)
+        assert controller.read_journal() == []
+
+
+@pytest.mark.parametrize(("idle", "age", "setup_available", "expected"), [
+    (300, 601, True, 2),
+    (0, 601, True, 0),
+    (0, 10, True, 2),
+    (0, 601, False, 2),
 ])
 def test_once_reports_pending_restores_with_a_nonzero_exit(
-        tmp_path, monkeypatch, capsys, idle, setup_available, expected):
+        tmp_path, monkeypatch, capsys, idle, age, setup_available, expected):
     desktop = Desktop(tmp_path, [app(1, "slow.exe")])
     runner = make_runner(tmp_path, desktop, lambda *_: pytest.fail("unexpected model start"),
                          lambda: idle_local_ai.InputReading(1, idle))
     idle_local_ai.json_write(runner.queue.path, [])
-    entry = replace(desktop.restart_info(desktop.candidates[0]), requested_at=desktop.clock())
+    entry = replace(desktop.restart_info(desktop.candidates[0]), requested_wall_at=desktop.clock())
     controller = runner.apps
     controller.save([entry])
-    desktop.sleep(601)
+    desktop.sleep(age)
     runner.apps = None
 
     def open_desktop():
@@ -849,7 +1010,7 @@ def test_once_reports_pending_restores_with_a_nonzero_exit(
 
     assert idle_local_ai.main(["--once"]) == expected
     assert ("app restore entries are still pending" in capsys.readouterr().err) == bool(expected)
-    assert controller.read_journal() == ([entry] if expected else [])
+    assert [record.pid for record in controller.read_journal()] == ([1] if expected else [])
     assert desktop.launches == []
 
 
