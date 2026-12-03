@@ -21,9 +21,10 @@ def version_tests():
     def result():
         spec = importlib.util.spec_from_file_location("version_trial", target)
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
-        return unittest.TextTestRunner().run(suite)
+        with patch.dict(sys.modules, {spec.name: module}):
+            spec.loader.exec_module(module)
+            suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+            return unittest.TextTestRunner().run(suite)
 
     baseline = result()
     assert baseline.testsRun, "No unittest tests discovered"
@@ -31,20 +32,38 @@ def version_tests():
 
     parse_version = strata_pin.version_tuple
 
+    def change_component(text, index=None):
+        version = list(parse_version(text))
+        if index is None:
+            index = len(version) // 2
+        version[index] += 1
+        return tuple(version)
+
+    def ignore_empty_component(text):
+        parts = text.split(".")
+        if parts[0] and parts[-1] and parts.count("") == 1:
+            parts.remove("")
+            return parse_version(".".join(parts))
+        return parse_version(text)
+
     def accept_noninteger_component(text):
         try:
             return parse_version(text)
         except ValueError:
-            if "" in text.split("."):
+            if "." not in text or "" in text.split("."):
                 raise
             return ()
 
     for problem, mutant in (
         ("drops trailing components", lambda text: parse_version(text)[:1]),
         ("reorders components", lambda text: parse_version(text)[::-1]),
-        ("ignores empty components", lambda text: parse_version(".".join(part for part in text.split(".") if part))),
+        ("changes the first component", lambda text: change_component(text, 0)),
+        ("changes the middle component", change_component),
+        ("changes the last component", lambda text: change_component(text, -1)),
+        ("ignores empty components", ignore_empty_component),
         ("accepts noninteger components", accept_noninteger_component),
     ):
+        mutant.__name__ = parse_version.__name__
         with patch.object(strata_pin, "version_tuple", mutant):
             changed = result()
         assert changed.failures or changed.errors, f"Draft tests missed a version_tuple that {problem}"
