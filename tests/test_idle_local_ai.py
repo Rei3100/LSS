@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -426,3 +427,26 @@ def test_path_list_rejects_devices_with_padded_stems_and_trailing_spaces_or_dots
 def test_path_list_accepts_regular_names_similar_to_windows_devices():
     names = ["scripts/console.py", "scripts/AUXiliary.py", "scripts/COM0.txt", "scripts/LPT10.txt", "scripts/.NUL"]
     assert subject.path_list(names) == names
+
+
+
+@pytest.mark.parametrize("job", [job for job in json.loads(
+    (Path(__file__).resolve().parents[1] / "scripts" / "idle_local_ai_jobs.json").read_text(encoding="utf-8"))
+    if "argv" in job["check"]], ids=lambda job: job["id"])
+def test_bundled_judges_import_inside_the_trial_copy(job, tmp_path):
+    # Build the copy the runner builds, with the current files (or an empty file) as the candidate, and run the
+    # judge without the caller's Python path: a judge that cannot import there fails every model.
+    root = Path(__file__).resolve().parents[1]
+    subject.copy_inputs(job, tmp_path, root)
+    files = {name: (root / name).read_text(encoding="utf-8") if (root / name).exists() else ""
+             for name in job["outputs"]}
+    subject.write_candidate(tmp_path, job["outputs"], json.dumps({"files": files}))
+    keys = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in keys}
+    env.update({key: str(tmp_path) for key in ("TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE")})
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    argv = [sys.executable if arg == "{python}" else arg for arg in job["check"]["argv"]]
+    result = subprocess.run(argv, cwd=tmp_path / "copy", env=env, capture_output=True, text=True, timeout=120,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert "ModuleNotFoundError" not in result.stderr and "ImportError" not in result.stderr, result.stderr
+    assert "FileNotFoundError" not in result.stderr, result.stderr
