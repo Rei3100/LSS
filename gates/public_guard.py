@@ -16,8 +16,22 @@ import subprocess
 import sys
 import tempfile
 
-DEFAULT_DENYLIST = (str(Path(os.environ["LSS_PRIVATE_ROOT"]) / "publish-denylist.txt")
-                    if os.environ.get("LSS_PRIVATE_ROOT") else "")
+ENVIRONMENT_NAMES = frozenset({
+    "GITHUB_REPOSITORY", "REPO_ROOT", "AGENT_BRANCH", "PUBLISH_DENYLIST",
+    "PRIVATE_ROOT", "DEPLOY_GATE_HOME",
+})
+
+
+def environment(name, env=None):
+    """Read a gate setting, treating empty values as unset."""
+    if name not in ENVIRONMENT_NAMES:
+        raise ValueError("Unknown gate environment setting")
+    source = os.environ if env is None else env
+    return source.get("DEVENV_" + name) or source.get("LSS_" + name) or None
+
+
+_private_root = environment("PRIVATE_ROOT")
+DEFAULT_DENYLIST = str(Path(_private_root) / "publish-denylist.txt") if _private_root else ""
 POLICY_NAME = ".publish-allow.json"
 WORD_PREFIX = "word:"
 OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -99,6 +113,17 @@ def _encodings(term: str) -> set[bytes]:
 
 class GuardError(Exception):
     """An incomplete check; messages must never contain input values."""
+
+
+class MissingEnvironmentError(GuardError):
+    """A required gate setting was unset under both names."""
+
+
+def required_environment(name):
+    value = environment(name)
+    if value is None:
+        raise MissingEnvironmentError(f"Set DEVENV_{name} (LSS_{name})")
+    return value
 
 
 class ToolVerificationError(ValueError):
@@ -608,8 +633,8 @@ def scan(repo: Path, tree_ish: str | None = None, staged: bool = False,
               "object_oid": None, "commit_oid": None, "allowlist_sha256": None,
               "files_checked": 0, "counts": {}, "findings": []}
     try:
-        reporter.literals = load_denylist(denylist or Path(os.environ.get(
-            "LSS_PUBLISH_DENYLIST", DEFAULT_DENYLIST)))
+        reporter.literals = load_denylist(denylist or Path(
+            environment("PUBLISH_DENYLIST") or DEFAULT_DENYLIST))
         require_plain_path(repo)
         repo = repo.absolute()
         if staged:

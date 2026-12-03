@@ -2,7 +2,7 @@
 
 - `AN_STATE_DIR` selects application state. Keep the SQLite catalogue, derived files and WebView2 data on this machine. The application identifier is `local.audio-next`.
 - `AN_WORKER_PYTHON` and `AN_MODELS_DIR` select the worker interpreter and model assets for development and legacy installations. A bundled release uses its own runtime and models. Runtime and model artifacts stay in local storage.
-- `DEVENV_DEV_STATE` contains development records. `DEVENV_PRIVATE_ROOT` contains private operational notes and publication policy inputs. During the move to the `DEVENV_` names the development scripts also read the former names (`LSS_DEV_STATE`, `LSS_PRIVATE_ROOT` and the other `LSS_` variables listed in `scripts/devenv_vars.py`); when both names locate protected state with different values, the script stops. The gates still read only `LSS_PRIVATE_ROOT`. Use separate temporary application state and fixtures for tests. Keep acceptance records in `AN_EVIDENCE_DIR`.
+- `DEVENV_DEV_STATE` contains development records. `DEVENV_PRIVATE_ROOT` contains private operational notes and publication policy inputs. During the move to the `DEVENV_` names the development scripts also read the former names (`LSS_DEV_STATE`, `LSS_PRIVATE_ROOT` and the other `LSS_` variables listed in `scripts/devenv_vars.py`). Scripts stop when the two names of a protected setting in that module specify different values. The publication gates read `DEVENV_PRIVATE_ROOT` to locate their private inputs. Use separate temporary application state and fixtures for tests. Keep acceptance records in `AN_EVIDENCE_DIR`.
 - Use `CARGO_TARGET_DIR` for external Cargo build output. Use Vite's outDir option for a frontend build intended for standalone verification.
 
 ## Prepare a local release
@@ -44,7 +44,7 @@
 
 3. Independently verify the clean integrated build and the acceptance evidence for the same bundle identity. An administrator verifies the main commit through a trusted channel and installs the gate from that commit with PowerShell 7. Supply `-TrustedMain`, `-Repository`, `-DeployRoot`, an administrator-controlled Python 3.11+ via `-Python`, and `-ApprovalFile`. The approval file maps each authorized bundle identity to an object containing the full `source_commit`, the `acceptance_sha256`, and `independent_review: true`. Add an entry only after verifying the build record, receipt and independent review together. Keep the selected and rollback approvals when rotating the installation. Install to a fresh directory under an administrator-controlled parent. To replace an existing installation, have the administrator publish the completed copy at the configured location while the gate is idle. Use a current trusted main commit when authorizing newer builds.
 
-4. The installed gate is in `C:\ProgramData\DevEnv\gates` (administrator-owned, see `gates/ENTRY_POINTS.md`); `LSS_DEPLOY_GATE_HOME` overrides it only for a test installation. Check and apply from the candidate's repository. The same protected gate authorizes both deployment and rollback. The deploy root is fixed by the administrator's installation.
+4. The installed gate is in `C:\ProgramData\DevEnv\gates` (administrator-owned, see `gates/ENTRY_POINTS.md`). Use `DEVENV_DEPLOY_GATE_HOME` to select a test installation. Check and apply from the candidate's repository. The same protected gate authorizes both deployment and rollback. The deploy root is fixed by the administrator's installation.
 
    ```powershell
    pwsh -NoProfile -File scripts/deploy_local.ps1 -Candidate $env:AN_RELEASE_CANDIDATE -CheckOnly

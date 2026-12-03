@@ -1611,7 +1611,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/CI.md": {
-      "blob_oid": "9967d324af2621c07331be80e5560c979d4798cb",
+      "blob_oid": "d4aadeafde201333461fbf710046506c1b4d4066",
       "reason": "Publication guidance based on repository documents and gate code."
     },
     "docs/dev/CORPUS_AND_EVIDENCE.md": {
@@ -1619,7 +1619,7 @@
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/DATA_LIFECYCLE.md": {
-      "blob_oid": "6fca20a37a465b619219b0695971c7d4200343cc",
+      "blob_oid": "8b637c30a89d1fa937b343d0d93a3681a6567357",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
     },
     "docs/dev/RESEARCH_TESTS.md": {

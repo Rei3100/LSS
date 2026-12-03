@@ -30,6 +30,8 @@ HEAD = "a" * 40
 def publication(tmp_path, monkeypatch):
     deny = tmp_path / "synthetic-denylist.txt"
     deny.write_text("synthetic-" + "private-phrase\n", encoding="utf-8")
+    for name in ("REPO_ROOT", "AGENT_BRANCH", "GITHUB_REPOSITORY", "PUBLISH_DENYLIST"):
+        monkeypatch.delenv("DEVENV_" + name, raising=False)
     monkeypatch.setenv("LSS_REPO_ROOT", str(tmp_path))
     monkeypatch.setenv("LSS_AGENT_BRANCH", "codex/test")
     monkeypatch.setenv("LSS_GITHUB_REPOSITORY", "example-owner/LSS")
@@ -263,11 +265,34 @@ def test_exact_pr_dry_run_and_snapshot(publication, tmp_path, capsys):
     assert all(argv[0] == "git" for argv, _ in calls)
 
 
-def test_exact_push_dry_run(publication, tmp_path, capsys):
+@pytest.mark.parametrize("settings", ["new", "old", "both", "empty-new"])
+def test_exact_push_dry_run(publication, tmp_path, capsys, monkeypatch, settings):
     runner, _, _ = publication
+    for name, other in {
+        "REPO_ROOT": str(tmp_path / "other"),
+        "AGENT_BRANCH": "codex/other",
+        "GITHUB_REPOSITORY": "example-owner/other",
+        "PUBLISH_DENYLIST": str(tmp_path / "other-denylist.txt"),
+    }.items():
+        old = "LSS_" + name
+        if settings in ("new", "both", "empty-new"):
+            monkeypatch.setenv("DEVENV_" + name, "" if settings == "empty-new" else os.environ[old])
+        if settings == "new":
+            monkeypatch.delenv(old)
+        elif settings == "both":
+            monkeypatch.setenv(old, other)
     assert gh.main(["--dry-run", "push"], runner=runner) == 0
     assert json.loads(capsys.readouterr().out) == {"argv": ["git", "-C", str(tmp_path.resolve()), "push", "origin",
         HEAD + ":refs/heads/codex/test"], "stdin": None}
+
+
+def test_missing_publication_setting_names_both_variables(publication, capsys, monkeypatch):
+    runner, calls, _ = publication
+    monkeypatch.delenv("LSS_GITHUB_REPOSITORY")
+    assert gh.main(["--dry-run", "push"], runner=runner) == 1
+    reason = json.loads(capsys.readouterr().out)["reason"]
+    assert reason == "Set DEVENV_GITHUB_REPOSITORY (LSS_GITHUB_REPOSITORY)"
+    assert not calls
 
 
 @pytest.mark.parametrize("urls", ["", "https://example.invalid/other.git",
@@ -324,16 +349,50 @@ def test_review_record_transports_unresolved_findings():
     assert json.loads(block.splitlines()[1]) == record
 
 
-def test_default_denylist_uses_private_root_and_missing_stays_closed(tmp_path, monkeypatch, former_state_names_only):
+@pytest.mark.parametrize("new, old", [(True, False), (False, True), (True, True)])
+def test_default_denylist_uses_private_root_and_missing_stays_closed(tmp_path, monkeypatch, new, old):
     import runpy
-    monkeypatch.delenv("LSS_PUBLISH_DENYLIST", raising=False)
-    monkeypatch.setenv("LSS_PRIVATE_ROOT", str(tmp_path))
+    for prefix in ("DEVENV_", "LSS_"):
+        monkeypatch.delenv(prefix + "PUBLISH_DENYLIST", raising=False)
+        monkeypatch.delenv(prefix + "PRIVATE_ROOT", raising=False)
+    if new:
+        monkeypatch.setenv("DEVENV_PRIVATE_ROOT", str(tmp_path))
+    if old:
+        monkeypatch.setenv("LSS_PRIVATE_ROOT", str(tmp_path / "other" if new else tmp_path))
     loaded = runpy.run_path(str(ROOT / "gates/public_guard.py"))
     assert Path(loaded["DEFAULT_DENYLIST"]) == tmp_path / "publish-denylist.txt"
     assert loaded["scan"](tmp_path)["result"] != "PASS"
-    monkeypatch.delenv("LSS_PRIVATE_ROOT")
+    monkeypatch.delenv("DEVENV_PRIVATE_ROOT", raising=False)
+    monkeypatch.delenv("LSS_PRIVATE_ROOT", raising=False)
     loaded = runpy.run_path(str(ROOT / "gates/public_guard.py"))
     assert loaded["scan"](tmp_path)["result"] != "PASS"
+
+
+@pytest.mark.parametrize("settings", ["new", "old", "both"])
+def test_surface_scan_uses_configured_repository_and_private_root(tmp_path, monkeypatch, settings):
+    private = tmp_path / "private"
+    private.mkdir()
+    denylist = private / "publish-denylist.txt"
+    denylist.write_text("synthetic scan term\n", encoding="utf-8")
+    repo = "example-owner/scan"
+    for prefix in ("DEVENV_", "LSS_"):
+        for name in ("GITHUB_REPOSITORY", "PRIVATE_ROOT", "PUBLISH_DENYLIST"):
+            monkeypatch.delenv(prefix + name, raising=False)
+    if settings in ("new", "both"):
+        monkeypatch.setenv("DEVENV_GITHUB_REPOSITORY", repo)
+        monkeypatch.setenv("DEVENV_PRIVATE_ROOT", str(private))
+    if settings in ("old", "both"):
+        monkeypatch.setenv("LSS_GITHUB_REPOSITORY", repo if settings == "old" else "example-owner/other")
+        monkeypatch.setenv("LSS_PRIVATE_ROOT", str(private if settings == "old" else tmp_path / "other"))
+
+    def runner(argv):
+        assert argv[-1] == "repos/" + repo
+        return SimpleNamespace(stdout="HTTP/1.1 404 Not Found\n\n{}", returncode=1)
+
+    assert module("surface_scan").main([], runner=runner) == 0
+    result_path, = (private / "run" / "scan").glob("*.json")
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["repo"] == repo and result["status"] == "not_published"
 
 
 @pytest.mark.parametrize("ref", ["refs/heads/main", "refs/heads/codex/test", "refs/heads/claude/test-2/sub"])
