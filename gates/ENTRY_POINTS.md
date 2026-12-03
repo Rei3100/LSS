@@ -17,7 +17,7 @@ Use PowerShell 7. Preview without elevation or mutation:
 
 An administrator supplies the independently verified main commit with `-TrustedMain`,
 the repository with `-Repository`, and the release inputs `-DeployRoot` and
-`-ApprovalFile`. The default target is `C:\ProgramData\DevEnv\gates`; `LSS_DEPLOY_GATE_HOME` overrides it
+`-ApprovalFile`. The default target is `C:\ProgramData\DevEnv\gates`; `DEVENV_DEPLOY_GATE_HOME` overrides it
 for a test installation. The agent permission settings do not pre-approve the entry points: a
 pre-approved fixed path could be created by the ordinary user before the first installation.
 Create `C:\ProgramData\DevEnv` once with Administrators as owner and Administrators and SYSTEM as
@@ -46,15 +46,19 @@ to use PATH.
 
 ## GitHub publication
 
-Set `LSS_REPO_ROOT` to the intended checkout. Origin and every effective push URL
-must be the HTTPS or SSH `.git` URL of `LSS_GITHUB_REPOSITORY` (`owner/name`, set on
+Set `DEVENV_REPO_ROOT` to the intended checkout. Origin and every effective push URL
+must be the HTTPS or SSH `.git` URL of `DEVENV_GITHUB_REPOSITORY` (`owner/name`, set on
 the machine, never in this tree). Branch-bound operations require the assigned
-`codex/...` or `claude/...` branch in `LSS_AGENT_BRANCH` to be checked out. Issue
+`codex/...` or `claude/...` branch in `DEVENV_AGENT_BRANCH` to be checked out. Issue
 operations, `pr-comment` and `comment-delete` also work from main without that
 variable. Set
-`LSS_PUBLISH_DENYLIST` to the private nonempty literal list, or use the public
+`DEVENV_PUBLISH_DENYLIST` to the private nonempty literal list, or use the public
 guard's default. Missing configuration, guard errors and command failures block.
 No denylist content or rejected body is printed.
+
+For these gate settings, including `DEVENV_PRIVATE_ROOT` and
+`DEVENV_DEPLOY_GATE_HOME`, the gate uses a nonempty `DEVENV_` value first and
+falls back to the corresponding `LSS_` value during the transition.
 
 The installed `gated-gh.cmd` (and, until the old permissions are removed, `lss-gh.cmd`, which runs the same script) accepts exactly these operations:
 
