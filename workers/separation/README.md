@@ -56,6 +56,7 @@ uv venv --python 3.11 .venv
 $workerPython = ".venv\Scripts\python.exe"
 uv pip install --python $workerPython torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu128
 uv pip install --python $workerPython -e ".[inference,test]"
+$env:AN_WORKER_FFMPEG_FROM_PATH = '1'  # the development venv has no bundled bin/ffmpeg.exe
 & $workerPython -m an_separation --models-dir <absolute-model-directory>
 ```
 
