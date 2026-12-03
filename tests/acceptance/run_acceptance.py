@@ -596,9 +596,16 @@ def check_extraction(page, track, details, playing_id=None):
 def check_tester_report(page, directory, *, attach_image):
     from cdp import wait_for
 
-    page.key("B", "KeyB", 66, modifiers=10)  # Ctrl + Shift
-    wait_for(lambda: page.eval("document.querySelector('.report-dialog')?.open"),
-             "The report keyboard shortcut did not open the dialog")
+    dialog_open = "document.querySelector('.report-dialog')?.open"
+
+    def open_report():
+        if page.eval(dialog_open):
+            return True
+        # The shortcut listener may not have registered yet after launch.
+        page.key("B", "KeyB", 66, modifiers=10)  # Ctrl + Shift
+        return page.eval(dialog_open)
+
+    wait_for(open_report, "The report keyboard shortcut did not open the dialog", interval=0.5)
     page.eval(f"document.querySelector({json.dumps(testid('report-note'))}).focus()")
     page.call("Input.insertText", text="Acceptance report")
     if attach_image:
