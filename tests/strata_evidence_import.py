@@ -5,18 +5,18 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from scripts.dev_state import dev_evidence_root
+from tests.conftest import historical_evidence_home
 
 
 def load_strata_evidence(name):
-    path = (dev_evidence_root() / 'release-evidence/strata-matrix-20261029' / f'{name}.py').resolve()
+    path = (historical_evidence_home() / 'release-evidence/strata-matrix-20261029' / f'{name}.py').resolve()
     spec = importlib.util.spec_from_file_location(f'strata_evidence_{name}', path)
     module = importlib.util.module_from_spec(spec)
     evidence_scripts = path.parent
     historical_scripts = (path.parents[2] / 'scripts').resolve()
     worktree_scripts = Path(__file__).resolve().parents[1] / 'scripts'
     loaded_before = set(sys.modules)
-    with patch.object(sys, 'path', sys.path.copy()):
+    with patch.object(sys, 'path', sys.path.copy()), patch.object(sys, 'dont_write_bytecode', True):
         try:
             spec.loader.exec_module(module)
         finally:
