@@ -1,10 +1,158 @@
-"""Boundary checks in whatsnext: unexplained cloud drafts and stale scheduled tasks."""
+"""Boundary and live state checks in whatsnext."""
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Event
 
 import pytest
 
 from scripts import whatsnext
+
+
+@pytest.fixture
+def live_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(whatsnext, "command", lambda *_: None)
+    monkeypatch.setattr(whatsnext, "check", lambda *_: {})
+    return lambda env: whatsnext.snapshot(tmp_path, env)
+
+
+@pytest.fixture
+def deployment(tmp_path):
+    home = tmp_path / "gate"
+    root = tmp_path / "deployment"
+    identity = "a" * 64
+    release = root / "releases" / identity
+    home.mkdir()
+    release.mkdir(parents=True)
+    (home / "gates-manifest.json").write_text(json.dumps({"schema_version": 2, "deploy_root": str(root)}),
+                                              encoding="utf-8-sig")
+    gate = whatsnext.deploy_gated
+    layout = gate.load_layout()
+    (home / "deploy-layout.json").write_bytes((whatsnext.ROOT / gate.LAYOUT_PATH).read_bytes())
+    executable = release / layout["executable"]
+    executable.touch()
+    return {"LSS_DEPLOY_GATE_HOME": str(home)}, root, identity, executable
+
+
+def test_deployment_uses_installed_manifest_and_gate_selection(live_snapshot, deployment, monkeypatch):
+    env, root, identity, executable = deployment
+    whatsnext.deploy_gated.switch(root, identity)
+    env["AN_DEPLOY_ROOT"] = str(root / "installer-override")
+    monkeypatch.setattr(whatsnext.deploy_gated, "running_executables", lambda: [executable])
+    result = live_snapshot(env)
+    assert result["deployed_version"]["status"] == "PRESENT"
+    assert result["deployed_version"]["bundle_id"] == identity
+    assert result["product_usage"]["status"] == "PRESENT"
+    assert str(root) not in str(result["deployed_version"])
+    assert str(executable) not in str(result["product_usage"])
+
+
+@pytest.mark.parametrize("record, status", [(None, "UNKNOWN"), (b" \n", "ABSENT"),
+                                             (b"wrong-id", "INVALID"), (b"\xff", "INVALID")])
+def test_deployment_pointer_distinguishes_missing_empty_and_invalid(live_snapshot, deployment, record, status):
+    env, root, _, _ = deployment
+    if record is not None:
+        (root / "current.txt").write_bytes(record)
+    result = live_snapshot(env)
+    assert result["deployed_version"]["status"] == status
+    assert result["deployed_version"]["reason"]
+    assert result["product_usage"]["status"] == ("INVALID" if status == "INVALID" else "UNKNOWN")
+
+
+def test_missing_and_invalid_installed_manifest(live_snapshot, tmp_path):
+    env = {"LSS_DEPLOY_GATE_HOME": str(tmp_path)}
+    assert live_snapshot(env)["deployed_version"]["status"] == "UNKNOWN"
+    manifest = tmp_path / "gates-manifest.json"
+    manifest.write_text("{", encoding="utf-8")
+    result = live_snapshot(env)["deployed_version"]
+    assert result["status"] == "INVALID"
+    assert result["reason"] and str(tmp_path) not in result["reason"]
+
+
+def test_denied_gate_manifest_does_not_abort_snapshot(tmp_path, monkeypatch):
+    manifest = tmp_path / "gates-manifest.json"
+    stat = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path == manifest:
+            raise PermissionError(str(path))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    monkeypatch.setattr(whatsnext, "command", lambda *_: None)
+    monkeypatch.setattr(whatsnext.shutil, "which", lambda _: None)
+    result = whatsnext.snapshot(tmp_path, {"LSS_DEPLOY_GATE_HOME": str(tmp_path)})
+    assert result["deployed_version"]["status"] == "INVALID"
+    assert result["environment"]["checks"]["gate_manifest"] == "FAIL"
+    assert result["evidence_resolution"]["status"] == "UNKNOWN"
+
+
+def test_product_usage_checks_full_executable_path(live_snapshot, deployment, monkeypatch):
+    env, root, identity, executable = deployment
+    whatsnext.deploy_gated.switch(root, identity)
+    other = executable.parent.with_name("b" * 64) / executable.name
+    monkeypatch.setattr(whatsnext.deploy_gated, "running_executables", lambda: [other])
+    assert live_snapshot(env)["product_usage"]["status"] == "ABSENT"
+    executable.unlink()
+    assert live_snapshot(env)["product_usage"]["status"] == "UNKNOWN"
+
+
+def test_process_listing_failure_does_not_hide_selection(live_snapshot, deployment, monkeypatch):
+    env, root, identity, _ = deployment
+    whatsnext.deploy_gated.switch(root, identity)
+
+    def denied():
+        raise PermissionError(str(root))
+
+    monkeypatch.setattr(whatsnext.deploy_gated, "running_executables", denied)
+    result = live_snapshot(env)
+    assert result["deployed_version"]["bundle_id"] == identity
+    assert result["product_usage"]["status"] == "INVALID"
+    assert str(root) not in result["product_usage"]["reason"]
+
+
+def test_evidence_directory_states(live_snapshot, tmp_path):
+    evidence = tmp_path / "evidence"
+    env = {"AN_EVIDENCE_DIR": str(evidence)}
+    assert live_snapshot({})["evidence_resolution"]["status"] == "UNKNOWN"
+    assert live_snapshot(env)["evidence_resolution"]["status"] == "UNKNOWN"
+    evidence.mkdir()
+    assert live_snapshot(env)["evidence_resolution"]["status"] == "ABSENT"
+    receipt = evidence / "receipt.json"
+    receipt.touch()
+    assert live_snapshot(env)["evidence_resolution"]["status"] == "PRESENT"
+    result = live_snapshot({"AN_EVIDENCE_DIR": str(receipt)})["evidence_resolution"]
+    assert result["status"] == "INVALID"
+    assert result["reason"] and str(receipt) not in result["reason"]
+
+
+def test_evidence_directory_read_failure(live_snapshot, tmp_path, monkeypatch):
+    def denied(path):
+        raise PermissionError(path)
+
+    monkeypatch.setattr(whatsnext.os, "scandir", denied)
+    result = live_snapshot({"AN_EVIDENCE_DIR": str(tmp_path)})["evidence_resolution"]
+    assert result["status"] == "INVALID"
+    assert result["reason"] and str(tmp_path) not in result["reason"]
+
+
+def test_slow_process_listing_times_out(live_snapshot, deployment, monkeypatch):
+    env, root, identity, _ = deployment
+    whatsnext.deploy_gated.switch(root, identity)
+    release_listing = Event()
+
+    def delayed():
+        release_listing.wait(2)
+        return []
+
+    monkeypatch.setattr(whatsnext.deploy_gated, "running_executables", delayed)
+    try:
+        result = live_snapshot(env)
+        assert result["deployed_version"]["status"] == "PRESENT"
+        assert result["product_usage"] == {"status": "INVALID", "reason": "Lookup timed out"}
+    finally:
+        release_listing.set()
+
 
 NOW = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
 def OPEN(kind):
