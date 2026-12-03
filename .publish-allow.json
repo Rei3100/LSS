@@ -111,6 +111,7 @@
     "scripts/away_recorder.py",
     "tests/test_away_recorder.py",
     "tests/test_whatsnext_checks.py",
+    "tests/test_whatsnext_storage.py",
     "scripts/dev_launch.py",
     "tests/test_dev_loop_selection.py",
     "tests/test_s1_ci.py",
