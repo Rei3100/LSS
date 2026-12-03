@@ -7,7 +7,12 @@
 
 ## Prepare a local release
 
-1. Build from a clean checkout of the exact integrated commit with `npm run tauri -- build` from the desktop package. Set `CARGO_TARGET_DIR` outside the checkout. Build the worker with `scripts/build_worker_runtime.ps1 -OutputDirectory <temporary-directory>`. Keep the build record with the full commit and the bundle identity produced below. Place copies of `audio-next.exe`, `runtime/worker-<12-hex>/` and `models/` in a private candidate directory outside the checkout and deployment root. Copy every model asset pinned by that commit, including file-backed configs and auxiliary files.
+1. Build from a clean checkout of the exact integrated commit with `npm run tauri -- build` from the desktop package. Set `CARGO_TARGET_DIR` outside the checkout. Build the worker with `scripts/build_worker_runtime.ps1 -OutputDirectory <temporary-directory>`. Keep the build record with the full commit and the bundle identity produced below. Assemble the candidate in a private directory outside the checkout, the deployment root, and the worker build directory. Choose an empty or new directory with no links or junctions in its path. Assembly and freeze both require the source commit to be an ancestor of local `main`. The assembly script reads the release layout and model catalog from the commit, copies the executable, places the worker build at `runtime/<name>` where `<name>` is the `name` in the worker's `manifest.json`, and copies only the model assets the commit's catalog requires, including file-backed configs and auxiliary files, as independent regular files. It prints the worker name to use as `AN_RELEASE_WORKER`.
+
+   ```powershell
+   python -I -B scripts/assemble_candidate.py --commit $env:AN_RELEASE_COMMIT --exe <built-exe> --worker <worker-build-directory> --models <model-directory> --output $env:AN_RELEASE_CANDIDATE
+   ```
+
 2. Freeze the candidate and prepare a separate, empty temporary directory for acceptance. Set `AN_DEPLOY_ROOT` to the existing deployment directory. This example works for a first deployment. For an update, add `--rollback $env:AN_RELEASE_ROLLBACK` to the freeze command and set the variable to the full bundle identity from the deployment root's `current.txt`. The freeze stops if `--rollback` does not match the deployment root's `current.txt`.
 
    ```powershell
