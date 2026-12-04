@@ -44,7 +44,7 @@ def test_strata_mcp_trace_uses_only_successful_results_paired_with_calls():
          "text": f"Title: release\nURL: {GITHUB}\nTitle: package\nURL: {PYPI}\nURL: {NPM[:18]}\n\n"
                  "[... truncated: the tool returned more characters]"},
         {"event": "call", "id": "p2", "name": "parallel__web_fetch"},
-        {"event": "result", "id": "p2", "ok": True, "text": f"[Fetched page]({GITHUB}?page=1)."},
+        {"event": "result", "id": "p2", "ok": True, "text": f"[resource link: Fetched page {GITHUB}?page=1]"},
         {"event": "limit", "max_rounds": 16},
     ]
     assert mcp.research_trace(events) == {
@@ -53,6 +53,33 @@ def test_strata_mcp_trace_uses_only_successful_results_paired_with_calls():
         "returned_urls": [GITHUB, HF + ".", ARXIV, PYPI, GITHUB + "?page=1"],
         "search_completed": True,
     }
+
+
+@pytest.mark.parametrize(("tool", "result"), [
+    ("exa__web_search_exa", f"Title: Release\nURL: [Release]({GITHUB})\nHighlights:\nSee {ARXIV}.\nURL: {ARXIV}"),
+    ("keenable__search_web_pages", f"Title: Release\nURL: [`{GITHUB}`]\nSnippets:\nSee [the paper]({ARXIV})."),
+    ("parallel__web_search", json.dumps({"results": [{"url": GITHUB, "excerpts": [f'See {ARXIV}.'],
+                                                       "metadata": {"url": ARXIV}}]})),
+])
+def test_strata_research_does_not_accept_citations_from_snippets(tool, result):
+    trace = mcp.research_trace([
+        {"event": "call", "id": "search", "name": tool},
+        {"event": "result", "id": "search", "ok": True, "text": result},
+    ])
+    answer = {"answer": "2309.02612", "sources": [ARXIV]}
+    assert judge.research_verdict("arxiv-roformer", answer, trace["returned_urls"])[0] == 1
+    assert trace["returned_urls"] == [GITHUB]
+
+
+def test_strata_research_accepts_resource_link_from_installed_rendering():
+    # Strata's serve/mcp.py renders resource_link blocks as [resource link: <name> <uri>].
+    trace = mcp.research_trace([
+        {"event": "call", "id": "read", "name": "parallel__web_fetch"},
+        {"event": "result", "id": "read", "ok": True, "text": f"[resource link: {NPM} {ARXIV}]"},
+    ])
+    answer = {"answer": "2309.02612", "sources": [ARXIV]}
+    assert judge.research_verdict("arxiv-roformer", answer, trace["returned_urls"])[0] == 0
+    assert trace["returned_urls"] == [ARXIV]
 
 
 @pytest.fixture

@@ -675,7 +675,7 @@ class Runner:
             self.restore_apps(reason)
             if before is None:
                 return "requeued"
-        if job["engine"] == "dsh":
+        if job["kind"] == "research":
             from scripts import dsh_local
 
             if receipt.get("reason") in (dsh_local.SEARCH_PATH_LEAK, dsh_local.FETCH_PATH_LEAK):
@@ -972,7 +972,10 @@ def model_worker(work):
                              extra=options)
             choice = ((reply.raw or {}).get("choices") or [{}])[0]
             if mcp:
-                receipt.update(strata_mcp_research.research_trace(choice["message"].get("strata_mcp")))
+                from scripts import dsh_local
+
+                local_paths = dsh_local.local_path_pattern(work, ROOT)
+                receipt.update(strata_mcp_research.research_trace(choice["message"].get("strata_mcp"), local_paths))
             raw = reply.text.encode("utf-8", errors="replace")
             usage = reply.usage or {}
             receipt.update(
@@ -981,10 +984,14 @@ def model_worker(work):
                 tokens=usage.get("total_tokens") or ((usage.get("prompt_tokens") or 0)
                                                      + (usage.get("completion_tokens") or 0)),
             )
+            if mcp:
+                receipt = dsh_local.redact_research(receipt, local_paths)
             # The unparsed response is useful even if the worker stops producing the patch.
             json_write(metadata, receipt)
             finish = choice.get("finish_reason")
-            if finish not in (None, "stop"):
+            if mcp and receipt.get("reason"):
+                pass  # A query that already carried a local path or user name fails without judging.
+            elif finish not in (None, "stop"):
                 receipt["reason"] = f"model stopped before completing its output ({ascii(finish)[:80]})"
             elif mcp and len(raw) > RAW_OUTPUT_LIMIT:
                 receipt["reason"] = "Strata MCP answer exceeds the trial output limit"
@@ -1031,6 +1038,11 @@ def model_worker(work):
             receipt.setdefault("reason", f"model error ({type(exc).__name__})")
         if job["engine"] == "dsh":
             receipt = dsh_local.redact_research(receipt, local_paths)
+        elif job["engine"] == "strata-mcp":
+            # Strata returns its tool trace only with the full reply, so a timeout keeps no tool calls.
+            from scripts import dsh_local
+
+            receipt = dsh_local.redact_research(receipt, dsh_local.local_path_pattern(work, ROOT))
         json_write(metadata, receipt)
         return 2
     if "reason" in receipt:

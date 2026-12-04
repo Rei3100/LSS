@@ -79,35 +79,70 @@ def serving(work, profile):
     raise StartupError("Strata MCP server did not become healthy within 1200 seconds")
 
 
+# Strata's serve/mcp.py renders an MCP resource_link block as "[resource link: <name> <uri>]".
+RESOURCE_LINK = re.compile(r"\[resource link: (?:[^\]\n]* )?(https?://[^\s\]]+)\]")
+MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^\s)]+)\)")
+
+
+def source_url(value):
+    """Return the URL a provider gives as a result's own address, or None."""
+    value = value.strip()
+    link = MARKDOWN_LINK.fullmatch(value)
+    if link:
+        value = link[1]
+    value = value.strip("[]<>`* ")
+    match = URL_PATTERN.fullmatch(value)
+    if match and url_key(value) is not None:
+        return value
+    return None
+
+
 def result_urls(result):
+    """Yield each result's own source URL; URLs quoted inside snippets do not count as returned sources."""
     text = result.get("text")
     if not isinstance(text, str):
         return
     truncated = result.get("truncated") is True
     if truncated:
         text = text.rsplit("\n\n[... truncated:", 1)[0]
-    # Parallel embeds URLs in JSON. Exa and Keenable render them on URL: lines.
-    text = text.replace(r"\/", "/")
-    for match in URL_PATTERN.finditer(text):
-        if truncated and match.end() == len(text):
-            continue
-        url = match[0]
-        # Unwrap Markdown links without changing punctuation in a bare URL.
-        left = text[match.start() - 1:match.start()]
-        right = {"(": ")", "[": "]"}.get(left)
-        if right is not None:
-            enclosed = url.rstrip(".,;")
-            if enclosed.endswith(right) and enclosed.count(right) > enclosed.count(left):
-                url = enclosed[:-1]
-        if url_key(url) is not None:
-            yield url
+    for match in RESOURCE_LINK.finditer(text):
+        if url_key(match[1]) is not None:
+            yield match[1]
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        # Parallel returns {"results": [{"url": ...}, ...]}; nested metadata URLs are not the result's address.
+        for item in data.get("results") or ():
+            if isinstance(item, dict) and isinstance(item.get("url"), str):
+                url = source_url(item["url"]) and item["url"].strip()
+                if url:
+                    yield url
+        return
+    # Exa and Keenable list each result as a "Title:" line followed by its "URL:" line.
+    lines = text.split("\n")
+    expecting = True
+    for index, line in enumerate(lines):
+        if line.startswith("Title:"):
+            expecting = True
+        elif expecting and line.startswith("URL:"):
+            expecting = False
+            if truncated and index == len(lines) - 1:
+                continue  # the line may have been cut by Strata's result limit
+            url = source_url(line[4:])
+            if url:
+                yield url
 
 
-def research_trace(events):
+def research_trace(events, local_paths=None):
+    from scripts import dsh_local
+
     calls = {}
     counts = Counter()
     urls = {}
     search_completed = False
+    reason = None
     for item in events or ():
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
@@ -116,9 +151,20 @@ def research_trace(events):
         if item.get("event") == "call" and isinstance(name, str):
             counts[name] += 1
             calls[call_id] = name
+            # Every MCP tool here reaches the network, so any argument (key or value) counts.
+            if local_paths is not None and reason is None:
+                arguments = json.dumps(item.get("arguments"), ensure_ascii=False)
+                if local_paths.search(arguments):
+                    reason = dsh_local.FETCH_PATH_LEAK if "fetch" in name else dsh_local.SEARCH_PATH_LEAK
         elif item.get("event") == "result" and call_id in calls:
             name = calls.pop(call_id)
             if item.get("ok") is True and not item.get("skipped"):
                 urls.update(dict.fromkeys(result_urls(item)))
                 search_completed |= name in SEARCH_TOOLS
-    return {"tool_calls": dict(counts), "returned_urls": list(urls), "search_completed": search_completed}
+    trace = {"tool_calls": dict(counts), "returned_urls": list(urls), "search_completed": search_completed}
+    if reason:
+        trace["reason"] = reason
+    if local_paths is not None:
+        trace = dsh_local.redact_research(trace, local_paths)
+        trace["tool_calls"] = {local_paths.sub("[redacted]", tool): count for tool, count in trace["tool_calls"].items()}
+    return trace

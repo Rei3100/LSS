@@ -711,6 +711,40 @@ def test_missing_dsh_home_reports_setup_before_starting_trial(queue, monkeypatch
     assert not missing.exists() and not list(queue.path.parent.glob('idle-ai-*'))
 
 
+@pytest.mark.parametrize("engine", ["dsh", "strata-mcp"])
+@pytest.mark.parametrize("stage", ["model", "judge"])
+def test_owner_return_finishes_research_trial(queue, monkeypatch, engine, stage):
+    from scripts import dsh_local
+
+    monkeypatch.setattr(dsh_local, "research_installed", lambda: True)
+    monkeypatch.setattr(dsh_local, "HOME", queue.path.parent)
+    monkeypatch.setattr(Path, "home", lambda: queue.path.parent)
+    trial = next(item for item in BUNDLED_JOBS if item["kind"] == "research" and item["engine"] == engine)
+    queue.add(trial)
+    current = subject.InputReading(1, 305)
+
+    def owner_returns(checkpoint):
+        nonlocal current
+        current = subject.InputReading(2, 0)
+        checkpoint()
+
+    def model(work, checkpoint):
+        code = draft(work, checkpoint)
+        if stage == "model":
+            owner_returns(checkpoint)
+        return code
+
+    def check(work, chosen, checkpoint, result):
+        assert stage == "judge"
+        owner_returns(checkpoint)
+
+    run = runner(queue, events=[], read_input=lambda: current, model=model, check=check)
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == "owner returned during research" and not record["requeued"]
+    assert not queue.jobs() and not list(queue.patches.glob("*.patch"))
+
+
 # Built from parts so the public guard does not read the examples as real local paths.
 @pytest.mark.parametrize('prompt', ['Check ' + 'C:' + '/' + 'Users/example.txt', 'Use /srv/source.txt',
                                     'Read a file:///C:/notes'])
@@ -846,6 +880,70 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     else:
         assert not api_calls and "latest_at_start" not in record
     assert bool(list(queue.patches.glob("*.patch"))) == (expected == "PASS")
+
+
+@pytest.mark.parametrize("tool", ["exa__web_search_exa", "parallel__web_fetch"])
+def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeypatch, worker_model, tool):
+    from scripts import dsh_local
+
+    username = "PrivateOperator"
+    monkeypatch.setenv("USERNAME", username)
+    source = f"https://example.org/?q={username}"
+    answer = {"answer": username, "sources": [source]}
+    # Exercise both nested argument values and keys. A failed fetch can leak too.
+    arguments = {"queries": [username]} if tool.startswith("exa__") else {username: "public"}
+    events = [
+        {"event": "call", "id": "search", "name": "parallel__web_search", "arguments": {"objective": "public"}},
+        {"event": "result", "id": "search", "ok": True, "text": json.dumps({"results": [{"url": source}]})},
+        {"event": "call", "id": "leak", "name": tool, "arguments": arguments},
+        {"event": "result", "id": "leak", "ok": False, "text": "Tool failed"},
+    ]
+
+    def complete(*args, **kwargs):
+        message = {"strata_mcp": events}
+        return SimpleNamespace(text=json.dumps(answer), raw={"choices": [{"message": message}]}, usage={})
+
+    @contextmanager
+    def session(job, *, mcp_work):
+        yield job["engine"], job["model"], "unused", complete, {}
+        receipt = subject.json_read(mcp_work / "receipt.json")
+        assert username not in json.dumps(receipt)
+        assert not (mcp_work / "candidate.patch").exists()
+
+    monkeypatch.setattr(subject, "model_session", session)
+    queue.add(next(item for item in BUNDLED_JOBS if item["id"] == "research-arxiv-roformer-mcp"))
+    run = runner(queue, events=[], model=worker_model,
+                 check=lambda *_: pytest.fail("a trial with a sent leak reached its judge"))
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == (dsh_local.SEARCH_PATH_LEAK if tool.startswith("exa__") else dsh_local.FETCH_PATH_LEAK)
+    assert record["returned_urls"] == [source.replace(username, "[redacted]")]
+    assert record["tool_calls"] == {"parallel__web_search": 1, tool: 1}
+    assert record["search_completed"] and not record["requeued"]
+    assert record["patch"] is None and record["judge"]["exit_code"] is None
+    assert username not in json.dumps(record) and "[redacted]" in record["raw_output"]
+    assert not queue.jobs()
+
+
+def test_strata_mcp_timeout_records_available_trial_metadata(queue, monkeypatch, worker_model):
+    def complete(*args, **kwargs):
+        raise TimeoutError
+
+    @contextmanager
+    def session(job, *, mcp_work):
+        yield "strata-mcp@test", job["model"], "unused", complete, {}
+
+    monkeypatch.setattr(subject, "model_session", session)
+    monkeypatch.setattr(subject, "latest_version", lambda kind: "b101")
+    queue.add(next(item for item in BUNDLED_JOBS if item["id"] == "research-llama-release-mcp"))
+    run = runner(queue, events=[], model=worker_model,
+                 check=lambda *_: pytest.fail("a timed-out trial reached its judge"))
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == "model timeout" and record["engine"] == "strata-mcp@test"
+    assert record["run_started_at"] and record["latest_at_start"] == "b101"
+    assert record["tool_calls"] == {} and record["returned_urls"] == []
+    assert not record["requeued"] and not queue.jobs()
 
 
 def test_released_span_evaluation_records_length_stop_before_judging(queue, monkeypatch, worker_model):
