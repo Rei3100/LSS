@@ -58,6 +58,79 @@
     "max_tokens": 4096
   },
   {
+    "id": "native-usage-function",
+    "kind": "function-draft",
+    "engine": "strata",
+    "model": "coder",
+    "input": {
+      "prompt": "Implement only `native_observations` in `scripts/codex_pacing.py`. Read the primary window from the `codex` entry in `rateLimitsByLimitId` when present, otherwise from `rateLimits`, and ignore secondary windows. Raise ValueError for malformed responses or an invalid primary window, and raise ValueError with a message containing \"denies\" if `ordinaryUsageAllowed` is explicitly false. A valid primary has a finite numeric non-boolean `usedPercent` from 0 to 100 inclusive, `windowDurationMins` equal to 300, and an integer `resetsAt` strictly after `now` and at most 18000 seconds ahead. Return a one-element list with a dict mapping `timestamp` to `now`, `used_percent` to `usedPercent`, `reset_epoch` to `resetsAt`, and `source` to the source argument. Keep the signature and docstring. Return the complete module as `scripts/codex_pacing.py`.",
+      "files": [
+        "tests/idle_local_ai_inputs/native-usage-function/scripts/codex_pacing.py"
+      ]
+    },
+    "outputs": [
+      "scripts/codex_pacing.py"
+    ],
+    "check": {
+      "argv": [
+        "{python}",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "tests/test_codex_pacing.py::test_native_primary_uses_codex_bucket_without_weekly_pacing",
+        "tests/test_codex_pacing.py::test_native_permission_denial_and_malformed_or_expired_windows_are_not_spare_allowance"
+      ]
+    },
+    "copy_files": [
+      "tests/test_codex_pacing.py",
+      "tests/conftest.py",
+      "scripts/devenv_vars.py",
+      "gates/protected_env.py"
+    ],
+    "max_tokens": 4096
+  },
+  {
+    "id": "ledger-ingest-function",
+    "kind": "function-draft",
+    "engine": "strata",
+    "model": "coder",
+    "input": {
+      "prompt": "Implement only `ingest` in `scripts/strata_ledger.py`. Read the UTF-8 JSON summary, append one row per task in order to the supplied ledger with `append_rows`, and return those rows. Each row has `at` (current UTC in YYYY-MM-DDTHH:MM:SSZ format), the task id as `task`, `kind` (default `code`, with `kind_suffix` appended), the task's `status`, `attempts`, `tokens` and `seconds`, the summary identity's `engine` and `model` (None if missing or identity is not an object), and the supplied `note`. Set `paying` to true only for PASS within PAYING_ATTEMPTS attempts. Keep the signature and docstring. Return the complete module as `scripts/strata_ledger.py`.",
+      "files": [
+        "tests/idle_local_ai_inputs/ledger-ingest-function/scripts/strata_ledger.py"
+      ]
+    },
+    "outputs": [
+      "scripts/strata_ledger.py"
+    ],
+    "check": {
+      "argv": [
+        "{python}",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "tests/test_strata_ledger.py::test_new_kind_is_on_probation_and_stays_open",
+        "tests/test_strata_ledger.py::test_kind_closes_when_too_few_tasks_pay",
+        "tests/test_strata_ledger.py::test_passing_on_a_late_attempt_does_not_pay",
+        "tests/test_strata_ledger.py::test_ingest_kind_suffix_keeps_another_models_window"
+      ]
+    },
+    "copy_files": [
+      "tests/test_strata_ledger.py",
+      "tests/conftest.py",
+      "scripts/devenv_vars.py",
+      "gates/protected_env.py",
+      "scripts/dev_state.py"
+    ],
+    "max_tokens": 4096
+  },
+  {
     "id": "ci-timeout",
     "kind": "multi-file-change",
     "engine": "strata",
@@ -135,6 +208,70 @@
         "properties": {
           "file": {"const": "scripts/hidden_run.py"},
           "function": {"const": "main"},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "copy_files": [],
+    "max_tokens": 1024
+  },
+  {
+    "id": "find-nested-candidate-fault",
+    "kind": "bug-localisation",
+    "engine": "llama.cpp",
+    "model": "qwen3.5-9b-q4",
+    "input": {
+      "prompt": "After I finish assembling a release candidate, I can assemble another candidate into a new subdirectory of the first one, and both runs report success. If the first run is still in progress, the nested destination is refused. The same nested destination should also be refused after the first run finishes, without leaving any new directories there. Find the fault in the supplied source. Write a JSON object to the requested output file with exactly the keys `file`, `function`, and `reason`. For `file`, give the exact original repository-relative path with forward slashes, omitting the snapshot prefix. For `function`, give the exact name of the function containing the fault. For `reason`, give a non-empty string explaining how the fault causes the observed behavior.",
+      "files": [
+        "tests/idle_local_ai_inputs/83b5c9c/scripts/freeze_candidate.py",
+        "tests/idle_local_ai_inputs/83b5c9c/gates/deploy-layout.json",
+        "tests/idle_local_ai_inputs/83b5c9c/scripts/assemble_candidate.py",
+        "tests/idle_local_ai_inputs/83b5c9c/scripts/storage_paths.py"
+      ]
+    },
+    "outputs": [
+      "trial-results/find-nested-candidate-fault.json"
+    ],
+    "check": {
+      "schema": {
+        "type": "object",
+        "required": ["file", "function", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "file": {"const": "scripts/assemble_candidate.py"},
+          "function": {"const": "reserve_output"},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "copy_files": [],
+    "max_tokens": 1024
+  },
+  {
+    "id": "find-missing-usage-window-fault",
+    "kind": "bug-localisation",
+    "engine": "llama.cpp",
+    "model": "qwen3.5-9b-q4",
+    "input": {
+      "prompt": "The usage display showed both the five-hour and seven-day windows. After an update that reported only the seven-day window, the five-hour reading disappeared even though its reset was still an hour away. I expected that update to preserve the last five-hour reading while the window was still current. Find the fault in the supplied source. Write a JSON object to the requested output file with exactly the keys `file`, `function`, and `reason`. For `file`, give the exact original repository-relative path with forward slashes, omitting the snapshot prefix. For `function`, give the exact name of the function containing the fault. For `reason`, give a non-empty string explaining how the fault causes the observed behavior.",
+      "files": [
+        "tests/idle_local_ai_inputs/c9ff191/scripts/dev_state.py",
+        "tests/idle_local_ai_inputs/c9ff191/scripts/codex_hook_status.py",
+        "tests/idle_local_ai_inputs/c9ff191/scripts/githooks/_python.sh",
+        "tests/idle_local_ai_inputs/c9ff191/scripts/hooks/allocation_guard.py"
+      ]
+    },
+    "outputs": [
+      "trial-results/find-missing-usage-window-fault.json"
+    ],
+    "check": {
+      "schema": {
+        "type": "object",
+        "required": ["file", "function", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "file": {"const": "scripts/hooks/allocation_guard.py"},
+          "function": {"const": "record_usage"},
           "reason": {"type": "string", "minLength": 1}
         }
       }

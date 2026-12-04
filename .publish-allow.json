@@ -1194,6 +1194,46 @@
       "blob_oid": "c20f0bc9337c381deb5cd75e20c12e7ecd13b26a",
       "reason": "Unmodified project-owned source from 95e2084, reviewed as a bug localisation trial input."
     },
+    "tests/idle_local_ai_inputs/83b5c9c/gates/deploy-layout.json": {
+      "blob_oid": "69da0d030931b9d62c937d790015ace0c8dd0fa1",
+      "reason": "Unmodified project-owned source from 83b5c9c, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/83b5c9c/scripts/assemble_candidate.py": {
+      "blob_oid": "19c24b9839a4230d2d6626f4cd3e41d0edce1fa7",
+      "reason": "Unmodified project-owned source from 83b5c9c, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/83b5c9c/scripts/freeze_candidate.py": {
+      "blob_oid": "20152aa33ef4bb1e5c2d4224b921d80692752a23",
+      "reason": "Unmodified project-owned source from 83b5c9c, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/83b5c9c/scripts/storage_paths.py": {
+      "blob_oid": "63fb8360b0068cdfdd927667be23e6cec92da109",
+      "reason": "Unmodified project-owned source from 83b5c9c, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/c9ff191/scripts/codex_hook_status.py": {
+      "blob_oid": "5339c997b6bc332aaa6109abc33e1edd8e11f8a2",
+      "reason": "Unmodified project-owned source from c9ff191, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/c9ff191/scripts/dev_state.py": {
+      "blob_oid": "bc5acd62caf86c013fc138fb601154c887d3e82b",
+      "reason": "Unmodified project-owned source from c9ff191, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/c9ff191/scripts/githooks/_python.sh": {
+      "blob_oid": "0399d267017148b43938118b3715d4c6d4d72d95",
+      "reason": "Unmodified project-owned source from c9ff191, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/c9ff191/scripts/hooks/allocation_guard.py": {
+      "blob_oid": "2271429ad20861c1388cb5e82b0af5c39850b6c8",
+      "reason": "Unmodified project-owned source from c9ff191, reviewed as a bug localisation trial input."
+    },
+    "tests/idle_local_ai_inputs/ledger-ingest-function/scripts/strata_ledger.py": {
+      "blob_oid": "166cf0413a058b7e732ed7a8e20345e6fbb94207",
+      "reason": "Project-owned scripts/strata_ledger.py with the ingest implementation removed for a function draft trial."
+    },
+    "tests/idle_local_ai_inputs/native-usage-function/scripts/codex_pacing.py": {
+      "blob_oid": "890f2ecf55092812f7ccc4a5f1265f347bc4ccbc",
+      "reason": "Project-owned scripts/codex_pacing.py with the native_observations implementation removed for a function draft trial."
+    },
     "THIRD_PARTY_NOTICES.md": {
       "blob_oid": "c905d377eb8f4aa2991d74343f90b0c0272609b8",
       "reason": "Third-party attribution and licence texts reviewed against local release inputs and the inspected Windows bundle."
