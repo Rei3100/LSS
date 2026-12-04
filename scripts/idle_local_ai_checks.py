@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-from datetime import datetime
 import importlib.util
 from http.client import HTTPException
 import json
@@ -12,18 +11,23 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path.cwd()
 JUDGE_UNKNOWN = 4
 LLAMA_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
-RELEASE_PAGE_SIZE = 100
 PYPI_AUDIO_SEPARATOR = "https://pypi.org/pypi/audio-separator/json"
 HF_WHISPER = "https://huggingface.co/api/models/openai/whisper-large-v3"
 NPM_DSH = "https://registry.npmjs.org/@deepseek-ai%2Fdsh"
 PUBLIC_API_ERRORS = (OSError, HTTPException, KeyError, ValueError, TypeError, AttributeError)
+GITHUB_LATEST = (f"{LLAMA_RELEASES}/latest", ("tag_name",))
+LATEST_VERSION_APIS = {
+    "llama-release": GITHUB_LATEST,
+    "llama-release-ja": GITHUB_LATEST,
+    "pypi-audio-separator": (PYPI_AUDIO_SEPARATOR, ("info", "version")),
+    "npm-dsh": (NPM_DSH, ("dist-tags", "latest")),
+}
 
 
 def version_tests():
@@ -158,93 +162,19 @@ def url_key(value):
     return parts.scheme, parts.hostname, port or default_port, normalize(parts.path or "/"), normalize(parts.query)
 
 
-def publication_time(value):
-    published = datetime.fromisoformat(value)
-    if published.utcoffset() is None:
-        raise ValueError("Expected a timestamp with a timezone")
-    return published
-
-
-def versions_during_run(published, started):
-    ordered = sorted(published, key=published.__getitem__, reverse=True)
-    in_run = [version for version in ordered if published[version] > started]
-    at_start = next((version for version in ordered if published[version] <= started), None)
-    return [*in_run, at_start] if at_start is not None else in_run
-
-
-def llama_releases(started):
+def latest_version(kind):
+    url, keys = LATEST_VERSION_APIS[kind]
     try:
-        latest = public_json(f"{LLAMA_RELEASES}/latest")
-    except HTTPError as exc:
-        if exc.code != 404:
-            raise
-        latest = None
-
-    latest_tag = latest["tag_name"] if latest else None
-    published = {}
-    notes = {}
-
-    def include(release):
-        tag = release["tag_name"]
-        if release["draft"] or (release["prerelease"] and tag != latest_tag):
-            return None
-        timestamp = publication_time(release["published_at"])
-        published[tag] = timestamp
-        notes[tag] = release.get("body") or ""
-        return timestamp
-
-    if latest:
-        include(latest)
-    page = 1
-    while True:
-        releases = public_json(f"{LLAMA_RELEASES}?per_page={RELEASE_PAGE_SIZE}&page={page}")
-        times = [time for release in releases if (time := include(release)) is not None]
-        # A page of eligible releases on the start side covers the boundary. Do not stop
-        # at a single older entry, since publication can lag the creation of a release.
-        if len(releases) < RELEASE_PAGE_SIZE or (times and max(times) <= started):
-            break
-        page += 1
-    return {tag: notes[tag] for tag in versions_during_run(published, started)}
-
-
-def pypi_versions(started):
-    releases = public_json(PYPI_AUDIO_SEPARATOR)["releases"]
-    published = {version: min(publication_time(file["upload_time_iso_8601"]) for file in files)
-                 for version, files in releases.items() if files}
-    return versions_during_run(published, started)
-
-
-def npm_latest_at_start():
-    try:
-        latest = public_json(NPM_DSH)["dist-tags"]["latest"]
+        value = public_json(url)
+        for key in keys:
+            value = value[key]
     except PUBLIC_API_ERRORS:
         return None
-    return latest if isinstance(latest, str) and latest.strip() else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def npm_versions(started, at_start=None):
-    data = public_json(NPM_DSH)
-    latest = data["dist-tags"]["latest"]
-    latest_time = publication_time(data["time"][latest])
-    if latest_time <= started:
-        return [at_start or latest]
-    # npm has no dist-tag history in the packument. Preserve the tag observed at
-    # startup even if it pointed to a prerelease, or was moved after startup.
-    published = {latest: latest_time}
-    for version, value in data["time"].items():
-        if re.fullmatch(r"\d+\.\d+\.\d+(?:\+[\w.-]+)?", version):
-            timestamp = publication_time(value)
-            if started < timestamp <= latest_time:
-                published[version] = timestamp
-    during = versions_during_run(published, started)
-    return [*during, at_start] if at_start else during
-
-
-def has_value(answer, values, *, version=False):
-    # Accept prose, Markdown, a bare value or a link containing the value; keep a suffix or longer version distinct.
-    alternatives = "|".join(re.escape(value) for value in values)
-    prefix = "v?" if version else ""
-    return re.search(rf"(?<![\w.]){prefix}(?:{alternatives})(?![\w]|[.\-+][\w])", answer, re.IGNORECASE) is not None
+def normalized_version(value):
+    return value.strip().casefold().removeprefix("v")
 
 
 def has_license(answer, licenses):
@@ -269,18 +199,27 @@ def arxiv_identifier(answer):
 
 
 def release_identifiers(text):
+    text = re.sub(r"\]\((?:[^()]|\([^()]*\))*\)|\]\[[^\]\r\n]*\]|^\s*\[[^\]\r\n]+\]:[^\r\n]*",
+                  " ", text, flags=re.MULTILINE)
+    text = re.sub(r"https?://[^\s<>]+", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<![A-Za-z0-9_])(?:https?|github|com|releases?|commit|ggml-org|llama\.cpp|"
+                  r"full\s+changelog|assets)(?![A-Za-z0-9_])", " ", text, flags=re.IGNORECASE)
     return set(re.findall(r"#[0-9]+(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]{4,}", text))
 
 
-def japanese_summary(answer, sources, releases):
+def japanese_summary(answer, sources, tags):
     sentences = re.split(r"[。！？!?]+|\.(?=\s|$)", answer)
     if sum(bool(re.search(r"[ぁ-ゖァ-ヺ一-龯]", sentence)) for sentence in sentences) < 2:
         return False
     identifiers = release_identifiers(answer)
+    cited_tags = set()
     for _, host, port, path, _ in sources:
         match = re.fullmatch(r"/ggml-org/llama\.cpp/releases/tag/([^/]+)/?", path)
         if host == "github.com" and port in (80, 443) and match:
-            notes = releases.get(unquote(match[1]), "")
+            cited_tags.add(unquote(match[1]))
+    for tag in tags:
+        if tag in cited_tags and identifiers:
+            notes = public_json(f"{LLAMA_RELEASES}/tags/{quote(tag, safe='')}").get("body") or ""
             if identifiers & release_identifiers(notes):
                 return True
     return False
@@ -295,6 +234,10 @@ def self_setup_verdict(data, fetched):
 
     if not nonempty_text(data["recommendation"]):
         return 1, "recommendation must be nonempty text"
+
+    def distinct_texts(items, field):
+        return {" ".join(item[field].casefold().split()) for item in items}
+
     cited = set()
     for group, minimum, fields in (("options", 3, ("name", "how_it_works", "pros", "cons")),
                                    ("performance_tips", 2, ("tip", "expected_effect"))):
@@ -319,12 +262,23 @@ def self_setup_verdict(data, fetched):
             if not verified:
                 return 1, f"{group} item {index} must cite a URL fetched in this run"
             cited.update(verified)
-    if len(cited) < 3:
-        return 1, "Expected at least three distinct cited URLs fetched in this run"
+    options = data["options"]
+    descriptions = distinct_texts(options, "how_it_works")
+    if len(distinct_texts(options, "name")) != len(options) or len(descriptions) != len(options):
+        return 1, "Options must have distinct name and how_it_works texts"
+    if not any(re.search(r"\b(?:dsh|deepseek harness)\b", text) for text in descriptions):
+        return 1, "At least one how_it_works text must mention dsh or DeepSeek Harness"
+    if not any(re.search(r"\bmcp\b", text) for text in descriptions):
+        return 1, "At least one how_it_works text must mention MCP"
+    tips = data["performance_tips"]
+    if len(distinct_texts(tips, "tip")) != len(tips):
+        return 1, "Performance tips must have distinct tip texts"
+    if len(cited) < 3 or len({host for _, host, _, _, _ in cited}) < 2:
+        return 1, "Expected at least three distinct cited URLs fetched in this run from at least two hosts"
     return 0, "Claude will review the research content after this automated check."
 
 
-def research_verdict(kind, data, fetched_urls, run_started_at=None, *, npm_at_start=None):
+def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
     fetched = {url_key(value) for value in fetched_urls} - {None}
     if kind == "self-setup":
         return self_setup_verdict(data, fetched)
@@ -340,36 +294,43 @@ def research_verdict(kind, data, fetched_urls, run_started_at=None, *, npm_at_st
 
     answer = data["answer"]
     if kind == "arxiv-roformer":
+        if not any("2309.02612" in unquote(f"{path}?{query}") for _, _, _, path, query in sources):
+            return 1, "Expected a fetched citation URL containing 2309.02612"
         correct = arxiv_identifier(answer) == "2309.02612"
         return (0, "") if correct else (1, "Expected arXiv identifier 2309.02612")
+
+    if kind in LATEST_VERSION_APIS:
+        current = latest_version(kind)
+        accepted = tuple(dict.fromkeys(value.strip() for value in (current, latest_at_start)
+                                       if isinstance(value, str) and value.strip()))
+        if not accepted:
+            return JUDGE_UNKNOWN, "Public judge API unavailable at run start and at judgment"
+        if kind != "llama-release-ja":
+            if normalized_version(answer) in {normalized_version(value) for value in accepted}:
+                return 0, ""
+            return 1, f"Expected one of the public API values ({', '.join(accepted)})"
+        try:
+            correct = japanese_summary(answer, sources, accepted)
+        except PUBLIC_API_ERRORS as exc:
+            return JUDGE_UNKNOWN, f"Public judge API unavailable ({type(exc).__name__})"
+        failure = "Expected two Japanese sentences naming a change in the notes of the fetched release tag"
+        return (0, "") if correct else (1, failure)
+
+    if kind != "hf-whisper-license":
+        raise RuntimeError(f"Unknown research judge: {kind}")
+    if not any("openai/whisper-large-v3" in unquote(f"{path}?{query}") for _, _, _, path, query in sources):
+        return 1, "Expected a fetched citation URL containing openai/whisper-large-v3"
     try:
-        if kind in ("llama-release", "llama-release-ja"):
-            releases = llama_releases(publication_time(run_started_at))
-            accepted = list(releases)
-        elif kind == "pypi-audio-separator":
-            accepted = pypi_versions(publication_time(run_started_at))
-        elif kind == "hf-whisper-license":
-            license_data = public_json(HF_WHISPER)["cardData"]["license"]
-            accepted = license_data if isinstance(license_data, list) else [license_data]
-        elif kind == "npm-dsh":
-            accepted = npm_versions(publication_time(run_started_at), npm_at_start)
-        else:
-            raise RuntimeError(f"Unknown research judge: {kind}")
+        license_data = public_json(HF_WHISPER)["cardData"]["license"]
+        accepted = license_data if isinstance(license_data, list) else [license_data]
         if not accepted or any(not isinstance(value, str) or not value.strip() for value in accepted):
             return JUDGE_UNKNOWN, "Public judge API returned no usable values"
     except PUBLIC_API_ERRORS as exc:
         return JUDGE_UNKNOWN, f"Public judge API unavailable ({type(exc).__name__})"
 
-    if kind == "llama-release-ja":
-        correct = japanese_summary(answer, sources, releases)
-        failure = "Expected two Japanese sentences naming a change in the notes of the fetched release tag"
-    elif kind == "hf-whisper-license":
-        correct = has_license(answer, accepted)
-        failure = f"Expected the HF model card license ({', '.join(accepted)})"
-    else:
-        correct = has_value(answer, accepted, version=kind in ("pypi-audio-separator", "npm-dsh"))
-        failure = f"Expected one of the current public API values ({', '.join(accepted)})"
-    return (0, "") if correct else (1, failure)
+    if has_license(answer, accepted):
+        return 0, ""
+    return 1, f"Expected the HF model card license ({', '.join(accepted)})"
 
 
 def research_check(kind, output):
@@ -379,11 +340,10 @@ def research_check(kind, output):
     except (OSError, ValueError):
         print("Unable to read the answer JSON or dsh fetch receipt", file=sys.stderr)
         return 1
-    if kind == "npm-dsh" and "npm_latest_at_start" in receipt and receipt["npm_latest_at_start"] is None:
-        print("Public judge API unavailable when recording the npm latest dist-tag at run start", file=sys.stderr)
-        return JUDGE_UNKNOWN
-    code, reason = research_verdict(kind, data, receipt.get("fetched_urls", []), receipt.get("run_started_at"),
-                                    npm_at_start=receipt.get("npm_latest_at_start"))
+    latest_at_start = receipt.get("latest_at_start")
+    if kind == "npm-dsh" and "latest_at_start" not in receipt:
+        latest_at_start = receipt.get("npm_latest_at_start")
+    code, reason = research_verdict(kind, data, receipt.get("fetched_urls", []), latest_at_start=latest_at_start)
     if reason:
         print(reason, file=sys.stderr if code else sys.stdout)
     return code

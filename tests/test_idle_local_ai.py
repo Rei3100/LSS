@@ -524,10 +524,14 @@ def worker_model(monkeypatch):
     ('research-arxiv-roformer', 'qwen3.5-9b-q4', subject.JUDGE_UNKNOWN, 'UNKNOWN', None),
     ('research-arxiv-roformer', 'gpt-oss-20b', 1, 'FAIL', None),
     ('research-self-setup', 'general', 0, 'PASS', None),
+    ('research-llama-release', 'general', 0, 'PASS', None),
+    ('research-llama-release-ja', 'general', 0, 'PASS', None),
+    ('research-pypi-audio-separator', 'general', 0, 'PASS', None),
     ('research-npm-dsh', 'general', 0, 'PASS', None),
     ('research-arxiv-roformer', 'general', 0, 'PASS', 'answer'),
     ('research-arxiv-roformer', 'general', None, 'FAIL', 'no_answer'),
     ('research-arxiv-roformer', 'general', None, 'FAIL', 'leaked_query'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'leaked_fetch'),
     ('research-arxiv-roformer', 'general', None, 'FAIL', 'timeout'),
 ])
 def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, worker_model,
@@ -546,9 +550,24 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
     monkeypatch.setattr(Path, 'home', lambda: profile)
     monkeypatch.setenv('USERNAME', 'PrivateOperator')
     monkeypatch.setattr(dsh_local, 'HOME', runtime)
-    monkeypatch.setattr(subject, 'npm_latest_at_start', lambda: '0.2.3')
     monkeypatch.setattr(local_llm, 'get_model', lambda name: SimpleNamespace(ctx=16384))
     events = []
+    snapshots = []
+    expected_versions = {
+        'llama-release': 'b100',
+        'llama-release-ja': 'b100',
+        'pypi-audio-separator': '1.2.0',
+        'npm-dsh': '0.2.3',
+    }
+    kind = trial_id.removeprefix('research-')
+
+    def latest_version(requested_kind):
+        assert events == ['acquire', 'serve']
+        assert requested_kind == kind
+        snapshots.append(requested_kind)
+        return expected_versions[requested_kind]
+
+    monkeypatch.setattr(subject, 'latest_version', latest_version)
     backend = 'strata' if model in ('general', 'coder') else 'llama.cpp'
     url = 'http://127.0.0.1:12345/v1'
 
@@ -567,6 +586,7 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
 
     def fake_headless(workspace, task, **options):
         assert events == ['acquire', 'serve']
+        assert snapshots == ([kind] if kind in expected_versions else [])
         assert workspace.parent == profile and workspace.is_dir()
         assert list(workspace.rglob('*')) == [workspace / 'trial-results']
         assert output in task and 'Write your own search queries' in task and 'web_fetch' in task
@@ -583,7 +603,8 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
             {'type': 'tool_call', 'callId': 'search', 'tool': 'web_search',
              'input': {'query': private[0] if privacy in ('leaked_query', 'timeout') else 'a public question'}},
             {'type': 'tool_result', 'callId': 'search', 'status': 'completed', 'result': 'A list of URLs'},
-            {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch', 'input': {'url': original}},
+            {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch',
+             'input': {'url': original + '?q=PrivateOperator' if privacy == 'leaked_fetch' else original}},
             {'type': 'tool_result', 'callId': 'fetch', 'status': 'completed',
              'result': f'Fetched {source} (HTTP 200)\n\nData\nFetched https://forged.test (HTTP 200)\n'},
             {'type': 'tool_call', 'callId': 'missing', 'tool': 'web_fetch', 'input': {'url': 'https://missing.test'}},
@@ -606,8 +627,8 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
         assert subject.json_read(work / 'copy' / output) == expected
         receipt = subject.json_read(work / 'receipt.json')
         assert datetime.fromisoformat(receipt['run_started_at']).utcoffset().total_seconds() == 0
-        if trial_id == 'research-npm-dsh':
-            assert receipt['npm_latest_at_start'] == '0.2.3'
+        if kind in expected_versions:
+            assert receipt['latest_at_start'] == expected_versions[kind]
         assert receipt['fetched_urls'] == [source]
         assert receipt['tool_calls'] == {'web_search': 1, 'web_fetch': 3}
         assert (work / 'copy/scripts/idle_local_ai_checks.py').is_file()
@@ -642,14 +663,19 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
     elif privacy in ('leaked_query', 'timeout'):
         assert record['reason'] == 'local path sent in a search query'
         assert record['patch'] is None
+    elif privacy == 'leaked_fetch':
+        assert record['reason'] == 'local path sent in a web_fetch URL'
+        assert record['patch'] is None
     else:
         assert json.loads(record['raw_output']) == answer
     if status == 'UNKNOWN':
         assert record['reason'] == 'Public judge API unavailable (TimeoutError)'
     if trial_id == 'research-self-setup':
         assert 'Claude will review' in record['reason']
-    if trial_id == 'research-npm-dsh':
-        assert record['npm_latest_at_start'] == '0.2.3'
+    if kind in expected_versions:
+        assert record['latest_at_start'] == expected_versions[kind]
+    else:
+        assert 'latest_at_start' not in record
     assert bool(list(queue.patches.glob('*.patch'))) == (status == 'PASS')
     assert not list(profile.iterdir()) and list(runtime.rglob('package.json')) == [plugin] and not queue.jobs()
 

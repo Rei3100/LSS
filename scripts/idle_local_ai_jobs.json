@@ -453,6 +453,7 @@
     "model": "general",
     "input": {
       "prompt": "What is the latest release tag of the ggml-org/llama.cpp GitHub repository? Include the full tag.",
+      "answer_format": "Put only the full release tag in the answer string. Include a sources list of URL strings.",
       "files": []
     },
     "outputs": ["trial-results/research-llama-release.json"],
@@ -466,6 +467,7 @@
     "model": "general",
     "input": {
       "prompt": "What is the latest published version of the PyPI package audio-separator?",
+      "answer_format": "Put only the version in the answer string. Include a sources list of URL strings.",
       "files": []
     },
     "outputs": ["trial-results/research-pypi-audio-separator.json"],
@@ -507,6 +509,7 @@
     "model": "general",
     "input": {
       "prompt": "What is the latest version of the npm package @deepseek-ai/dsh?",
+      "answer_format": "Put only the version in the answer string. Include a sources list of URL strings.",
       "files": []
     },
     "outputs": ["trial-results/research-npm-dsh.json"],
@@ -533,7 +536,7 @@
     "model": "general",
     "input": {
       "prompt": "Research how a local model on this machine (Windows 11, one consumer NVIDIA GPU, 31 GB RAM, served by Strata's OpenAI-compatible server, driven headless by DeepSeek Harness with the dsh-free-search plugin) can do web research best. Compare at least: (a) dsh + dsh-free-search as now, (b) running a web-search MCP server (including dsh-free-search's MCP-related options, if any) and connecting it to Strata or to another agent harness directly, (c) other open-source local agent harnesses with web search. Also find concrete ways to raise this setup's research quality and speed.",
-      "answer_format": "Include at least three options (each with nonempty name, how_it_works, pros, cons, and sources), a nonempty recommendation, at least two performance_tips (each with nonempty tip, expected_effect, and sources), and unknowns. Every option and tip must cite a URL fetched in this run. Cite at least three distinct fetched URLs.",
+      "answer_format": "Include at least three options (each with nonempty name, how_it_works, pros, cons, and sources), a nonempty recommendation, at least two performance_tips (each with nonempty tip, expected_effect, and sources), and unknowns. Use distinct option names, how_it_works descriptions, and tip texts. Mention dsh or DeepSeek Harness in at least one how_it_works description and MCP in at least one. Every option and tip must cite a URL fetched in this run. Cite at least three distinct fetched URLs from at least two hosts.",
       "files": []
     },
     "outputs": ["trial-results/research-self-setup.json"],

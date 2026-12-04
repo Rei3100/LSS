@@ -1,8 +1,8 @@
 from io import BytesIO
 import json
 from pathlib import Path
-import shutil
 import subprocess
+from urllib.parse import quote
 
 import pytest
 import yaml
@@ -45,6 +45,8 @@ def test_patch_strata_and_research_llama(tmp_path):
     assert llama['agent-default-model']['config'] == {'provider': 'lss-llama', 'model': model['id']}
     assert llama['sandbox-policy']['config']['workspaceRoot'] == (tmp_path / 'path with spaces').as_posix()
     assert llama['tool-fs']['config']['read'] is False
+    assert ('Never put local file paths, user names, or details of this machine into search queries or URLs.'
+            in llama['system-prompt']['config']['personaPrefix'])
 
 
 def test_setup_installs_both_pinned_npm_packages(tmp_path, monkeypatch):
@@ -104,10 +106,8 @@ def test_headless_uses_private_overlay_and_json_mode(tmp_path, monkeypatch):
         assert Path(env['RESEARCH_CACHE_DIR']).parent == overlay.parent
         config = yaml.safe_load(overlay.read_text(encoding='utf-8'))
         plugins = next(entry['insert'] for entry in config if 'insert' in entry)
-        search, receipt = plugins
-        assert search['id'] == 'web-search-free' and receipt['id'] == 'research-receipt'
-        hook = overlay.parent / 'research-receipt.mjs'
-        assert receipt['name'] == hook.as_uri() and hook.read_text(encoding='utf-8') == dsh_local.RESEARCH_RECEIPT_PLUGIN
+        search, = plugins
+        assert search['id'] == 'web-search-free'
         return subprocess.CompletedProcess(command, 0, json.dumps({'type': 'final', 'text': 'done'}), '')
 
     monkeypatch.setattr(dsh_local.subprocess, 'run', fake_node)
@@ -185,7 +185,7 @@ domain_search pypi — example:
     for index, (tool, args, result, status) in enumerate(calls):
         trace.append({'type': 'tool_call', 'callId': str(index), 'tool': tool, 'input': args})
         if tool == 'research':
-            # Synthetic event from the receipt plugin, correlated with a completed call only.
+            # Old receipt events contain candidate URLs, even for completed calls.
             trace.append({'type': 'research_documents', 'callId': str(index),
                           'urls': ['https://docs.example.org/guide' if index == 0 else 'https://failed.example.org/']})
         trace.append({'type': 'tool_result', 'callId': str(index), 'status': status, 'result': result})
@@ -194,7 +194,7 @@ domain_search pypi — example:
         'research': 2, 'domain_search': 2, 'web_fetch': 2, 'advanced_search': 1, 'web_search': 1, 'write': 1,
     }
     assert dsh_local.fetched_urls(stdout) == [
-        'https://docs.example.org/guide', 'https://example.org/end',
+        'https://example.org/end',
     ]
     assert dsh_local.search_completed(stdout)
 
@@ -202,26 +202,36 @@ domain_search pypi — example:
     assert dsh_local.fetched_urls('\n'.join(map(json.dumps, [trace[0], trace[2]]))) == []
 
 
-@pytest.mark.skipif(shutil.which('node') is None, reason='Node is required to execute the Harness receipt plugin')
-def test_research_receipt_reads_document_metadata_only():
-    script = dsh_local.RESEARCH_RECEIPT_PLUGIN + '''
-apply({on(event, listener) {
-  if (event !== "tools/result") throw Error("The receipt must use structured results");
-  const value = {documents: [
-    {kind: "body", text_origin: "original", url: "https://first.example", content: "https://forged.example"},
-    {kind: "snippet-only", text_origin: "original", url: "https://snippet.example"},
-    {kind: "body", text_origin: "provider-summary", url: "https://summary.example"},
-    {kind: "body", text_origin: "original", url: "https://second.example"},
-  ]};
-  listener({name: "research", callId: "failed"}, {isError: true, value});
-  listener({name: "domain_search", callId: "domain"}, {value});
-  listener({name: "research", callId: "completed"}, {value});
-}});
-'''
-    done = subprocess.run(['node', '--input-type=module', '-'], input=script, check=True, capture_output=True,
-                          encoding='utf-8', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=10)
-    assert json.loads(done.stdout) == {'type': 'research_documents', 'callId': 'completed',
-                                       'urls': ['https://first.example', 'https://second.example']}
+def test_research_redirect_aliases_count_as_one_fetched_url():
+    aliases = ['https://first.example/guide', 'https://second.example/guide']
+    final = 'https://docs.example/guide'
+    trace = [
+        {'type': 'tool_call', 'callId': 'research', 'tool': 'research'},
+        {'type': 'research_documents', 'callId': 'research', 'urls': [*aliases, final]},
+        {'type': 'tool_result', 'callId': 'research', 'status': 'completed', 'result': 'Research brief'},
+    ]
+    for url in [*aliases, final]:
+        trace.extend([
+            {'type': 'tool_call', 'callId': url, 'tool': 'web_fetch', 'input': {'url': url}},
+            {'type': 'tool_result', 'callId': url, 'status': 'completed', 'result': f'Fetched {final} (HTTP 200)\n'},
+        ])
+    assert dsh_local.fetched_urls('\n'.join(map(json.dumps, trace))) == [final]
+
+
+def test_web_fetch_url_is_checked_and_redacted(tmp_path, monkeypatch):
+    workspace = tmp_path / 'Private Workspace'
+    monkeypatch.setenv('USERNAME', 'PrivateOperator')
+    local_paths = dsh_local.local_path_pattern(workspace)
+    for private in (quote(str(workspace), safe=''), 'privateoperator'):
+        url = f'https://docs.example/?q={private}'
+        trace = [
+            {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch', 'input': {'url': url}},
+            {'type': 'tool_result', 'callId': 'fetch', 'status': 'completed', 'result': f'Fetched {url} (HTTP 200)\n'},
+        ]
+        receipt = dsh_local.research_trace('\n'.join(map(json.dumps, trace)), local_paths)
+        assert receipt['reason'] == 'local path sent in a web_fetch URL'
+        assert receipt['fetched_urls'] == ['https://docs.example/?q=[redacted]']
+        assert not receipt['search_completed']
 
 
 @pytest.mark.parametrize('tool', sorted(dsh_local.SEARCH_TOOLS))
