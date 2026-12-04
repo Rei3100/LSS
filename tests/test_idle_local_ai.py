@@ -301,20 +301,38 @@ def test_bundled_trials_seed_once_and_research_requires_explicit_add(tmp_path, m
     queue.add(jobs[0])
     assert queue.jobs()[-1]["trial"] != jobs[0]["trial"]
     research = [subject.validate(item) for item in subject.json_read(subject.SEEDS) if item["kind"] == "research"]
-    assert len(research) == 7
+    assert len(research) == 14
+    chosen = [next(item for item in research if item["engine"] == engine) for engine in subject.RESEARCH_ENGINES]
     # A pre-fix queue entry does not establish whether the owner requested the run.
-    legacy = dict(research[0], trial="legacy")
-    subject.json_write(queue.path, [*queue.jobs(), legacy])
+    legacy = [dict(item, trial=f"legacy-{item['engine']}") for item in chosen]
+    subject.json_write(queue.path, [*queue.jobs(), *legacy])
     assert all(item["kind"] != "research" for item in queue.jobs())
-    assert legacy in subject.json_read(queue.path)
+    assert subject.json_read(queue.path)[-len(legacy):] == legacy
 
     requested = tmp_path / "requested.json"
-    subject.json_write(requested, research[0])
+    subject.json_write(requested, chosen)
     monkeypatch.setattr(strata_ledger, "LEDGER", tmp_path / "ledger.jsonl")
     assert subject.main(["--add", str(requested)]) == 0
-    assert "Queued 1 trial(s)" in capsys.readouterr().out
-    queued, = [item for item in queue.jobs() if item["kind"] == "research"]
-    assert queued["id"] == research[0]["id"] and queued["trial"] != legacy["trial"]
+    assert "Queued 2 trial(s)" in capsys.readouterr().out
+    queued = [item for item in queue.jobs() if item["kind"] == "research"]
+    assert [item["id"] for item in queued] == [item["id"] for item in chosen]
+    assert {item["trial"] for item in queued}.isdisjoint(item["trial"] for item in legacy)
+
+
+def test_bundled_research_trials_pair_both_routes():
+    dsh = {item["id"]: item for item in BUNDLED_JOBS if item["engine"] == "dsh"}
+    mcp = {item["id"]: item for item in BUNDLED_JOBS if item["engine"] == "strata-mcp"}
+    assert dsh and set(mcp) == {f"{trial}-mcp" for trial in dsh}
+    for trial, base in dsh.items():
+        mcp_id = f"{trial}-mcp"
+        output = f"trial-results/{mcp_id}.json"
+        bundle = dict(base["input"])
+        if trial == "research-self-setup":
+            bundle["answer_format"] = (bundle["answer_format"]
+                                       .replace("URL fetched in this run", "URL returned by a research tool in this run")
+                                       .replace("fetched URLs", "URLs"))
+        assert mcp[mcp_id] == dict(base, id=mcp_id, engine="strata-mcp", input=bundle, outputs=[output],
+                                  check={"argv": [*base["check"]["argv"][:-1], output]})
 
 
 def test_schema_checks_compare_the_actual_trial_output(tmp_path, capsys):
@@ -700,6 +718,134 @@ def test_research_rejects_local_absolute_paths(prompt):
     trial = next(item for item in BUNDLED_JOBS if item['kind'] == 'research')
     with pytest.raises(ValueError, match='local absolute paths'):
         subject.validate(dict(trial, input=dict(trial['input'], prompt=prompt)))
+
+
+@pytest.mark.parametrize(("judge_kind", "cite_only_argument", "expected", "snapshot"), [
+    pytest.param("arxiv-roformer", False, "PASS", None, id="arxiv-roformer-False-PASS"),
+    pytest.param("arxiv-roformer", True, "FAIL", None, id="arxiv-roformer-True-FAIL"),
+    pytest.param("llama-release", False, "UNKNOWN", None, id="llama-release-False-UNKNOWN"),
+    pytest.param("llama-release", False, "PASS", "b101", id="llama-release-start-snapshot"),
+])
+def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
+        queue, monkeypatch, worker_model, judge_kind, cite_only_argument, expected, snapshot):
+    import strata_queue
+    from scripts import idle_local_ai_checks as judge
+
+    runtime = strata_queue.runtime
+    mcp = subject.strata_mcp_research
+    profile = queue.path.parent / "prepared.json"
+    base = {"args": ["--native", "model.gguf"], "host": "127.0.0.1", "open_browser": True,
+            "mcpServers": {"old": {"command": "unused"}}, "mcp": {"max_rounds": 8}}
+    subject.json_write(profile, base)
+    events = []
+    monkeypatch.setattr(runtime, "select_variant", lambda name: "test-variant")
+    monkeypatch.setattr(runtime, "admission_requirements", lambda name: (5, 5))
+    monkeypatch.setattr(subject.gpu_run, "memory_headroom", lambda: (100, 100))
+    monkeypatch.setattr(runtime, "paths", lambda name: (queue.path.parent, profile.parent / "model.gguf"))
+    monkeypatch.setattr(runtime, "require_model_files", lambda model, name: events.append("weights"))
+    monkeypatch.setattr(runtime, "prepared_profile", lambda home, model, name: "launch-general")
+    monkeypatch.setattr(runtime, "profile_config_path", lambda home, name: profile)
+    monkeypatch.setattr(strata_queue, "verify_owned_worker", lambda: events.append("owned"))
+    monkeypatch.setattr(strata_queue, "verify_owned_listener", lambda port: 42)
+
+    @contextmanager
+    def probe():
+        yield SimpleNamespace(bind=lambda address: events.append(address))
+
+    monkeypatch.setattr(mcp, "socket", SimpleNamespace(socket=probe))
+
+    def launch(command, *, env, creationflags, stdin):
+        assert events[0] == "acquire"
+        assert command[2:4] == ["serve", "--config"]
+        config_path = Path(command[-1])
+        assert config_path.parent.parent == queue.path.parent
+        assert creationflags == runtime.FLAGS and stdin == subprocess.DEVNULL
+        assert env["NO_PROXY"] == "*" and "STRATA_API_KEY" not in env
+        config = subject.json_read(config_path)
+        assert config["args"] == base["args"] and config["open_browser"] is False
+        assert (config["host"], config["port"], config["parallel"]) == ("127.0.0.1", runtime.PORT, 1)
+        assert config["mcp_servers"] == {name: {"url": url} for name, url in mcp.ENDPOINTS.items()}
+        assert "mcpServers" not in config and "api_key" not in config
+        assert config["mcp"] == {"max_rounds": 16, "max_result_chars": 12000}
+        assert not (config_path.parent / "research-workspace.json").exists()
+        events.append("launch")
+        return SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(mcp, "subprocess", SimpleNamespace(Popen=launch, DEVNULL=subprocess.DEVNULL))
+    unreturned = "https://arxiv.org/html/2309.02612"
+    if judge_kind == "llama-release":
+        value, source = "b101", "https://github.com/ggml-org/llama.cpp/releases/tag/b101"
+    else:
+        value, source = "2309.02612", "https://arxiv.org/abs/2309.02612"
+    answer = {"answer": value, "sources": [unreturned if cite_only_argument else source]}
+    trace = [
+        {"event": "call", "id": "1", "name": "exa__web_search_exa", "arguments": {"query": unreturned}},
+        {"event": "result", "id": "1", "ok": True, "text": f"URL: {source}"},
+    ]
+    trial = next(item for item in BUNDLED_JOBS if item["id"] == f"research-{judge_kind}-mcp")
+
+    def open_request(request, *, timeout):
+        assert request.full_url.startswith(runtime.URL + "/")
+        assert request.get_header("Content-type") == "application/json"
+        assert all(name.lower() not in ("origin", "authorization") for name, _ in request.header_items())
+        route = request.full_url.removeprefix(runtime.URL)
+        events.append(route)
+        if route == "/health":
+            return BytesIO(b"{}")
+        if route == "/v1/models":
+            return BytesIO(b'{"data": [{"id": "local-model"}]}')
+        assert route == "/v1/chat/completions" and timeout == 3600
+        body = json.loads(request.data)
+        message, = body["messages"]
+        assert message["role"] == "user" and trial["input"]["prompt"] in message["content"]
+        assert trial["input"]["answer_format"] in message["content"]
+        assert "only the JSON answer in your final message" in message["content"]
+        assert body["model"] == "local-model" and body["max_tokens"] == 2048
+        assert body["strata_mcp"] is True and body["stream"] is False and "response_format" not in body
+        reply = {"choices": [{"message": {"content": json.dumps(answer), "strata_mcp": trace},
+                              "finish_reason": "stop"}], "usage": {"total_tokens": 120}}
+        return BytesIO(json.dumps(reply).encode())
+
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", open_request)
+
+    api_calls = []
+
+    def judge_api(url):
+        assert judge_kind == "llama-release" and url == f"{judge.LLAMA_RELEASES}/latest"
+        api_calls.append(events[-1])
+        if snapshot is not None and api_calls == ["/health"]:
+            return {"tag_name": snapshot}
+        raise TimeoutError
+
+    monkeypatch.setattr(judge, "public_json", judge_api)
+
+    def check(work, job, checkpoint, result):
+        assert events[-1] == "release"
+        output, = job["outputs"]
+        assert json.loads((work / "copy" / output).read_text(encoding="utf-8")) == answer
+        with monkeypatch.context() as inside:
+            inside.chdir(work / "copy")
+            result.exit_code = judge.research_check(judge_kind, output)
+
+    queue.add(trial)
+    run = runner(queue, events=events, model=worker_model, check=check)
+    assert run.run_job(queue.jobs()[0]) == expected
+    assert events == ["acquire", "owned", "weights", ("127.0.0.1", runtime.PORT), "launch",
+                      "/health", "/v1/models", "/v1/chat/completions", "release"]
+    assert subject.json_read(profile) == base
+    record, = queue.records()
+    assert record["engine"] == f"strata-mcp@{runtime.PIN['engine']}"
+    assert record["returned_urls"] == [source] and record["search_completed"]
+    assert record["tool_calls"] == {"exa__web_search_exa": 1}
+    assert json.loads(record["raw_output"]) == answer and record["tokens"] == 120
+    assert datetime.fromisoformat(record["run_started_at"]).utcoffset().total_seconds() == 0
+    if judge_kind == "llama-release":
+        assert api_calls == ["/health", "release"]
+        assert record["latest_at_start"] == snapshot
+        assert record["judge"]["exit_code"] == (subject.JUDGE_UNKNOWN if snapshot is None else 0)
+    else:
+        assert not api_calls and "latest_at_start" not in record
+    assert bool(list(queue.patches.glob("*.patch"))) == (expected == "PASS")
 
 
 def test_released_span_evaluation_records_length_stop_before_judging(queue, monkeypatch, worker_model):

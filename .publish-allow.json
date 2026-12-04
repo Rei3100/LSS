@@ -533,6 +533,7 @@
     "scripts/strata_dev.py",
     "scripts/strata_evidence.py",
     "scripts/strata_ledger.py",
+    "scripts/strata_mcp_research.py",
     "scripts/strata_pin.py",
     "scripts/strata_process_job.py",
     "scripts/strata_queue.py",

@@ -5,7 +5,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from scripts import idle_local_ai_checks as judge
+from scripts import idle_local_ai_checks as judge, strata_mcp_research as mcp
 
 
 GITHUB = 'https://github.com/ggml-org/llama.cpp/releases/tag/b101'
@@ -16,6 +16,43 @@ NPM = 'https://www.npmjs.com/package/@deepseek-ai/dsh'
 STARTED = '2026-12-03T12:00:00Z'
 RELEASE_LATEST = f'{judge.LLAMA_RELEASES}/latest'
 SUMMARY = 'TokenizerV2 was updated in #1234. ' + '\u5b9f\u884c\u901f\u5ea6\u304c\u6539\u5584\u3055\u308c\u307e\u3057\u305f\u3002\u4e0d\u5177\u5408\u3082\u4fee\u6b63\u3055\u308c\u307e\u3057\u305f\u3002'
+
+
+def test_strata_config_uses_public_streamable_http_endpoints():
+    config = mcp.research_config({}, 12345, "trial.log")
+    assert config["mcp_servers"] == {
+        "exa": {"url": "https://mcp.exa.ai/mcp"},
+        "parallel": {"url": "https://search.parallel.ai/mcp"},
+        "keenable": {"url": "https://api.keenable.ai/mcp"},
+    }
+
+
+def test_strata_mcp_trace_uses_only_successful_results_paired_with_calls():
+    events = [
+        {"event": "start", "id": "skipped", "name": "parallel__web_search"},
+        {"event": "result", "id": "skipped", "ok": False, "skipped": True, "text": NPM},
+        {"event": "result", "id": "unknown", "ok": True, "text": NPM},
+        {"event": "call", "id": "p1", "name": "parallel__web_search", "arguments": {"objective": NPM}},
+        {"event": "result", "id": "p1", "ok": True,
+         "text": json.dumps({"results": [{"url": GITHUB}, {"url": HF + "."}]})},
+        {"event": "call", "id": "e1", "name": "exa__web_search_exa", "arguments": {"query": NPM}},
+        {"event": "result", "id": "e1", "ok": False, "text": f"Failed to fetch {NPM}"},
+        {"event": "call", "id": "e2", "name": "exa__web_search_exa"},
+        {"event": "result", "id": "e2", "ok": True, "text": f"Title: arXiv\nURL: {ARXIV}"},
+        {"event": "call", "id": "k1", "name": "keenable__search_web_pages"},
+        {"event": "result", "id": "k1", "ok": True, "truncated": True,
+         "text": f"Title: release\nURL: {GITHUB}\nTitle: package\nURL: {PYPI}\nURL: {NPM[:18]}\n\n"
+                 "[... truncated: the tool returned more characters]"},
+        {"event": "call", "id": "p2", "name": "parallel__web_fetch"},
+        {"event": "result", "id": "p2", "ok": True, "text": f"[Fetched page]({GITHUB}?page=1)."},
+        {"event": "limit", "max_rounds": 16},
+    ]
+    assert mcp.research_trace(events) == {
+        "tool_calls": {"parallel__web_search": 1, "exa__web_search_exa": 2, "keenable__search_web_pages": 1,
+                       "parallel__web_fetch": 1},
+        "returned_urls": [GITHUB, HF + ".", ARXIV, PYPI, GITHUB + "?page=1"],
+        "search_completed": True,
+    }
 
 
 @pytest.fixture
@@ -358,12 +395,14 @@ def test_weather_and_fetch_leaks_are_scanned():
     ('pypi-audio-separator', 'https://pypi.org/project/audio-separator-extra/'),
     ('npm-dsh', 'https://www.npmjs.com/package/@deepseek-ai/dsh-extra'),
 ])
-def test_version_citation_must_be_the_target_page(kind, other):
+def test_version_citation_must_be_the_target_page(kind, other, monkeypatch):
+    monkeypatch.setattr(judge, 'latest_version', lambda kind: None)
     code, _ = judge.research_verdict(kind, {'answer': 'b101', 'sources': [other]}, [other], latest_at_start='b101')
     assert code == 1
 
 
-def test_version_citation_keeps_encoded_slash_inside_a_segment():
+def test_version_citation_keeps_encoded_slash_inside_a_segment(monkeypatch):
+    monkeypatch.setattr(judge, 'latest_version', lambda kind: None)
     other = 'https://github.com/ggml-org/llama.cpp%2Fversions/releases/tag/b101'
     code, _ = judge.research_verdict('llama-release', {'answer': 'b101', 'sources': [other]}, [other],
                                      latest_at_start='b101')
