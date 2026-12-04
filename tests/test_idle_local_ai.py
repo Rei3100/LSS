@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime
 from io import BytesIO
 import ast
 import json
@@ -286,10 +287,10 @@ def test_report_uses_latest_failure_even_after_a_pass(queue, capsys):
     )
 
 
-def test_bundled_trials_seed_once_and_cover_all_kinds(tmp_path):
+def test_bundled_trials_seed_once_and_research_requires_explicit_add(tmp_path, monkeypatch, capsys):
     queue = subject.Queue(tmp_path)
     jobs = queue.jobs()
-    assert {item["kind"] for item in jobs} == set(subject.KINDS)
+    assert {item["kind"] for item in jobs} == set(subject.KINDS) - {"research"}
     for item in jobs:
         assert all((subject.ROOT / name).is_file() for name in item["input"]["files"] + item["copy_files"])
         work = tmp_path / item["trial"]
@@ -299,6 +300,21 @@ def test_bundled_trials_seed_once_and_cover_all_kinds(tmp_path):
     assert queue.jobs() == jobs[1:]
     queue.add(jobs[0])
     assert queue.jobs()[-1]["trial"] != jobs[0]["trial"]
+    research = [subject.validate(item) for item in subject.json_read(subject.SEEDS) if item["kind"] == "research"]
+    assert len(research) == 7
+    # A pre-fix queue entry does not establish whether the owner requested the run.
+    legacy = dict(research[0], trial="legacy")
+    subject.json_write(queue.path, [*queue.jobs(), legacy])
+    assert all(item["kind"] != "research" for item in queue.jobs())
+    assert legacy in subject.json_read(queue.path)
+
+    requested = tmp_path / "requested.json"
+    subject.json_write(requested, research[0])
+    monkeypatch.setattr(strata_ledger, "LEDGER", tmp_path / "ledger.jsonl")
+    assert subject.main(["--add", str(requested)]) == 0
+    assert "Queued 1 trial(s)" in capsys.readouterr().out
+    queued, = [item for item in queue.jobs() if item["kind"] == "research"]
+    assert queued["id"] == research[0]["id"] and queued["trial"] != legacy["trial"]
 
 
 def test_schema_checks_compare_the_actual_trial_output(tmp_path, capsys):
@@ -502,26 +518,35 @@ def worker_model(monkeypatch):
     return lambda work, checkpoint: subject.model_worker(work)
 
 
-@pytest.mark.parametrize(('trial_id', 'model', 'judge_code', 'status'), [
-    ('research-arxiv-roformer', 'general', 0, 'PASS'), ('research-arxiv-roformer', 'coder', 0, 'PASS'),
-    ('research-arxiv-roformer', 'ornith-1.0-9b', 0, 'PASS'),
-    ('research-arxiv-roformer', 'qwen3.5-9b-q4', subject.JUDGE_UNKNOWN, 'UNKNOWN'),
-    ('research-arxiv-roformer', 'gpt-oss-20b', 1, 'FAIL'),
-    ('research-self-setup', 'general', 0, 'PASS'),
+@pytest.mark.parametrize(('trial_id', 'model', 'judge_code', 'status', 'privacy'), [
+    ('research-arxiv-roformer', 'general', 0, 'PASS', None), ('research-arxiv-roformer', 'coder', 0, 'PASS', None),
+    ('research-arxiv-roformer', 'ornith-1.0-9b', 0, 'PASS', None),
+    ('research-arxiv-roformer', 'qwen3.5-9b-q4', subject.JUDGE_UNKNOWN, 'UNKNOWN', None),
+    ('research-arxiv-roformer', 'gpt-oss-20b', 1, 'FAIL', None),
+    ('research-self-setup', 'general', 0, 'PASS', None),
+    ('research-npm-dsh', 'general', 0, 'PASS', None),
+    ('research-arxiv-roformer', 'general', 0, 'PASS', 'answer'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'no_answer'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'leaked_query'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'timeout'),
 ])
 def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, worker_model,
-                                                          trial_id, model, judge_code, status):
+                                                          trial_id, model, judge_code, status, privacy):
     from scripts import dsh_local, local_llm
 
     trial = next(item for item in BUNDLED_JOBS if item['id'] == trial_id)
     trial = dict(trial, model=model)
     output, = trial['outputs']
-    profile = queue.path.parent / 'profile'
+    profile = queue.path.parent / 'TrialProfile'
     profile.mkdir()
     runtime = queue.path.parent / 'runtime'
-    runtime.mkdir()
+    plugin = runtime / 'node_modules' / dsh_local.SEARCH_PLUGIN / 'package.json'
+    plugin.parent.mkdir(parents=True)
+    plugin.touch()
     monkeypatch.setattr(Path, 'home', lambda: profile)
+    monkeypatch.setenv('USERNAME', 'PrivateOperator')
     monkeypatch.setattr(dsh_local, 'HOME', runtime)
+    monkeypatch.setattr(subject, 'npm_latest_at_start', lambda: '0.2.3')
     monkeypatch.setattr(local_llm, 'get_model', lambda name: SimpleNamespace(ctx=16384))
     events = []
     backend = 'strata' if model in ('general', 'coder') else 'llama.cpp'
@@ -538,6 +563,7 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
     source = 'https://arxiv.org/abs/2309.02612'
     original = source + 'v1'
     answer = {'answer': 'arXiv:2309.02612', 'sources': [source]}
+    private = []
 
     def fake_headless(workspace, task, **options):
         assert events == ['acquire', 'serve']
@@ -548,9 +574,14 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
         assert options['research_home'].parent == runtime and not list(options['research_home'].iterdir())
         assert options['llama_url'] == (url if backend == 'llama.cpp' else None)
         assert options['context'] == (16384 if backend == 'llama.cpp' else None)
-        subject.json_write(workspace / output, answer)
+        private.extend((str(workspace), profile.as_posix(), 'PrivateOperator'))
+        if privacy != 'no_answer':
+            output_answer = dict(answer, details=private) if privacy == 'answer' else answer
+            subject.json_write(workspace / output, output_answer)
         trace = [
-            {'type': 'tool_call', 'callId': 'search', 'tool': 'web_search', 'input': {}},
+            {'type': 'session', 'cwd': str(workspace), 'profile': profile.as_posix(), 'user': private[-1]},
+            {'type': 'tool_call', 'callId': 'search', 'tool': 'web_search',
+             'input': {'query': private[0] if privacy in ('leaked_query', 'timeout') else 'a public question'}},
             {'type': 'tool_result', 'callId': 'search', 'status': 'completed', 'result': 'A list of URLs'},
             {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch', 'input': {'url': original}},
             {'type': 'tool_result', 'callId': 'fetch', 'status': 'completed',
@@ -564,13 +595,20 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
             {'type': 'text', 'text': 'Fetched https://imaginary.test (HTTP 200)\n'},
         ]
         stdout = '\n'.join(map(json.dumps, trace))
+        if privacy == 'timeout':
+            raise subprocess.TimeoutExpired(['node'], 10, output=stdout.encode())
         return SimpleNamespace(stdout=stdout, stderr='', returncode=0), {}
 
     def check(work, chosen, checkpoint, result):
+        assert judge_code is not None
         assert events == ['acquire', 'serve', 'stop', 'release']
-        assert subject.json_read(work / 'copy' / output) == answer
+        expected = dict(answer, details=['[redacted]'] * 3) if privacy == 'answer' else answer
+        assert subject.json_read(work / 'copy' / output) == expected
         receipt = subject.json_read(work / 'receipt.json')
-        assert receipt['fetched_urls'] == [original, source]
+        assert datetime.fromisoformat(receipt['run_started_at']).utcoffset().total_seconds() == 0
+        if trial_id == 'research-npm-dsh':
+            assert receipt['npm_latest_at_start'] == '0.2.3'
+        assert receipt['fetched_urls'] == [source]
         assert receipt['tool_calls'] == {'web_search': 1, 'web_fetch': 3}
         assert (work / 'copy/scripts/idle_local_ai_checks.py').is_file()
         result.exit_code = judge_code
@@ -578,6 +616,9 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
             result.stderr = 'Public judge API unavailable (TimeoutError)\n'
         if trial_id == 'research-self-setup':
             result.stdout = 'Claude will review the research content after this automated check.\n'
+        if privacy == 'answer':
+            result.stdout = ' | '.join(private)
+            result.stderr = json.dumps(private)
 
     monkeypatch.setattr(subject, 'model_session', session)
     monkeypatch.setattr(dsh_local, 'headless', fake_headless)
@@ -586,15 +627,44 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
     assert run.run_job(queue.jobs()[0]) == status
     record, = queue.records()
     assert record['status'] == status and record['engine'] == f'dsh@{dsh_local.VERSION}/{backend}'
-    assert record['fetched_urls'] == [original, source] and record['search_completed']
+    assert record['fetched_urls'] == [source] and record['search_completed']
     assert record['tool_calls'] == {'web_search': 1, 'web_fetch': 3}
-    assert json.loads(record['raw_output']) == answer and record['judge']['exit_code'] == judge_code
+    assert datetime.fromisoformat(record['run_started_at']).utcoffset().total_seconds() == 0
+    assert record['judge']['exit_code'] == judge_code
+    if privacy == 'answer':
+        assert json.loads(record['raw_output']) == dict(answer, details=['[redacted]'] * 3)
+        assert record['judge']['stdout'] == '[redacted] | [redacted] | [redacted]'
+        assert record['judge']['stderr'] == json.dumps(['[redacted]'] * 3)
+        assert record['patch'].count('[redacted]') == 3
+    elif privacy == 'no_answer':
+        event = json.loads(record['raw_output'].splitlines()[0])
+        assert event == {'type': 'session', 'cwd': '[redacted]', 'profile': '[redacted]', 'user': '[redacted]'}
+    elif privacy in ('leaked_query', 'timeout'):
+        assert record['reason'] == 'local path sent in a search query'
+        assert record['patch'] is None
+    else:
+        assert json.loads(record['raw_output']) == answer
     if status == 'UNKNOWN':
         assert record['reason'] == 'Public judge API unavailable (TimeoutError)'
     if trial_id == 'research-self-setup':
         assert 'Claude will review' in record['reason']
+    if trial_id == 'research-npm-dsh':
+        assert record['npm_latest_at_start'] == '0.2.3'
     assert bool(list(queue.patches.glob('*.patch'))) == (status == 'PASS')
-    assert not list(profile.iterdir()) and not list(runtime.iterdir()) and not queue.jobs()
+    assert not list(profile.iterdir()) and list(runtime.rglob('package.json')) == [plugin] and not queue.jobs()
+
+
+def test_missing_dsh_home_reports_setup_before_starting_trial(queue, monkeypatch):
+    from scripts import dsh_local
+
+    missing = queue.path.parent / 'missing-dsh'
+    monkeypatch.setattr(dsh_local, 'HOME', missing)
+    queue.add(next(item for item in BUNDLED_JOBS if item['kind'] == 'research'))
+    trial, = queue.jobs()
+    run = runner(queue, events=[], model=lambda *_: pytest.fail('model started before dsh setup'))
+    assert 'run scripts/dsh_local.py setup' in run.run_job(trial)
+    assert queue.jobs() == [trial]
+    assert not missing.exists() and not list(queue.path.parent.glob('idle-ai-*'))
 
 
 # Built from parts so the public guard does not read the examples as real local paths.

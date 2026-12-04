@@ -36,6 +36,28 @@ VERSION = '0.2.1-rc.5'
 SEARCH_PLUGIN = 'dsh-free-search'
 SEARCH_VERSION = '0.9.32'
 SEARCH_ENGINES = ('ddg', 'bing', 'parallel', 'exa', 'keenable', 'searxng')
+SEARCH_PLATFORMS = ('github', 'v2ex', 'bilibili', 'reddit', 'hn', 'stackoverflow', 'wikipedia', 'npm',
+                    'youtube', 'vimeo', 'juejin', 'douban', 'qiita')
+SEARCH_TOOLS = frozenset(('web_search', 'advanced_search', 'multi_search', 'domain_search', 'platform_search',
+                          'research', 'video_search'))
+RESEARCH_SETUP = 'dsh research setup required; run scripts/dsh_local.py setup'
+SEARCH_PATH_LEAK = 'local path sent in a search query'
+
+# Headless flattens tool results to text. Read the exact metadata fields used by
+# the research document headers before untrusted bodies are joined into that text.
+RESEARCH_RECEIPT_PLUGIN = '''\
+export const name = "research-receipt";
+export function apply(ctx) {
+  ctx.on("tools/result", (execution, result) => {
+    if (execution.name !== "research" || result.isError) return;
+    const documents = result.value?.documents;
+    if (!Array.isArray(documents)) return;
+    const urls = documents.filter(document => document.kind === "body" && document.text_origin === "original")
+      .map(document => document.url);
+    process.stdout.write(JSON.stringify({type: "research_documents", callId: execution.callId, urls}) + "\\n");
+  });
+}
+'''
 PORT = 18766
 STRATA_URL = f'http://127.0.0.1:{PORT}/v1'
 DISABLED = ('account-controller', 'session-telemetry-otel', 'desktop-product-telemetry', 'deepseek-account',
@@ -46,7 +68,7 @@ RESEARCH_DISABLED = ('tool-bash', 'tool-pwsh', 'tool-jobs', 'tool-fs-search', 't
 
 
 def patch(model_id, workspace, context=32768, max_tokens=8192, *, llama_url=None,
-          chat_template_kwargs=None, research=False):
+          chat_template_kwargs=None, research=False, research_receipt=None):
     provider = 'lss-llama' if llama_url else 'lss-strata'
     display = 'llama.cpp' if llama_url else 'Strata'
     model = json.dumps(model_id, ensure_ascii=False)
@@ -72,10 +94,15 @@ def patch(model_id, workspace, context=32768, max_tokens=8192, *, llama_url=None
               '- id: sandbox-policy', '  config:', '    mode: workspace-write',
               f'    workspaceRoot: {json.dumps(Path(workspace).resolve().as_posix(), ensure_ascii=False)}']
     if research:
+        # The plugin takes over even the built-in http provider unless takeover is disabled.
+        # Its browser renderer is reachable only through the plugin's fetch provider.
         lines += ['- insert:', '  - id: web-search-free', f'    name: {json.dumps((HOME / "node_modules" / SEARCH_PLUGIN / "lib" / "index.js").resolve().as_uri())}',
                   '    config:', f'      allowedEngines: {json.dumps(SEARCH_ENGINES)}',
-                  '      provider: auto', '      bingMarket: en-US',
-                  '- id: web', '  config:', '    searchProvider: ddg', '    fetchProvider: fs-quality-fetch',
+                  f'      platforms: {json.dumps(SEARCH_PLATFORMS)}', '      disabledTools: [free_search_test]',
+                  '      provider: auto', '      bingMarket: en-US', '      fetchProviderTakeover: false']
+        if research_receipt is not None:
+            lines += ['  - id: research-receipt', f'    name: {json.dumps(research_receipt.resolve().as_uri())}']
+        lines += ['- id: web', '  config:', '    searchProvider: ddg', '    fetchProvider: http',
                   '- id: tools', '  config:', '    mode: native',
                   '- id: tool-fs', '  config:', '    read: false', '    readImage: false', '    edit: false',
                   '- id: tool-web', '  config:', '    searchMaxResults: 5', '    searchMaxQueries: 3',
@@ -121,12 +148,16 @@ def check_research_task(task):
         raise ValueError('A research task cannot contain local absolute paths')
 
 
+def research_installed():
+    return (HOME / 'node_modules' / SEARCH_PLUGIN / 'package.json').is_file()
+
+
 def headless(workspace, task, timeout=1800, *, llama_url=None, context=None, max_tokens=8192,
              chat_template_kwargs=None, research_home=None):
     if research_home is not None:
         check_research_task(task)
-        if not (HOME / 'node_modules' / SEARCH_PLUGIN / 'package.json').is_file():
-            raise RuntimeError(f'{SEARCH_PLUGIN} missing; run scripts/dsh_local.py setup')
+        if not research_installed():
+            raise RuntimeError(RESEARCH_SETUP)
     workspace = check_workspace(workspace)
     state = llama_model(llama_url, context) if llama_url else health()
     if not llama_url and (state.get('max_context', 0) < 32768 or not state.get('loaded')):
@@ -144,12 +175,15 @@ def headless(workspace, task, timeout=1800, *, llama_url=None, context=None, max
         env = devenv_vars.child_env(env, STRATA_API_KEY='local-only')
     served_context = state['max_context']
     with tempfile.TemporaryDirectory(prefix='run-', dir=home) as temp:
+        research_receipt = None
         if research_home is not None:
             env['RESEARCH_CACHE_DIR'] = str(Path(temp) / 'research-cache')
+            research_receipt = Path(temp) / 'research-receipt.mjs'
+            research_receipt.write_text(RESEARCH_RECEIPT_PLUGIN, encoding='utf-8')
         overlay = Path(temp) / 'cordis.patch.yml'
         overlay.write_text(patch(state['model'], workspace, served_context, min(max_tokens, served_context // 2),
                                  llama_url=llama_url, chat_template_kwargs=chat_template_kwargs,
-                                 research=research_home is not None), encoding='utf-8')
+                                 research=research_home is not None, research_receipt=research_receipt), encoding='utf-8')
         command = ['node', str(BIN), '--profile', 'headless', '--patch', str(overlay), '--json', '-']
         done = subprocess.run(command, cwd=workspace, env=env, input=task, capture_output=True, text=True,
                               encoding='utf-8', errors='replace', timeout=timeout,
@@ -172,43 +206,33 @@ def tool_call_counts(stdout):
                         if event.get('type') == 'tool_call' and isinstance(event.get('tool'), str)))
 
 
-def plugin_fetch_urls(tool, args, result):
-    # Headless emits the plugin's rendered text. Research lists search hits and fetched bodies separately.
-    if tool == 'research' and result.startswith('Research brief:\n<untrusted-web-content>\n# Research: '):
-        _, marker, documents = result.partition('\n## Documents\n')
-        if marker:
-            return re.findall(r'^### [^\n]*\n\[(https?://\S+)\]\n_kind: body · origin: original · tier: ',
-                              documents, flags=re.MULTILINE)
-    if tool == 'domain_search':
-        prefix = f"<untrusted-web-content>\ndomain_search {args.get('engine')} — {args.get('query')}:\n"
-        if result.startswith(prefix):
-            return re.findall(r'^- \[\d+\] [^\n]* — (https?://\S+)(?: _\([^\n]*\)_)?$',
-                              result[len(prefix):], flags=re.MULTILINE)
-    return []
-
-
 def fetched_urls(stdout):
     calls = {}
+    documents = {}
     fetched = {}
     for event in events(stdout):
         call_id = event.get('callId')
         if not isinstance(call_id, str):
             continue
-        if event.get('type') == 'tool_call' and event.get('tool') in ('web_fetch', 'research', 'domain_search'):
-            calls[call_id] = event['tool'], event.get('input')
+        if event.get('type') == 'tool_call' and event.get('tool') in ('web_fetch', 'research'):
+            calls[call_id] = event['tool']
+        elif event.get('type') == 'research_documents' and calls.get(call_id) == 'research':
+            urls = event.get('urls')
+            if isinstance(urls, list):
+                documents[call_id] = [url for url in urls if isinstance(url, str) and re.fullmatch(r'https?://\S+', url)]
         elif event.get('type') == 'tool_result' and call_id in calls:
-            tool, args = calls.pop(call_id)
+            tool = calls.pop(call_id)
             result = event.get('result')
-            if event.get('status') != 'completed' or not isinstance(result, str) or not isinstance(args, dict):
+            urls = documents.pop(call_id, ())
+            if event.get('status') != 'completed':
                 continue
-            if tool == 'web_fetch':
+            if tool == 'web_fetch' and isinstance(result, str):
                 # The pinned tool-web renderer supplies this header before the untrusted page contents.
                 match = re.match(r'Fetched (https?://\S+) \(HTTP 2[0-9]{2}\)\r?\n', result)
-                requested = args.get('url')
-                if match and isinstance(requested, str):
-                    fetched.update(dict.fromkeys((requested, match[1])))
-            else:
-                fetched.update(dict.fromkeys(plugin_fetch_urls(tool, args, result)))
+                if match:
+                    fetched[match[1]] = None
+            elif tool == 'research':
+                fetched.update(dict.fromkeys(urls))
     return list(fetched)
 
 
@@ -218,19 +242,52 @@ def search_completed(stdout):
         call_id = event.get('callId')
         if not isinstance(call_id, str):
             continue
-        if event.get('type') == 'tool_call' and event.get('tool') == 'web_search':
+        if event.get('type') == 'tool_call' and event.get('tool') in SEARCH_TOOLS:
             searches.add(call_id)
         if event.get('type') == 'tool_result' and event.get('status') == 'completed' and call_id in searches:
             return True
     return False
 
 
-def research_trace(stdout):
+def local_path_pattern(*paths):
+    profile = Path.home()
+    paths = sorted({str(path) for path in (*paths, profile) if path}, key=len, reverse=True)
+    # Headless output and model answers can contain Windows, slash-normalized or JSON-escaped paths.
+    separator = r'(?:[\\/]+|%2f|%5c)'
+    patterns = [separator.join(re.escape(part).replace(r'\ ', r'(?: |%20)')
+                               for part in re.split(r'[\\/]+', path)) for path in paths]
+    names = {profile.name, os.environ.get('USERNAME', '')} - {''}
+    patterns.extend(rf'(?<!\w){re.escape(name)}(?!\w)' for name in sorted(names, key=len, reverse=True))
+    return re.compile('|'.join(patterns), flags=re.IGNORECASE)
+
+
+def redact_research(value, local_paths):
+    if isinstance(value, str):
+        return local_paths.sub('[redacted]', value)
+    if isinstance(value, list):
+        return [redact_research(item, local_paths) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_research(item, local_paths) for key, item in value.items()}
+    return value
+
+
+def research_trace(stdout, local_paths=None):
     # subprocess.TimeoutExpired can carry bytes even when text mode was requested.
     if isinstance(stdout, bytes):
         stdout = stdout.decode('utf-8', errors='replace')
-    return {'fetched_urls': fetched_urls(stdout), 'search_completed': search_completed(stdout),
-            'tool_calls': tool_call_counts(stdout)}
+    trace = {'fetched_urls': fetched_urls(stdout), 'search_completed': search_completed(stdout),
+             'tool_calls': tool_call_counts(stdout)}
+    if local_paths is not None:
+        for event in events(stdout):
+            if event.get('type') == 'tool_call' and event.get('tool') in SEARCH_TOOLS:
+                arguments = json.dumps(event.get('input'), ensure_ascii=False)
+                if local_paths.search(arguments):
+                    trace['reason'] = SEARCH_PATH_LEAK
+                    break
+        trace = redact_research(trace, local_paths)
+        trace['tool_calls'] = {local_paths.sub('[redacted]', tool): count
+                               for tool, count in trace['tool_calls'].items()}
+    return trace
 
 
 def run(workspace, task, judge, timeout=1800, ledger=True, *, llama_url=None, context=None):
