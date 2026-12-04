@@ -675,8 +675,8 @@ class Runner:
         if job["engine"] == "dsh":
             from scripts import dsh_local
 
-            if receipt.get("reason") == dsh_local.SEARCH_PATH_LEAK:
-                reason = dsh_local.SEARCH_PATH_LEAK
+            if receipt.get("reason") in (dsh_local.SEARCH_PATH_LEAK, dsh_local.FETCH_PATH_LEAK):
+                reason = receipt["reason"]
                 requeued = False
 
         record = {

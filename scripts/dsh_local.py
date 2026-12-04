@@ -86,7 +86,7 @@ def patch(model_id, workspace, context=32768, max_tokens=8192, *, llama_url=None
         # Its browser renderer is reachable only through the plugin's fetch provider.
         lines += ['- insert:', '  - id: web-search-free', f'    name: {json.dumps((HOME / "node_modules" / SEARCH_PLUGIN / "lib" / "index.js").resolve().as_uri())}',
                   '    config:', f'      allowedEngines: {json.dumps(SEARCH_ENGINES)}',
-                  f'      platforms: {json.dumps(SEARCH_PLATFORMS)}', '      disabledTools: [free_search_test]',
+                  f'      platforms: {json.dumps(SEARCH_PLATFORMS)}', '      disabledTools: [free_search_test, weather]',
                   '      provider: auto', '      bingMarket: en-US', '      fetchProviderTakeover: false']
         lines += ['- id: web', '  config:', '    searchProvider: ddg', '    fetchProvider: http',
                   '- id: tools', '  config:', '    mode: native',
@@ -257,7 +257,8 @@ def research_trace(stdout, local_paths=None):
             if event.get('type') != 'tool_call':
                 continue
             tool = event.get('tool')
-            if tool in SEARCH_TOOLS or tool == 'web_fetch':
+            # Every tool that can reach the network; only local writes are exempt.
+            if tool not in LOCAL_TOOLS:
                 arguments = json.dumps(event.get('input'), ensure_ascii=False)
                 if local_paths.search(arguments):
                     trace['reason'] = FETCH_PATH_LEAK if tool == 'web_fetch' else SEARCH_PATH_LEAK
@@ -266,6 +267,9 @@ def research_trace(stdout, local_paths=None):
         trace['tool_calls'] = {local_paths.sub('[redacted]', tool): count
                                for tool, count in trace['tool_calls'].items()}
     return trace
+
+
+LOCAL_TOOLS = frozenset({'write', 'todo_write', 'str_replace_editor'})
 
 
 def run(workspace, task, judge, timeout=1800, ledger=True, *, llama_url=None, context=None):

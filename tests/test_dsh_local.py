@@ -32,7 +32,7 @@ def test_patch_strata_and_research_llama(tmp_path):
         'config': {'allowedEngines': ['ddg', 'bing', 'parallel', 'exa', 'keenable', 'searxng'],
                    'platforms': ['github', 'v2ex', 'bilibili', 'reddit', 'hn', 'stackoverflow', 'wikipedia', 'npm',
                                  'youtube', 'vimeo', 'juejin', 'douban', 'qiita'],
-                   'disabledTools': ['free_search_test'], 'provider': 'auto', 'bingMarket': 'en-US',
+                   'disabledTools': ['free_search_test', 'weather'], 'provider': 'auto', 'bingMarket': 'en-US',
                    'fetchProviderTakeover': False},
     }
     assert llama['web']['config'] == {'searchProvider': 'ddg', 'fetchProvider': 'http'}

@@ -46,7 +46,7 @@ def test_github_uses_designated_latest_over_newer_publication(api):
     replies[f'{judge.LLAMA_RELEASES}?per_page=100&page=1'] = [newer, designated]
     snapshot = judge.latest_version('llama-release')
     assert snapshot == 'b100'
-    assert check_version('llama-release', GITHUB, ' \tVB100\n', snapshot) == 0
+    assert check_version('llama-release', GITHUB, ' \tB100\n', snapshot) == 0
     assert check_version('llama-release', GITHUB, 'b101', snapshot) == 1
     assert calls == [RELEASE_LATEST] * 3
 
@@ -102,7 +102,8 @@ def test_version_judges_require_whole_field_equality(api, kind, source, endpoint
     replies, _ = api
     replies[endpoint] = reply
     assert judge.latest_version(kind) == version
-    assert check_version(kind, source, f'  V{version.upper()}  ') == 0
+    prefix = '' if kind == 'llama-release' else 'V'  # a release tag is compared whole
+    assert check_version(kind, source, f'  {prefix}{version.upper()}  ') == 0
     assert check_version(kind, source, f'{version} is incorrect. The version is 1.0.0.') == 1
     assert check_version(kind, source, f'{version}0') == 1
     assert check_version(kind, source, f'{version}-rc1') == 1
@@ -119,7 +120,8 @@ def test_version_judges_use_start_snapshot_when_current_api_is_unavailable(monke
 
     monkeypatch.setattr(judge, 'urlopen', unavailable)
     assert judge.latest_version(kind) is None
-    assert check_version(kind, source, '  v1.2.0  ', '1.2.0') == 0
+    prefix = '' if kind == 'llama-release' else 'v'  # a release tag is compared whole
+    assert check_version(kind, source, f'  {prefix}1.2.0  ', '1.2.0') == 0
     assert check_version(kind, source, '1.1.0', '1.2.0') == 1
     assert check_version(kind, source, '1.2.0') == judge.JUDGE_UNKNOWN
 
@@ -327,3 +329,21 @@ def test_self_setup_checks_every_required_value(self_setup_answer, group, field,
         answer[group][-1][field] = value
     code, reason = judge.research_verdict('self-setup', answer, [NPM, GITHUB, PYPI])
     assert code == 1 and (field or group) in reason
+
+
+def test_third_review_reproductions():
+    from scripts import idle_local_ai_checks as checks
+    # A full release tag keeps its letters: vb101 is not b101.
+    assert checks.normalized_version("vb101", False) != checks.normalized_version("b101", False)
+    assert checks.normalized_version("v1.2.0") == checks.normalized_version("1.2.0")
+    # Section headings are not changes.
+    notes = "## What's Changed\n* ggml: fix rope_scaling in #1234 by someone"
+    assert "Changed" not in checks.release_identifiers(notes)
+    assert "#1234" in checks.release_identifiers(notes)
+
+
+def test_weather_and_fetch_leaks_are_scanned():
+    import json as _json
+    from scripts import dsh_local
+    assert "weather" in dsh_local.patch("m", dsh_local.Path.home() / "ws", research=True)
+    assert "weather" not in dsh_local.LOCAL_TOOLS and "web_fetch" not in dsh_local.LOCAL_TOOLS

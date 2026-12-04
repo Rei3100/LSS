@@ -173,8 +173,10 @@ def latest_version(kind):
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def normalized_version(value):
-    return value.strip().casefold().removeprefix("v")
+def normalized_version(value, strip_v=True):
+    value = value.strip().casefold()
+    # A release tag such as b101 is compared whole; only package versions drop a leading v.
+    return value.removeprefix("v") if strip_v else value
 
 
 def has_license(answer, licenses):
@@ -199,6 +201,8 @@ def arxiv_identifier(answer):
 
 
 def release_identifiers(text):
+    # Headings such as "What's Changed" name sections, not changes.
+    text = re.sub(r"^[ \t]*#{1,6}[ \t][^\r\n]*", " ", text, flags=re.MULTILINE)
     text = re.sub(r"\]\((?:[^()]|\([^()]*\))*\)|\]\[[^\]\r\n]*\]|^\s*\[[^\]\r\n]+\]:[^\r\n]*",
                   " ", text, flags=re.MULTILINE)
     text = re.sub(r"https?://[^\s<>]+", " ", text, flags=re.IGNORECASE)
@@ -306,7 +310,8 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
         if not accepted:
             return JUDGE_UNKNOWN, "Public judge API unavailable at run start and at judgment"
         if kind != "llama-release-ja":
-            if normalized_version(answer) in {normalized_version(value) for value in accepted}:
+            strip_v = kind != "llama-release"
+            if normalized_version(answer, strip_v) in {normalized_version(value, strip_v) for value in accepted}:
                 return 0, ""
             return 1, f"Expected one of the public API values ({', '.join(accepted)})"
         try:
