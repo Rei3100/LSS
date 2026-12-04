@@ -133,6 +133,38 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
     assert load["gpu"] is load.gpu_3d is load.video_decode is None
 
 
+def test_vram_use_keeps_other_development_jobs_and_deduplicates_shared_usage():
+    gib = pc_state.GIB
+    data = {
+        "development": {101, 102, 103},
+        "processes": [{"IDProcess": pid} for pid in (101, 102, 103, 104)],
+        "gpu_memory": [{"Name": f"pid_{pid}_adapter", "DedicatedUsage": usage * gib}
+                       for pid, usage in ((101, 6), (102, 6), (103, 8), (104, 3.5))],
+        # The trial's two processes share their 6 GiB allocation.
+        "adapter_memory": [{"Name": "adapter", "DedicatedUsage": 17.5 * gib}],
+        "system": [{"TotalDedicatedVideoMemory": 20 * gib}],
+    }
+    load = pc_state.owner_load(data)
+    assert load.used_vram_gib == 17.5
+    assert pc_state.owner_load(data, own_pids={101, 102}).used_vram_gib == 11.5
+    del data["gpu_memory"][-1]["DedicatedUsage"]
+    assert pc_state.owner_load(data, own_pids={101, 102}).used_vram_gib == 17.5
+    del data["adapter_memory"][0]["DedicatedUsage"]
+    assert pc_state.owner_load(data, own_pids={101, 102}).used_vram_gib is None
+
+
+def test_known_video_decode_activity_survives_a_missing_owner_counter():
+    load = pc_state.owner_load({
+        "processes": [{"IDProcess": 101}, {"IDProcess": 102}],
+        "engines": [
+            {"Name": "pid_101_adapter_eng_0_engtype_VideoDecode", "UtilizationPercentage": 25},
+            {"Name": "pid_102_adapter_eng_0_engtype_VideoDecode"},
+        ],
+    })
+    assert load.video_decode == 25
+    assert "video_decode" in load.incomplete
+
+
 def test_wait_returns_on_first_clear_sample(monkeypatch, clock, capsys):
     high_samples = int(pc_state.SUSTAINED_SECONDS / pc_state.SAMPLE_INTERVAL) + 1
     samples(monkeypatch, *([{"gpu": 90}] * high_samples), {"gpu": 0})

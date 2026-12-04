@@ -57,6 +57,46 @@ class OwnedProcessJobTest(unittest.TestCase):
             job.close()
             child.wait(timeout=10)
 
+    def test_light_job_limits_children_that_request_normal_priority(self):
+        report = ('import ctypes; k = ctypes.windll.kernel32; '
+                  'print(k.GetPriorityClass(ctypes.c_void_p(-1)), flush=True)')
+
+        def spawn(code):
+            return (report + '\nimport subprocess, sys\n'
+                    f'child = subprocess.run([sys.executable, "-I", "-B", "-c", {code!r}], check=True, '
+                    'stdout=subprocess.PIPE, text=True, '
+                    'creationflags=subprocess.CREATE_NO_WINDOW | subprocess.NORMAL_PRIORITY_CLASS)\n'
+                    'print(child.stdout, end="", flush=True)\n')
+
+        launcher = spawn(spawn(report))
+        job = OwnedProcessJob()
+        try:
+            root = job.start([sys.executable, '-I', '-B', '-c', launcher], light_priority=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout, stderr = root.communicate(timeout=10)
+            self.assertEqual(root.returncode, 0, stderr)
+            self.assertEqual(list(map(int, stdout.split())), [subprocess.BELOW_NORMAL_PRIORITY_CLASS] * 3)
+        finally:
+            job.close()
+
+    def test_light_job_falls_back_to_per_process_lowering_when_the_limit_is_rejected(self):
+        job = OwnedProcessJob()
+        child = None
+        try:
+            with mock.patch.object(job._k, 'SetInformationJobObject', return_value=False) as limit:
+                with mock.patch.object(job, '_light_priority') as lower:
+                    child = job.start([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(30)'],
+                                      light_priority=True)
+                    lower.assert_called_once_with(int(child._handle))
+                    lower.reset_mock()
+                    job.set_light_priority()
+                    lower.assert_called()
+                limit.assert_called_once()
+        finally:
+            job.close()
+            if child is not None:
+                child.wait(timeout=10)
+
     def test_signal_tolerates_only_the_terminating_status(self):
         job = OwnedProcessJob()
         child = job.start([sys.executable, '-c', 'import time;time.sleep(60)'])

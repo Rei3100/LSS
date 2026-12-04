@@ -23,6 +23,9 @@ WATCH_TIMEOUT_ENV = "LSS_IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
 _STORAGE_JOB = "DEV_STORAGE_JOB"
 _WATCH_TIMEOUT = "IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
 DEFAULT_WATCH_TIMEOUT = 86400
+JOB_EXTENDED_LIMIT_INFORMATION = 9
+JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x0020
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 
 
 class _Basic(ctypes.Structure):
@@ -121,22 +124,33 @@ class OwnedProcessJob:
             raise RuntimeError("Owned Job name collision")
         self._started = False
         self._kill_on_close = kill_on_close
+        self._priority_limited = False
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        info = _Extended()
-        info.basic.flags = 0x2000 if kill_on_close else 0  # no breakaway
-        if not k.SetInformationJobObject(self._handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        if not self._set_limits():
             error = ctypes.get_last_error()
             self.close()
             raise ctypes.WinError(error)
         self.storage_job = storage_accounting_job(k, self._handle, self.name)
+
+    def _set_limits(self, priority=None):
+        info = _Extended()
+        if self._kill_on_close:
+            info.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if priority is not None:
+            info.basic.flags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            info.basic.priority = priority
+        return self._k.SetInformationJobObject(self._handle, JOB_EXTENDED_LIMIT_INFORMATION,
+                                               ctypes.byref(info), ctypes.sizeof(info))
 
     def _require_open(self):
         if not self._handle:
             raise RuntimeError("Job is closed")
 
     def set_light_priority(self):
-        """Lower priority for the current tree, including new server and judge children."""
+        """Lower the current members if Windows did not accept the Job priority limit."""
+        if self._priority_limited:
+            return
         for pid in self.members():
             handle = self._k.OpenProcess(0x0200 | 0x1000, False, pid)  # SET_INFORMATION | QUERY_LIMITED_INFORMATION
             if handle:
@@ -149,6 +163,9 @@ class OwnedProcessJob:
 
     def _light_priority(self, handle):
         self._k.SetPriorityClass(handle, dev_launch.CPU.priority)
+        self._lower_io_priority(handle)
+
+    def _lower_io_priority(self, handle):
         if self._set_process_info is not None:
             io_low = wintypes.ULONG(1)  # IoPriorityLow, below the default IoPriorityNormal
             self._set_process_info(handle, 33, ctypes.byref(io_low), ctypes.sizeof(io_low))  # ProcessIoPriority
@@ -159,6 +176,8 @@ class OwnedProcessJob:
         if self._started:
             raise RuntimeError("Job already started")
         self._started = True
+        if light_priority:
+            self._priority_limited = bool(self._set_limits(dev_launch.CPU.priority))
         child_env = storage_job_environment(env, self.storage_job)
         devenv_vars.set_both(child_env, "OWNED_PROCESS_JOB", self.name)
         child = subprocess.Popen(command, env=child_env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
@@ -172,7 +191,10 @@ class OwnedProcessJob:
             if not contained.value:
                 raise RuntimeError("Started process is not contained in Job")
             if light_priority:
-                self._light_priority(int(child._handle))
+                if self._priority_limited:
+                    self._lower_io_priority(int(child._handle))
+                else:
+                    self._light_priority(int(child._handle))
             status = self._nt.NtResumeProcess(int(child._handle))
             if status < 0:
                 raise OSError(f"NtResumeProcess failed: 0x{status & 0xffffffff:08x}")

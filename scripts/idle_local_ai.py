@@ -22,12 +22,12 @@ write I/O. The report includes apps omitted from the closable list, using a
 limit of at most 256 KiB per 60 s.
 Windows read and write I/O counters include disk and device I/O as well as network I/O.
 Away mode starts after --idle-seconds without input and can reclaim apps during a
-long absence. Present-light mode waits for sustained low owner load, a foreground
-window that is not fullscreen, and low video-decode and 3D GPU activity. It uses
-low-priority jobs that fit the memory limits, prefers Ornith for eligible tasks,
-and leaves apps open. Typing and mouse movement are fine. Activity that makes the
-PC busy stops the trial and returns it to the queue. --report shows time in each
-mode. Unexpected runner errors go to idle-local-ai-runner.log in development state.
+long absence. Both modes pause for fullscreen, video-decode, or 3D activity and
+put interrupted trials back in the queue. Present-light mode also waits for
+sustained low owner load, starts models only when they fit the memory limits,
+prefers Ornith for eligible tasks, and leaves apps open. Typing and mouse movement
+are fine in present-light mode. --report shows time in each mode. Unexpected
+runner errors go to idle-local-ai-runner.log in development state.
 """
 from __future__ import annotations
 
@@ -293,15 +293,6 @@ def no_wait():
     raise LeaseBusy
 
 
-def keep_idle(read_input, started, minimum):
-    try:
-        current = read_input()
-    except OSError as exc:
-        raise OwnerReturned from exc
-    if current.tick != started.tick or current.seconds < minimum:
-        raise OwnerReturned
-
-
 def light_load(load, fullscreen):
     return (fullscreen is False and load is not None and not getattr(load, "incomplete", ())
             and all(load.get(name) is not None and 0 <= load[name] < limit.threshold
@@ -311,12 +302,18 @@ def light_load(load, fullscreen):
                 (getattr(load, "gpu_3d", None), GPU_3D_PERCENT))))
 
 
+def watching_or_playing(load, fullscreen):
+    return fullscreen is True or any(value is not None and value >= threshold for value, threshold in (
+        (getattr(load, "video_decode", None), VIDEO_DECODE_PERCENT),
+        (getattr(load, "gpu_3d", None), GPU_3D_PERCENT)))
+
+
 def choose_mode(input_seconds, idle_seconds, load, fullscreen, light_seconds):
     """Decide eligibility from a console reading and the measured quiet interval."""
     if input_seconds is None:
         return None
     if input_seconds >= idle_seconds:
-        return AWAY
+        return None if watching_or_playing(load, fullscreen) else AWAY
     if light_seconds >= pc_state.SUSTAINED_SECONDS and light_load(load, fullscreen):
         return PRESENT_LIGHT
     return None
@@ -329,15 +326,17 @@ class PresenceMonitor:
         self.load = None
         self.fullscreen = None
         self.sampled_at = None
+        self.sampled_job = None
         self.light_since = None
 
-    def observe(self):
+    def observe(self, *, own_job=None):
         now = time.monotonic()
-        if self.sampled_at is None or now - self.sampled_at >= POLL_SECONDS:
+        if self.sampled_at is None or now - self.sampled_at >= POLL_SECONDS or own_job != self.sampled_job:
             if self.sampled_at is None or now - self.sampled_at > pc_state.MAX_SAMPLE_GAP:
                 self.light_since = None
+            self.load = self.read_load() if own_job is None else self.read_load(own_job=own_job)
             self.sampled_at = now
-            self.load = self.read_load()
+            self.sampled_job = own_job
             now = time.monotonic()
         self.fullscreen = self.read_fullscreen()
         if not light_load(self.load, self.fullscreen):
@@ -351,7 +350,8 @@ class PresenceMonitor:
 
 
 def model_fits(model, load):
-    if model is None or model.vram_gib is None or not load.total_memory_bytes:
+    if (model is None or model.vram_gib is None or not load.total_memory_bytes
+            or load.total_vram_gib is None or load.used_vram_gib is None):
         return False
     ram_percent = model.ram_gb * 1e9 / load.total_memory_bytes * 100
     owner_vram = load["gpu-memory"]
@@ -359,10 +359,7 @@ def model_fits(model, load):
     if not (load["memory"] + ram_percent < pc_state.RESOURCES["memory"].threshold
             and owner_vram < owner_limit):
         return False
-    combined_vram = owner_vram + model.vram_gib
-    if load.total_vram_gib is None:
-        return combined_vram < owner_limit
-    return combined_vram <= load.total_vram_gib - OWNER_VRAM_RESERVE_GIB
+    return load.total_vram_gib - load.used_vram_gib >= model.vram_gib + OWNER_VRAM_RESERVE_GIB
 
 
 def fitting_model(job, load, *, prefer_light):
@@ -392,20 +389,23 @@ class AttemptCheckpoint:
         self.model = model
         self.present_since = None
 
-    def __call__(self, minimum=None):
+    def __call__(self, minimum=None, *, own_job=None):
         runner = self.runner
-        if minimum is not None:
-            if self.mode != AWAY:
-                raise OwnerReturned
-            keep_idle(runner.read_input, self.started, max(runner.idle_seconds, minimum))
-            return
+        if minimum is not None and self.mode != AWAY:
+            raise OwnerReturned
         try:
             reading = runner.read_input()
         except OSError as exc:
             raise OwnerReturned("console input unavailable" if self.mode == PRESENT_LIGHT else "owner returned") from exc
         presence = runner.presence
         if presence is not None:
-            presence.observe()
+            presence.observe(own_job=own_job)
+            if self.mode == AWAY and watching_or_playing(presence.load, presence.fullscreen):
+                raise OwnerReturned("fullscreen, video decode, or 3D activity")
+        if minimum is not None:
+            if reading.tick != self.started.tick or reading.seconds < max(runner.idle_seconds, minimum):
+                raise OwnerReturned
+            return
         if self.mode == PRESENT_LIGHT:
             if not light_load(presence.load, presence.fullscreen) or not model_fits(self.model, presence.load):
                 raise OwnerReturned("owner load is no longer light or the model no longer fits")
@@ -448,24 +448,41 @@ def wait_for_job(child, checkpoint, *, timeout, clock=time.monotonic):
         return code
 
 
+@contextmanager
+def cleanup_owned_job(cleanup):
+    interrupted = False
+    try:
+        yield
+    except OwnerReturned:
+        interrupted = True
+        raise
+    finally:
+        try:
+            cleanup()
+        except Exception:
+            if not interrupted:
+                raise
+            logging.getLogger("idle-local-ai-runner").exception("Could not clean up interrupted trial Job")
+
+
 def run_owned(command, work, checkpoint, *, timeout, env=None,
               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, on_exit=None):
     job = OwnedProcessJob()
-    try:
+    with cleanup_owned_job(job.close):
         with pc_state.registered_job(job.name, storage=job.storage_job == job.name):
             command, environment = dev_launch.prepare(command, env or os.environ)
             checkpoint()
             child = job.start(command, cwd=work, env=environment, stdout=stdout, stderr=stderr,
-                              light_priority=getattr(checkpoint, "mode", None) == PRESENT_LIGHT)
+                              light_priority=True)
 
             def check_priority():
-                checkpoint()
-                if getattr(checkpoint, "mode", None) == PRESENT_LIGHT:
-                    job.set_light_priority()
+                if isinstance(checkpoint, AttemptCheckpoint):
+                    checkpoint(own_job=job.name)
+                else:
+                    checkpoint()
+                job.set_light_priority()
 
-            try:
-                return wait_for_job(child, check_priority, timeout=timeout)
-            finally:
+            def drain():
                 # Drain the Job before the caller releases the GPU mutex or removes the copy.
                 job.terminate()
                 code = child.wait(timeout=10)
@@ -476,8 +493,9 @@ def run_owned(command, work, checkpoint, *, timeout, env=None,
                     if time.monotonic() >= deadline:
                         raise RuntimeError("The local trial process tree did not exit")
                     time.sleep(0.02)
-    finally:
-        job.close()
+
+            with cleanup_owned_job(drain):
+                return wait_for_job(child, check_priority, timeout=timeout)
 
 
 @contextmanager
@@ -870,8 +888,7 @@ class Runner:
         record = {
             "attempt": uuid4().hex, "trial": job["trial"], "id": job["id"], "kind": job["kind"],
             "engine": receipt.get("engine", job["engine"]), "model": receipt.get("model", job["model"]),
-            "status": ("REQUEUED" if requeued and checkpoint.mode == PRESENT_LIGHT
-                       else "UNKNOWN" if unknown and not requeued else "FAIL" if reason else "PASS"),
+            "status": ("REQUEUED" if requeued else "UNKNOWN" if unknown else "FAIL" if reason else "PASS"),
             "reason": reason, "requeued": requeued,
             "mode": checkpoint.initial_mode, "mode_seconds": checkpoint.durations(before, seconds),
             "seconds": seconds, "tokens": receipt.get("tokens", 0),
@@ -1289,19 +1306,28 @@ def schema_worker(work):
 
 def runner_session(queue, ledger, idle_seconds, once, logger):
     runner = Runner(queue, ledger, idle_seconds=idle_seconds)
-    try:
-        desktop = away_apps.WindowsDesktop()
-        runner.presence = PresenceMonitor(desktop.foreground_fullscreen)
-        runner.apps = away_apps.AwayApps(ledger.parent, desktop, runner.log)
-        runner.apps.policy_settings()
-    except (OSError, ValueError):
-        logger.exception("Desktop or away-app setup unavailable")
+    desktop_error_logged = False
     finished_once = False
     try:
         while True:
             try:
+                if runner.presence is None:
+                    try:
+                        desktop = away_apps.WindowsDesktop()
+                        runner.presence = PresenceMonitor(desktop.foreground_fullscreen)
+                    except (OSError, ValueError):
+                        if not desktop_error_logged:
+                            logger.exception("Desktop or presence setup unavailable")
+                        desktop_error_logged = True
+                    else:
+                        desktop_error_logged = False
+                        try:
+                            runner.apps = away_apps.AwayApps(ledger.parent, desktop, runner.log)
+                            runner.apps.policy_settings()
+                        except (OSError, ValueError):
+                            logger.exception("Away-app setup unavailable")
                 runner.poll_owner(observe_presence=False)
-                jobs = queue.jobs()
+                jobs = queue.jobs() if runner.presence is not None else []
                 waiting_for_presence = False
                 for job in jobs:
                     try:
@@ -1321,7 +1347,7 @@ def runner_session(queue, ledger, idle_seconds, once, logger):
                     time.sleep(POLL_SECONDS)
                     reading = runner.poll_owner(observe_presence=bool(jobs))
                     if (waiting_for_presence and reading is not None and runner.presence is not None
-                            and runner.presence.mode(reading.seconds, idle_seconds) == PRESENT_LIGHT):
+                            and runner.presence.mode(reading.seconds, idle_seconds) is not None):
                         break
             except Exception:
                 logger.exception("Idle local AI runner cycle failed")
@@ -1341,7 +1367,7 @@ def runner_session(queue, ledger, idle_seconds, once, logger):
 
 
 def run_runner(queue, ledger, *, idle_seconds, once):
-    logger = logging.Logger("idle-local-ai-runner")
+    logger = logging.getLogger("idle-local-ai-runner")
     log_path = ledger.parent / RUNNER_LOG
     handler = RotatingFileHandler(log_path, maxBytes=1024**2, backupCount=2, encoding="utf-8", delay=True)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
@@ -1365,6 +1391,7 @@ def run_runner(queue, ledger, *, idle_seconds, once):
     except KeyboardInterrupt:
         return 0
     finally:
+        logger.removeHandler(handler)
         handler.close()
 
 
