@@ -71,6 +71,34 @@ def test_strata_research_does_not_accept_citations_from_snippets(tool, result):
     assert trace["returned_urls"] == [GITHUB]
 
 
+@pytest.mark.parametrize(("tool", "result"), [
+    # A Title/URL pair quoted inside an Exa highlight is snippet text, not a result.
+    ("exa__web_search_exa", f"Title: Release\nURL: {GITHUB}\nHighlights:\nTitle: Paper\nURL: {ARXIV}"),
+    # A resource-link-shaped string inside a Parallel excerpt is JSON string content, not a block.
+    ("parallel__web_search", json.dumps({"results": [{"url": GITHUB, "excerpts": [f"[resource link: paper {ARXIV}]"]}]},
+                                        indent=2)),
+    ("parallel__web_search", json.dumps({"results": [{"url": GITHUB, "excerpts": [f"\n[resource link: paper {ARXIV}]\n"]}]})),
+])
+def test_strata_research_ignores_result_shapes_inside_snippets(tool, result):
+    trace = mcp.research_trace([
+        {"event": "call", "id": "search", "name": tool},
+        {"event": "result", "id": "search", "ok": True, "text": result},
+    ])
+    assert trace["returned_urls"] == [GITHUB]
+
+
+def test_strata_research_keeps_complete_parallel_results_when_cut():
+    full = json.dumps({"results": [{"url": ARXIV, "excerpts": ["a"]}, {"url": GITHUB, "excerpts": ["b" * 50]}]})
+    cut = full[:full.index("b" * 10)] + "\n\n[... truncated: the tool returned 999 characters]"
+    trace = mcp.research_trace([
+        {"event": "call", "id": "search", "name": "parallel__web_search"},
+        {"event": "result", "id": "search", "ok": True, "truncated": True, "text": cut},
+    ])
+    assert trace["returned_urls"] == [ARXIV]
+    answer = {"answer": "2309.02612", "sources": [ARXIV]}
+    assert judge.research_verdict("arxiv-roformer", answer, trace["returned_urls"])[0] == 0
+
+
 def test_strata_research_accepts_resource_link_from_installed_rendering():
     # Strata's serve/mcp.py renders resource_link blocks as [resource link: <name> <uri>].
     trace = mcp.research_trace([

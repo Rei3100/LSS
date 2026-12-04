@@ -97,6 +97,28 @@ def source_url(value):
     return None
 
 
+SNIPPET_HEADINGS = {"Highlights", "Text", "Summary", "Snippets", "Excerpts", "Content"}
+
+
+def parallel_result_urls(text):
+    start = re.search(r'"results"\s*:\s*\[', text)
+    if not start:
+        return
+    decoder = json.JSONDecoder()
+    position = start.end()
+    while True:
+        while position < len(text) and text[position] in " \t\r\n,":
+            position += 1
+        if position >= len(text) or text[position] != "{":
+            return
+        try:
+            item, position = decoder.raw_decode(text, position)
+        except ValueError:
+            return  # cut by the result limit
+        if isinstance(item, dict) and isinstance(item.get("url"), str) and source_url(item["url"]):
+            yield item["url"].strip()
+
+
 def result_urls(result):
     """Yield each result's own source URL; URLs quoted inside snippets do not count as returned sources."""
     text = result.get("text")
@@ -105,28 +127,29 @@ def result_urls(result):
     truncated = result.get("truncated") is True
     if truncated:
         text = text.rsplit("\n\n[... truncated:", 1)[0]
-    for match in RESOURCE_LINK.finditer(text):
-        if url_key(match[1]) is not None:
-            yield match[1]
-    try:
-        data = json.loads(text)
-    except ValueError:
-        data = None
-    if isinstance(data, dict):
-        # Parallel returns {"results": [{"url": ...}, ...]}; nested metadata URLs are not the result's address.
-        for item in data.get("results") or ():
-            if isinstance(item, dict) and isinstance(item.get("url"), str):
-                url = source_url(item["url"]) and item["url"].strip()
-                if url:
-                    yield url
-        return
-    # Exa and Keenable list each result as a "Title:" line followed by its "URL:" line.
     lines = text.split("\n")
+    # Strata joins content blocks with newlines; a resource_link block is a whole line of its own.
+    for line in lines:
+        link = RESOURCE_LINK.fullmatch(line.strip())
+        if link and url_key(link[1]) is not None:
+            yield link[1]
+    if text.lstrip().startswith("{"):
+        # Parallel returns {"results": [{"url": ...}, ...]}; nested metadata URLs and excerpts are not the
+        # result's address. Decode result objects one by one so a result cut by Strata's limit drops alone.
+        yield from parallel_result_urls(text)
+        return
+    # Exa and Keenable list each result as a "Title:" line followed by its "URL:" line. Inside a snippet
+    # section a "Title:" starts a new result only after a blank line.
     expecting = True
+    in_snippet = False
     for index, line in enumerate(lines):
         if line.startswith("Title:"):
-            expecting = True
-        elif expecting and line.startswith("URL:"):
+            if in_snippet and (index == 0 or lines[index - 1].strip()):
+                continue
+            expecting, in_snippet = True, False
+        elif line.rstrip(":") in SNIPPET_HEADINGS or line.split(":", 1)[0] in SNIPPET_HEADINGS:
+            expecting, in_snippet = False, True
+        elif expecting and not in_snippet and line.startswith("URL:"):
             expecting = False
             if truncated and index == len(lines) - 1:
                 continue  # the line may have been cut by Strata's result limit
