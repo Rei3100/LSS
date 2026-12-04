@@ -756,16 +756,20 @@ def test_research_rejects_local_absolute_paths(prompt):
         subject.validate(dict(trial, input=dict(trial['input'], prompt=prompt)))
 
 
-@pytest.mark.parametrize(("judge_kind", "cite_only_argument", "expected", "snapshot"), [
-    pytest.param("arxiv-roformer", False, "PASS", None, id="arxiv-roformer-False-PASS"),
-    pytest.param("arxiv-roformer", True, "FAIL", None, id="arxiv-roformer-True-FAIL"),
-    pytest.param("llama-release", False, "UNKNOWN", None, id="llama-release-False-UNKNOWN"),
-    pytest.param("llama-release", False, "PASS", "b101", id="llama-release-start-snapshot"),
+@pytest.mark.parametrize(("judge_kind", "cite_only_argument", "expected", "snapshot", "startup"), [
+    pytest.param("arxiv-roformer", False, "PASS", None, "starting", id="arxiv-roformer-starting-then-ready"),
+    pytest.param("arxiv-roformer", True, "FAIL", None, "ready", id="arxiv-roformer-True-FAIL"),
+    pytest.param("llama-release", False, "UNKNOWN", None, "ready", id="llama-release-False-UNKNOWN"),
+    pytest.param("llama-release", False, "PASS", "b101", "ready", id="llama-release-start-snapshot"),
+    pytest.param("arxiv-roformer", False, "FAIL", None, "failed", id="mcp-init-failed"),
+    pytest.param("arxiv-roformer", False, "FAIL", None, "missing-tool", id="mcp-tool-missing"),
+    pytest.param("arxiv-roformer", False, "FAIL", None, "absent", id="mcp-server-absent"),
+    pytest.param("arxiv-roformer", False, "FAIL", None, "http-error", id="mcp-status-http-error"),
 ])
 def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
-        queue, monkeypatch, worker_model, judge_kind, cite_only_argument, expected, snapshot):
+        queue, monkeypatch, worker_model, judge_kind, cite_only_argument, expected, snapshot, startup):
     import strata_queue
-    from scripts import idle_local_ai_checks as judge
+    from scripts import idle_local_ai_checks as judge, mcp_guard_proxy
 
     runtime = strata_queue.runtime
     mcp = subject.strata_mcp_research
@@ -777,6 +781,7 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     monkeypatch.setenv("DEVENV_FREE_SEARCH_MCP", str(package))
     monkeypatch.setattr(mcp.shutil, "which", lambda name: "node.exe" if name == "node" else None)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-placeholder")
+    monkeypatch.setenv("MCP_DEEPSEEK_FETCH_URL", "https://example.org/fetch")
     base = {"args": ["--native", "model.gguf"], "host": "127.0.0.1", "open_browser": True,
             "mcpServers": {"old": {"command": "unused"}}, "mcp": {"max_rounds": 8}}
     subject.json_write(profile, base)
@@ -796,6 +801,7 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         yield SimpleNamespace(bind=lambda address: events.append(address))
 
     monkeypatch.setattr(mcp, "socket", SimpleNamespace(socket=probe))
+    monkeypatch.setattr(mcp, "time", SimpleNamespace(monotonic=subject.time.monotonic, sleep=lambda _: None))
 
     def launch(command, *, env, creationflags, stdin):
         assert events[0] == "acquire"
@@ -804,13 +810,16 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         assert config_path.parent.parent == queue.path.parent
         assert creationflags == runtime.FLAGS and stdin == subprocess.DEVNULL
         assert env["NO_PROXY"] == "*" and "STRATA_API_KEY" not in env and "DEEPSEEK_API_KEY" not in env
+        assert "MCP_DEEPSEEK_FETCH_URL" not in env
         config = subject.json_read(config_path)
         assert config["args"] == base["args"] and config["open_browser"] is False
         assert (config["host"], config["port"], config["parallel"]) == ("127.0.0.1", runtime.PORT, 1)
-        assert config["mcp_servers"] == {
-            "free": {"command": "node.exe", "args": [str(entry.resolve())],
-                     "env": {"MCP_SEARCH_ENGINE": "auto", "MCP_BROWSER_FETCH": "false"}},
-        }
+        guard = config_path.with_name("mcp-guard.json")
+        assert config["mcp_servers"] == {"free": {
+            "command": sys.executable, "args": ["-I", "-B", mcp_guard_proxy.__file__, str(guard)],
+        }}
+        assert subject.json_read(guard)["command"] == ["node.exe", str(entry.resolve())]
+        assert "MCP_DEEPSEEK_FETCH_URL" not in config_path.read_text(encoding="utf-8") + guard.read_text(encoding="utf-8")
         assert "mcpServers" not in config and "api_key" not in config
         assert config["mcp"] == {"max_rounds": 16, "max_result_chars": 12000}
         assert not (config_path.parent / "research-workspace.json").exists()
@@ -840,6 +849,20 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         events.append(route)
         if route == "/health":
             return BytesIO(b"{}")
+        if route == "/mcp":
+            free = {"name": "free", "transport": "stdio", "status": "ready", "error": None, "tools": [
+                {"name": "free__web_search", "tool": "web_search"},
+                {"name": "free__web_fetch", "tool": "web_fetch"},
+            ]}
+            if startup == "starting" and events.count("/mcp") == 1:
+                free.update(status="starting", tools=[])
+            elif startup == "failed":
+                free.update(status="failed", error="Node initialization failed", tools=[])
+            elif startup == "missing-tool":
+                free["tools"].pop()
+            elif startup == "http-error":
+                raise HTTPError(request.full_url, 500, "Unavailable", {}, BytesIO(b""))
+            return BytesIO(json.dumps({"servers": [] if startup == "absent" else [free]}).encode())
         if route == "/v1/models":
             return BytesIO(b'{"data": [{"id": "local-model"}]}')
         assert route == "/v1/chat/completions" and timeout == 3600
@@ -864,7 +887,7 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     def judge_api(url):
         assert judge_kind == "llama-release" and url == f"{judge.LLAMA_RELEASES}/latest"
         api_calls.append(events[-1])
-        if snapshot is not None and api_calls == ["/health"]:
+        if snapshot is not None and api_calls == ["/mcp"]:
             return {"tag_name": snapshot}
         raise TimeoutError
 
@@ -881,17 +904,30 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     queue.add(trial)
     run = runner(queue, events=events, model=worker_model, check=check)
     assert run.run_job(queue.jobs()[0]) == expected
-    assert events == ["acquire", "owned", "weights", ("127.0.0.1", runtime.PORT), "launch",
-                      "/health", "/v1/models", "/v1/chat/completions", "release"]
-    assert subject.json_read(profile) == base
     record, = queue.records()
+    setup = ["acquire", "owned", "weights", ("127.0.0.1", runtime.PORT), "launch", "/health", "/mcp"]
+    assert subject.json_read(profile) == base
+    startup_errors = {
+        "failed": "Strata MCP free server failed to become ready",
+        "missing-tool": "Strata MCP free server did not register free__web_search and free__web_fetch",
+        "absent": "Strata MCP status did not list the free server",
+        "http-error": "Strata MCP status request failed",
+    }
+    if startup in startup_errors:
+        assert events == setup + ["release"]
+        assert record["reason"] == startup_errors[startup] and record["run_started_at"] is None
+        assert record["judge"]["exit_code"] is None and record["patch"] is None
+        return
+    if startup == "starting":
+        setup += ["/health", "/mcp"]
+    assert events == setup + ["/v1/models", "/v1/chat/completions", "release"]
     assert record["engine"] == f"strata-mcp@{runtime.PIN['engine']}"
     assert record["fetched_urls"] == [source] and record["search_completed"]
     assert record["tool_calls"] == {"free__web_search": 1, "free__web_fetch": 1}
     assert json.loads(record["raw_output"]) == answer and record["tokens"] == 120
     assert datetime.fromisoformat(record["run_started_at"]).utcoffset().total_seconds() == 0
     if judge_kind == "llama-release":
-        assert api_calls == ["/health", "release"]
+        assert api_calls == ["/mcp", "release"]
         assert record["latest_at_start"] == snapshot
         assert record["judge"]["exit_code"] == (subject.JUDGE_UNKNOWN if snapshot is None else 0)
     else:
@@ -946,25 +982,95 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
     assert not queue.jobs()
 
 
-def test_strata_mcp_timeout_records_available_trial_metadata(queue, monkeypatch, worker_model):
-    def complete(*args, **kwargs):
-        raise TimeoutError
+@pytest.mark.parametrize("outcome", ["timeout", "blocked-timeout", "blocked-reply"])
+def test_strata_mcp_records_available_metadata_without_a_tool_trace(queue, monkeypatch, worker_model, outcome):
+    from scripts import mcp_guard_proxy
 
     @contextmanager
     def session(job, *, mcp_work):
+        def complete(*args, **kwargs):
+            if outcome.startswith("blocked"):
+                (mcp_work / mcp_guard_proxy.BLOCK_FILE).touch()
+            if outcome.endswith("timeout"):
+                raise TimeoutError
+            message = {"content": "{}"}
+            return SimpleNamespace(text="{}", raw={"choices": [{"message": message}]}, usage={})
+
         yield "strata-mcp@test", job["model"], "unused", complete, {}
 
     monkeypatch.setattr(subject, "model_session", session)
     monkeypatch.setattr(subject, "latest_version", lambda kind: "b101")
     queue.add(next(item for item in BUNDLED_JOBS if item["id"] == "research-llama-release-mcp"))
     run = runner(queue, events=[], model=worker_model,
-                 check=lambda *_: pytest.fail("a timed-out trial reached its judge"))
+                 check=lambda *_: pytest.fail("a timed-out or blocked trial reached its judge"))
     assert run.run_job(queue.jobs()[0]) == "FAIL"
     record, = queue.records()
-    assert record["reason"] == "model timeout" and record["engine"] == "strata-mcp@test"
+    assert record["reason"] == ("model timeout" if outcome == "timeout" else mcp_guard_proxy.BLOCK_REASON)
+    assert record["engine"] == "strata-mcp@test" and record["patch"] is None
     assert record["run_started_at"] and record["latest_at_start"] == "b101"
     assert record["tool_calls"] == {} and record["fetched_urls"] == []
     assert not record["requeued"] and not queue.jobs()
+
+
+def test_strata_mcp_owner_return_preserves_the_proxy_block(queue):
+    from scripts import mcp_guard_proxy
+
+    queue.add(next(item for item in BUNDLED_JOBS if item["id"] == "research-arxiv-roformer-mcp"))
+    current = subject.InputReading(1, 305)
+
+    def model(work, checkpoint):
+        nonlocal current
+        (work / mcp_guard_proxy.BLOCK_FILE).touch()
+        current = subject.InputReading(2, 0)
+        checkpoint()
+
+    run = runner(queue, events=[], read_input=lambda: current, model=model,
+                 check=lambda *_: pytest.fail("an interrupted blocked trial reached its judge"))
+    assert run.run_job(queue.jobs()[0]) == "FAIL"
+    record, = queue.records()
+    assert record["reason"] == mcp_guard_proxy.BLOCK_REASON and not record["requeued"]
+    assert not queue.jobs() and not list(queue.patches.glob("*.patch"))
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+def test_strata_mcp_redacts_final_answer_before_generating_patch(queue, monkeypatch, worker_model, escaped):
+    from scripts import idle_local_ai_checks as judge
+
+    username = "PrivateOperator"
+    monkeypatch.setenv("USERNAME", username)
+    url = "https://arxiv.org/abs/2309.02612"
+    trace = [
+        {"event": "call", "id": "1", "name": "free__web_fetch", "arguments": {"url": url}},
+        {"event": "result", "id": "1", "ok": True, "text": f"URL: {url}\nStatus: 200\n\npage"},
+    ]
+    spelling = r"\u0050rivateOperator" if escaped else username
+
+    @contextmanager
+    def session(job, *, mcp_work):
+        def complete(*args, **kwargs):
+            text = json.dumps({"answer": "2309.02612", "sources": [url], username: f"Workspace {mcp_work}"})
+            return SimpleNamespace(text=text.replace(username, spelling),
+                                   raw={"choices": [{"message": {"strata_mcp": trace}}]}, usage={})
+
+        yield "strata-mcp@test", job["model"], "unused", complete, {}
+
+    def check(work, job, checkpoint, result):
+        output, = job["outputs"]
+        assert subject.json_read(work / "copy" / output)["[redacted]"] == "Workspace [redacted]"
+        assert spelling not in (work / "candidate.patch").read_text(encoding="utf-8")
+        with monkeypatch.context() as inside:
+            inside.chdir(work / "copy")
+            result.exit_code = judge.research_check("arxiv-roformer", output)
+        result.stdout = f"Checked by {username}"
+
+    monkeypatch.setattr(subject, "model_session", session)
+    queue.add(next(item for item in BUNDLED_JOBS if item["id"] == "research-arxiv-roformer-mcp"))
+    assert runner(queue, events=[], model=worker_model, check=check).run_job(queue.jobs()[0]) == "PASS"
+    record, = queue.records()
+    saved, = queue.patches.glob("*.patch")
+    assert username not in json.dumps(record) and spelling not in record["raw_output"]
+    assert saved.read_bytes() == record["patch"].encode()
+    assert b"[redacted]" in saved.read_bytes() and username.encode() not in saved.read_bytes()
 
 
 def test_released_span_evaluation_records_length_stop_before_judging(queue, monkeypatch, worker_model):

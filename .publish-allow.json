@@ -461,6 +461,7 @@
     "scripts/local_ai_queue.py",
     "scripts/local_ai_replay_r2.py",
     "scripts/local_ai_storage.py",
+    "scripts/mcp_guard_proxy.py",
     "scripts/name_bgm_assets.py",
     "scripts/prepare_analysis_resample.py",
     "scripts/prepare_japanese_vad_controls.ps1",

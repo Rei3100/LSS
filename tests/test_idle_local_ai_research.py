@@ -1,11 +1,13 @@
 from io import BytesIO
 import json
 import socket
+import subprocess
+import sys
 from urllib.error import HTTPError, URLError
 
 import pytest
 
-from scripts import idle_local_ai_checks as judge, strata_mcp_research as mcp
+from scripts import dsh_local, idle_local_ai_checks as judge, mcp_guard_proxy, strata_mcp_research as mcp
 
 
 GITHUB = 'https://github.com/ggml-org/llama.cpp/releases/tag/b101'
@@ -34,11 +36,12 @@ def test_strata_config_uses_standalone_stdio_server(tmp_path, monkeypatch, confi
     entry.parent.mkdir(parents=True)
     entry.touch()
 
-    config = mcp.research_config({}, 12345, "trial.log")
+    config = mcp.research_config({}, 12345, tmp_path)
+    guard = tmp_path / "mcp-guard.json"
     assert config["mcp_servers"] == {
-        "free": {"command": "node.exe", "args": [str(entry.resolve())],
-                 "env": {"MCP_SEARCH_ENGINE": "auto", "MCP_BROWSER_FETCH": "false"}},
+        "free": {"command": sys.executable, "args": ["-I", "-B", mcp_guard_proxy.__file__, str(guard)]},
     }
+    assert json.loads(guard.read_text(encoding="utf-8"))["command"] == ["node.exe", str(entry.resolve())]
 
 
 def test_strata_config_reports_missing_package(tmp_path, monkeypatch):
@@ -46,14 +49,65 @@ def test_strata_config_reports_missing_package(tmp_path, monkeypatch):
     package = tmp_path / "missing package"
     monkeypatch.setenv("DEVENV_FREE_SEARCH_MCP", str(package))
     with pytest.raises(mcp.StartupError, match="dsh-free-search MCP entry point is missing") as error:
-        mcp.research_config({}, 12345, "trial.log")
+        mcp.research_config({}, 12345, tmp_path)
     assert str(package.resolve() / "bin" / "mcp.js") in str(error.value)
 
 
-def test_strata_config_reports_missing_node(monkeypatch):
+def test_strata_config_reports_missing_node(monkeypatch, tmp_path):
     monkeypatch.setattr(mcp.shutil, "which", lambda name: None)
     with pytest.raises(mcp.StartupError, match="'node' was not found on PATH"):
-        mcp.research_config({}, 12345, "trial.log")
+        mcp.research_config({}, 12345, tmp_path)
+
+
+def test_guard_proxy_forwards_public_calls_with_only_allowed_node_environment(tmp_path, monkeypatch):
+    username = "PrivateOperator"
+    monkeypatch.setenv("USERNAME", username)
+    for name in ("MCP_DEEPSEEK_FETCH_URL", "MCP_BROWSER_FETCH", "DEEPSEEK_TEST", "FAKE_API_KEY", "FAKE_TOKEN",
+                 "FETCH_URL", "NODE_OPTIONS"):
+        monkeypatch.setenv(name, "test-placeholder")
+    fake_node = tmp_path / "fake_node.py"
+    fake_node.write_text(
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    settings = {key: os.environ.get(key) for key in ('MCP_SEARCH_ENGINE', 'MCP_BROWSER_FETCH')}\n"
+        "    answer = {'method': msg['method'], 'arguments': msg.get('params'),"
+        " 'env_names': list(os.environ), 'settings': settings}\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': answer}), flush=True)\n",
+        encoding="utf-8",
+    )
+    pattern = dsh_local.local_path_pattern(tmp_path)
+    guard = tmp_path / "mcp-guard.json"
+    guard.write_text(json.dumps({
+        "command": [sys.executable, "-I", "-B", str(fake_node)],
+        "path_pattern": pattern.pattern, "path_flags": pattern.flags,
+    }), encoding="utf-8")
+
+    requests = [
+        {"id": 1, "method": "initialize"},
+        {"id": 2, "method": "tools/list"},
+        {"id": 3, "method": "tools/call", "params": {"name": "web_fetch", "arguments": {"url": ARXIV}}},
+        {"id": 4, "method": "tools/call", "params": {"name": "web_search", "arguments": {"queries": [username]}}},
+        {"id": 5, "method": "tools/call", "params": {"name": "web_fetch", "arguments": {str(tmp_path): "public"}}},
+    ]
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", mcp_guard_proxy.__file__, str(guard)],
+        input=b"".join(json.dumps(dict(request, jsonrpc="2.0")).encode() + b"\n" for request in requests),
+        capture_output=True, check=True, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    assert len(replies) == 5
+    by_id = {reply["id"]: reply["result"] for reply in replies}
+    assert by_id[1]["method"] == "initialize" and by_id[2]["method"] == "tools/list"
+    assert by_id[3]["arguments"] == requests[2]["params"]
+    env_names = set(by_id[3]["env_names"])
+    assert "MCP_DEEPSEEK_FETCH_URL" not in env_names
+    assert by_id[3]["settings"] == {"MCP_SEARCH_ENGINE": "auto", "MCP_BROWSER_FETCH": "false"}
+    assert env_names - by_id[3]["settings"].keys() <= mcp_guard_proxy.NODE_ENV_NAMES
+    assert all(by_id[call]["isError"] is True for call in (4, 5))
+    assert mcp.blocked_reason(tmp_path) == mcp_guard_proxy.BLOCK_REASON
+    assert (tmp_path / mcp_guard_proxy.BLOCK_FILE).read_bytes() == b""
+    assert username.encode() not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(("tool", "searched"), [
@@ -101,7 +155,24 @@ def test_strata_research_accepts_a_page_the_model_read():
     ])
     answer = {"answer": "2309.02612", "sources": [ARXIV]}
     assert trace["fetched_urls"] == [ARXIV]
-    assert judge.research_verdict("arxiv-roformer", answer, trace["fetched_urls"])[0] == 0
+    assert judge.research_verdict("arxiv-roformer", answer, trace["fetched_urls"], exact_urls=True)[0] == 0
+
+
+@pytest.mark.parametrize(("source", "receipt_fields"), [
+    (ARXIV.replace("arxiv.org", "arxiv.org:0"), {"engine": "strata-mcp@0.1.73"}),
+    (ARXIV.replace("arxiv.org", "arxiv.org:443"), {"engine": "strata-mcp@0.1.73"}),
+    (ARXIV + "#page", {"engine": "strata-mcp@0.1.73"}),
+    (ARXIV.replace("/abs/", "/%61bs/"), {"engine": "strata-mcp@0.1.73"}),
+    (ARXIV + "#page", {"engine": "[redacted]-mcp@0.1.73", "exact_source_urls": True}),
+])
+def test_strata_judge_requires_exact_fetched_url(tmp_path, monkeypatch, source, receipt_fields):
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "trial.json").write_text(json.dumps({"answer": "2309.02612", "sources": [source]}), encoding="utf-8")
+    (tmp_path / "receipt.json").write_text(json.dumps(dict(receipt_fields, fetched_urls=[ARXIV])),
+                                         encoding="utf-8")
+    monkeypatch.chdir(copy)
+    assert judge.research_check("arxiv-roformer", "trial.json") == 1
 
 
 @pytest.fixture
@@ -331,6 +402,14 @@ def test_self_setup_check_accepts_three_fetched_urls(tmp_path, monkeypatch, caps
     assert judge.research_check('self-setup', 'trial.json') == 0
     assert 'Claude will review' in capsys.readouterr().out
     assert not api[1]
+
+
+def test_strata_self_setup_requires_exact_sources_for_each_item(self_setup_answer):
+    self_setup_answer["performance_tips"][0]["sources"] = [NPM + "#details"]
+    args = ("self-setup", self_setup_answer, [NPM, GITHUB, PYPI])
+    assert judge.research_verdict(*args, exact_urls=True)[0] == 1
+    self_setup_answer["performance_tips"][0]["sources"] = [NPM]
+    assert judge.research_verdict(*args, exact_urls=True)[0] == 0
 
 
 def test_self_setup_rejects_three_copies_of_one_option_and_two_copies_of_one_tip(self_setup_answer):

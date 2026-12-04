@@ -619,6 +619,7 @@ class Runner:
         receipt = {}
         candidate = None
         reason = None
+        blocked = None
         unknown = False
         try:
             with self.lease.acquire(0, on_wait=no_wait, checkpoint=checkpoint):
@@ -629,6 +630,8 @@ class Runner:
                     code = self.run_model(work, checkpoint, job["trial"])
                 finally:
                     if code != DEFERRED:
+                        if job["engine"] == "strata-mcp":
+                            blocked = strata_mcp_research.blocked_reason(work)
                         try:
                             metadata = work / "receipt.json"
                             if metadata.is_file():
@@ -642,8 +645,8 @@ class Runner:
                                 raise
             if code == DEFERRED:
                 return "deferred"
-            if code != 0:
-                reason = receipt.get("reason") or f"model error (worker exit code {code})"
+            if blocked or code != 0:
+                reason = blocked or receipt.get("reason") or f"model error (worker exit code {code})"
             elif not candidate:
                 reason = receipt.get("reason") or "no patch produced"
             else:
@@ -678,9 +681,8 @@ class Runner:
         if job["kind"] == "research":
             from scripts import dsh_local
 
-            if receipt.get("reason") in (dsh_local.SEARCH_PATH_LEAK, dsh_local.FETCH_PATH_LEAK):
-                reason = receipt["reason"]
-                requeued = False
+            if blocked or receipt.get("reason") in (dsh_local.SEARCH_PATH_LEAK, dsh_local.FETCH_PATH_LEAK):
+                reason, requeued, unknown = blocked or receipt["reason"], False, False
             elif requeued:
                 # An interrupted research run may already have sent queries; it is not run again automatically.
                 reason, requeued, unknown = "owner returned during research", False, False
@@ -710,6 +712,12 @@ class Runner:
             if job["engine"] == "dsh":
                 paths = json_read(work / "research-workspace.json")
                 record = dsh_local.redact_research(record, dsh_local.local_path_pattern(paths["workspace"], ROOT))
+            else:
+                # The worker already sanitized the answer and its patch. The
+                # judge runs separately and can add text of its own.
+                local_paths = dsh_local.local_path_pattern(work, ROOT)
+                record["reason"] = dsh_local.redact_research(record["reason"], local_paths)
+                record["judge"] = dsh_local.redact_research(record["judge"], local_paths)
         self.queue.save_record(record)
         return self._finish_record(record)
 
@@ -943,6 +951,7 @@ def model_worker(work):
         mcp = job["engine"] == "strata-mcp"
         messages = copy_inputs(job, work, ROOT)
         if mcp:
+            receipt["exact_source_urls"] = True
             bundle = job["input"]
             answer_format = bundle.get("answer_format", "Include an answer string and a sources list of URL strings.")
             messages = [{"role": "user", "content": (
@@ -971,16 +980,23 @@ def model_worker(work):
             reply = complete(url, messages, schema, max_tokens=job.get("max_tokens", 2048 if mcp else 4096),
                              extra=options)
             choice = ((reply.raw or {}).get("choices") or [{}])[0]
+            answer = reply.text
+            raw = answer.encode("utf-8", errors="replace")
+            output_too_large = len(raw) > RAW_OUTPUT_LIMIT
             if mcp:
                 from scripts import dsh_local
 
                 local_paths = dsh_local.local_path_pattern(work, ROOT)
                 receipt.update(strata_mcp_research.research_trace(choice["message"].get("strata_mcp"), local_paths))
-            raw = reply.text.encode("utf-8", errors="replace")
+                if blocked := strata_mcp_research.blocked_reason(work):
+                    receipt["reason"] = blocked
+                answer = strata_mcp_research.redact_reply(answer, local_paths)
+                raw = answer.encode("utf-8", errors="replace")
+                output_too_large |= len(raw) > RAW_OUTPUT_LIMIT
             usage = reply.usage or {}
             receipt.update(
                 raw_output=raw[:RAW_OUTPUT_LIMIT].decode("utf-8", errors="ignore"),
-                raw_output_truncated=len(raw) > RAW_OUTPUT_LIMIT,
+                raw_output_truncated=output_too_large,
                 tokens=usage.get("total_tokens") or ((usage.get("prompt_tokens") or 0)
                                                      + (usage.get("completion_tokens") or 0)),
             )
@@ -990,14 +1006,14 @@ def model_worker(work):
             json_write(metadata, receipt)
             finish = choice.get("finish_reason")
             if mcp and receipt.get("reason"):
-                pass  # A query that already carried a local path or user name fails without judging.
+                return 2
             elif finish not in (None, "stop"):
                 receipt["reason"] = f"model stopped before completing its output ({ascii(finish)[:80]})"
-            elif mcp and len(raw) > RAW_OUTPUT_LIMIT:
+            elif mcp and output_too_large:
                 receipt["reason"] = "Strata MCP answer exceeds the trial output limit"
             else:
                 try:
-                    candidate = json.dumps({"files": {job["outputs"][0]: reply.text}}) if mcp else reply.text
+                    candidate = json.dumps({"files": {job["outputs"][0]: answer}}) if mcp else answer
                     write_candidate(work, job["outputs"], candidate)
                 except (ValueError, KeyError, TypeError) as exc:
                     receipt["reason"] = f"invalid model output ({type(exc).__name__})"
@@ -1017,7 +1033,9 @@ def model_worker(work):
             local_paths = dsh_local.local_path_pattern(paths["workspace"], ROOT)
             if isinstance(exc, subprocess.TimeoutExpired) and exc.stdout:
                 receipt.update(dsh_local.research_trace(exc.stdout, local_paths))
-        if (isinstance(cause, (TimeoutError, subprocess.TimeoutExpired))
+        if isinstance(exc, strata_mcp_research.StartupError):
+            receipt["reason"] = str(exc)
+        elif (isinstance(cause, (TimeoutError, subprocess.TimeoutExpired))
                 or (isinstance(cause, URLError) and isinstance(cause.reason, TimeoutError))):
             receipt.setdefault("reason", "model timeout")
         elif isinstance(cause, HTTPError):
@@ -1032,8 +1050,6 @@ def model_worker(work):
             summary = " ".join(body[:HTTP_ERROR_SUMMARY_LIMIT].splitlines()).strip()
             if summary:
                 receipt["reason"] += f": {summary}"
-        elif isinstance(exc, strata_mcp_research.StartupError):
-            receipt["reason"] = str(exc)
         else:
             receipt.setdefault("reason", f"model error ({type(exc).__name__})")
         if job["engine"] == "dsh":
@@ -1042,6 +1058,7 @@ def model_worker(work):
             # Strata returns its tool trace only with the full reply, so a timeout keeps no tool calls.
             from scripts import dsh_local
 
+            receipt["reason"] = strata_mcp_research.blocked_reason(work) or receipt["reason"]
             receipt = dsh_local.redact_research(receipt, dsh_local.local_path_pattern(work, ROOT))
         json_write(metadata, receipt)
         return 2

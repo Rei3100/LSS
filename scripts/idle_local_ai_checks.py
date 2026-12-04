@@ -159,7 +159,8 @@ def url_key(value):
         return re.sub(r"%[0-9A-Fa-f]{2}", replace, text)
 
     default_port = 443 if parts.scheme == "https" else 80
-    return parts.scheme, parts.hostname, port or default_port, normalize(parts.path or "/"), normalize(parts.query)
+    return (parts.scheme, parts.hostname, default_port if port is None else port,
+            normalize(parts.path or "/"), normalize(parts.query))
 
 
 def latest_version(kind):
@@ -236,7 +237,13 @@ def japanese_summary(answer, sources, tags):
     return False
 
 
-def self_setup_verdict(data, fetched):
+def verified_source_keys(citations, fetched, exact_urls):
+    if exact_urls:
+        return {url_key(value) for value in citations if value in fetched} - {None}
+    return {url_key(value) for value in citations} & fetched
+
+
+def self_setup_verdict(data, fetched, *, exact_urls=False):
     if not isinstance(data, dict) or not {"options", "recommendation", "performance_tips", "unknowns"} <= data.keys():
         return 1, "Expected options, recommendation, performance_tips and unknowns"
 
@@ -269,7 +276,7 @@ def self_setup_verdict(data, fetched):
             sources = item["sources"]
             if not isinstance(sources, list) or not sources or not all(nonempty_text(value) for value in sources):
                 return 1, f"{group} item {index} sources must be a nonempty list of URL strings"
-            verified = {url_key(value) for value in sources} & fetched
+            verified = verified_source_keys(sources, fetched, exact_urls)
             if not verified:
                 return 1, f"{group} item {index} must cite a URL recorded by a research tool in this run"
             cited.update(verified)
@@ -289,17 +296,18 @@ def self_setup_verdict(data, fetched):
     return 0, "Claude will review the research content after this automated check."
 
 
-def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
-    fetched = {url_key(value) for value in fetched_urls} - {None}
+def research_verdict(kind, data, fetched_urls, *, latest_at_start=None, exact_urls=False):
+    fetched = ({value for value in fetched_urls if isinstance(value, str)} if exact_urls
+               else {url_key(value) for value in fetched_urls} - {None})
     if kind == "self-setup":
-        return self_setup_verdict(data, fetched)
+        return self_setup_verdict(data, fetched, exact_urls=exact_urls)
 
     if not isinstance(data, dict) or not isinstance(data.get("answer"), str) or not data["answer"].strip():
         return 1, "Answer must be a nonempty string"
     citations = data.get("sources")
     if not isinstance(citations, list) or not all(isinstance(value, str) for value in citations):
         return 1, "Sources must be a list of URL strings"
-    sources = {url_key(value) for value in citations} & fetched
+    sources = verified_source_keys(citations, fetched, exact_urls)
     if not sources:
         return 1, "No cited URL was recorded by a successful research tool in this run"
 
@@ -363,7 +371,11 @@ def research_check(kind, output):
     if kind == "npm-dsh" and "latest_at_start" not in receipt:
         latest_at_start = receipt.get("npm_latest_at_start")
     source_urls = receipt.get("fetched_urls", [])
-    code, reason = research_verdict(kind, data, source_urls, latest_at_start=latest_at_start)
+    engine = receipt.get("engine")
+    exact_urls = receipt.get("exact_source_urls") is True or (
+        isinstance(engine, str) and engine.split("@", 1)[0] == "strata-mcp"
+    )
+    code, reason = research_verdict(kind, data, source_urls, latest_at_start=latest_at_start, exact_urls=exact_urls)
     if reason:
         print(reason, file=sys.stderr if code else sys.stdout)
     return code
