@@ -70,6 +70,15 @@ def test_strata_research_never_takes_sources_from_result_text(text):
     assert judge.research_verdict("arxiv-roformer", answer, trace["fetched_urls"])[0] == 1
 
 
+def test_strata_research_needs_the_whole_url_in_the_returned_text():
+    longer = PYPI.rstrip("/") + "-extra/"
+    trace = mcp.research_trace([
+        {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [PYPI.rstrip("/"), longer]}},
+        {"event": "result", "id": "read", "ok": True, "text": f"URL: {longer}\npage"},
+    ])
+    assert trace["fetched_urls"] == [longer]
+
+
 def test_strata_research_accepts_a_page_the_model_read():
     trace = mcp.research_trace([
         {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [ARXIV]}},

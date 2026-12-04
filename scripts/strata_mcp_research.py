@@ -127,7 +127,8 @@ def research_trace(events, local_paths=None):
                     # The call succeeds as a whole even when some requested pages return nothing,
                     # so a requested URL counts only when the returned text names it.
                     text = item.get("text") if isinstance(item.get("text"), str) else ""
-                    urls.update(dict.fromkeys(url for url in argument_urls(arguments) if url in text))
+                    named = {match[0] for match in URL_PATTERN.finditer(text)}
+                    urls.update(dict.fromkeys(url for url in argument_urls(arguments) if url in named))
                 search_completed |= name in SEARCH_TOOLS
     trace = {"tool_calls": dict(counts), "fetched_urls": list(urls), "search_completed": search_completed}
     if reason:
