@@ -368,3 +368,10 @@ def test_version_citation_keeps_encoded_slash_inside_a_segment():
     code, _ = judge.research_verdict('llama-release', {'answer': 'b101', 'sources': [other]}, [other],
                                      latest_at_start='b101')
     assert code == 1
+
+
+def test_research_serves_llama_models_with_a_32k_context():
+    from types import SimpleNamespace
+    from scripts import idle_local_ai
+    assert idle_local_ai.research_context(SimpleNamespace(ctx=8192)) == 32768
+    assert idle_local_ai.research_context(SimpleNamespace(ctx=65536)) == 65536

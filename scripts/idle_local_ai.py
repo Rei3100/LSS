@@ -806,6 +806,14 @@ def write_candidate(work, paths, reply):
         (work / "candidate.patch").write_bytes(result.stdout)
 
 
+# A research run carries the Harness prompt, tool schemas and fetched pages; 8k or 16k stops it early.
+RESEARCH_CONTEXT = 32768
+
+
+def research_context(model):
+    return max(model.ctx or 0, RESEARCH_CONTEXT)
+
+
 @contextmanager
 def model_session(job):
     if job["engine"] == "strata":
@@ -844,7 +852,8 @@ def model_session(job):
         model = local_llm.get_model(job["model"])
         if model.kind != "chat":
             raise ValueError("The selected local model does not support chat")
-        with local_llm.serving(model.name, purpose="idle local AI", supervised_gpu=True) as url:
+        ctx = research_context(model) if job.get("kind") == "research" else None
+        with local_llm.serving(model.name, ctx=ctx, purpose="idle local AI", supervised_gpu=True) as url:
             yield (f"llama.cpp@{local_llm.BUILD}", f"{model.name}@{model.sha256}", url,
                    local_llm.complete, model.request)
 
@@ -879,7 +888,7 @@ def research_worker(work, job, receipt, metadata):
         llama = backend == "llama.cpp"
         done, _ = dsh_local.headless(
             workspace, task, llama_url=url if llama else None,
-            context=local_llm.get_model(job["model"]).ctx if llama else None,
+            context=research_context(local_llm.get_model(job["model"])) if llama else None,
             chat_template_kwargs=extra.get("chat_template_kwargs") if llama else None,
             max_tokens=job.get("max_tokens", 2048), research_home=Path(paths["home"]),
         )

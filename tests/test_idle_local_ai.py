@@ -593,7 +593,7 @@ def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, w
         assert trial['input'].get('answer_format', 'answer string') in task
         assert options['research_home'].parent == runtime and not list(options['research_home'].iterdir())
         assert options['llama_url'] == (url if backend == 'llama.cpp' else None)
-        assert options['context'] == (16384 if backend == 'llama.cpp' else None)
+        assert options['context'] == (32768 if backend == 'llama.cpp' else None)  # research raises 16k to 32k
         private.extend((str(workspace), profile.as_posix(), 'PrivateOperator'))
         if privacy != 'no_answer':
             output_answer = dict(answer, details=private) if privacy == 'answer' else answer
