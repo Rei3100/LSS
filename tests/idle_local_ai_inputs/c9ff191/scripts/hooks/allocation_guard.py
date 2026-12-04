@@ -1,0 +1,207 @@
+"""Keep the Claude allocation on pace during a long run; standard library only.
+
+    allocation_guard.py statusline   # statusLine command: records rate_limits, prints a short line
+    allocation_guard.py stop         # Stop hook: blocks one stop when work should continue
+
+The owner's allocation (design 01, decision 2.1) is to use about 99% of each Claude 5-hour window without
+reaching the limit, and never to run one job and wait. A turn that ends while the window is behind that pace,
+or while nothing runs in the background, leaves the window unused until someone restarts the work. This hook
+turns that rule into a check the harness runs at every stop instead of a memory the agent may lose.
+
+Usage comes from the statusLine JSON (``rate_limits.five_hour`` and ``seven_day``: ``used_percentage`` 0-100,
+``resets_at`` Unix seconds), which Claude Code sends only to the statusLine command. The statusline mode writes
+it to ``claude-usage.json`` in the development state directory; the stop mode and ``whatsnext.py`` read it.
+
+The stop mode acts only while ``long-run.json`` in the same directory names a future ``until`` (UTC ISO 8601).
+It blocks at most once per stop: when Claude Code is already continuing because of this hook
+(``stop_hook_active``), the next stop is allowed, so a turn that really must end (the owner asked only a
+question, or every useful action is blocked) ends with one more stop. Any error allows the stop.
+"""
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+
+TARGET = 99.0          # percent of a window the owner wants used by its reset
+SLACK = 10.0           # percentage points behind the straight line before the hook pushes
+WINDOWS = {'five_hour': timedelta(hours=5), 'seven_day': timedelta(days=7)}
+FRESH = timedelta(minutes=15)
+JST = timezone(timedelta(hours=9))
+USAGE_FILE = 'claude-usage.json'
+LONG_RUN_FILE = 'long-run.json'
+STOP_EVENT_FILE = 'claude-stop-event.json'
+
+
+def state_dir():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from dev_state import dev_state_root
+    return dev_state_root()
+
+
+def window_pace(window, used, resets_at, now):
+    """Expected use on a straight line to TARGET at the reset, and whether `used` is behind it by more than SLACK."""
+    length = WINDOWS[window]
+    left = max(timedelta(0), datetime.fromtimestamp(resets_at, timezone.utc) - now)
+    elapsed = min(1.0, max(0.0, 1 - left / length))
+    line = TARGET * elapsed
+    # Pushing needs a clear lag (SLACK); holding back needs only being past the line (compared unrounded).
+    return {'window': window, 'used': used, 'expected': round(line, 1), 'behind': used < line - SLACK,
+            'ahead': used > line, 'resets_jst': datetime.fromtimestamp(resets_at, JST).strftime('%m-%d %H:%M'),
+            'minutes_left': int(left.total_seconds() // 60)}
+
+
+def pace(usage, now):
+    """Per-window pace from a recorded usage document, or None when it is missing or stale.
+
+    More Claude work is wanted when the 5-hour window is behind and the weekly window is not ahead; a window
+    whose reset has passed is skipped (Claude Code drops it, and the next one starts empty)."""
+    if not isinstance(usage, dict):
+        return None
+    try:
+        recorded = datetime.fromisoformat(usage['recorded_at'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if recorded.tzinfo is None or now - recorded > FRESH:
+        return None
+    rows = {}
+    for window in WINDOWS:
+        item = (usage.get('rate_limits') or {}).get(window)
+        if not isinstance(item, dict):
+            continue
+        used, resets = item.get('used_percentage'), item.get('resets_at')
+        if type(used) not in (int, float) or type(resets) not in (int, float) or resets <= now.timestamp():
+            continue
+        rows[window] = window_pace(window, float(used), resets, now)
+    if not rows:
+        return None
+    short = rows.get('five_hour')
+    weekly = rows.get('seven_day')
+    near_limit = any(r['used'] >= TARGET - 2 for r in rows.values())
+    wanted = bool(short and short['behind'] and not (weekly and weekly['ahead'])) and not near_limit
+    return {'windows': rows, 'more_wanted': wanted, 'near_limit': near_limit}
+
+
+def recorded_near_limit(usage, now):
+    """True when any recorded window that has not reset yet is within 2 points of the target, however old the
+    record is: usage only grows until the reset, so a stale near-limit reading still holds."""
+    limits = usage.get('rate_limits') if isinstance(usage, dict) else None
+    for item in (limits or {}).values():
+        if not isinstance(item, dict):
+            continue
+        used, resets = item.get('used_percentage'), item.get('resets_at')
+        if type(used) in (int, float) and type(resets) in (int, float) and resets > now.timestamp()                 and used >= TARGET - 2:
+            return True
+    return False
+
+
+def long_run_active(state, now):
+    try:
+        data = json.loads((Path(state) / LONG_RUN_FILE).read_text(encoding='utf-8-sig'))
+        until = datetime.fromisoformat(data['until'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    return until.tzinfo is not None and now < until
+
+
+def describe(rows):
+    return ', '.join(f"{r['window']} {r['used']:.0f}% used (straight line {r['expected']:.0f}%, resets {r['resets_jst']} JST)"
+                     for r in rows.values())
+
+
+def stop_decision(event, state, now):
+    """The reason to block this stop, or None to allow it."""
+    if event.get('stop_hook_active') or not long_run_active(state, now):
+        return None
+    try:
+        usage = json.loads((Path(state) / USAGE_FILE).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        usage = None   # the statusLine has not reported: decide by background work alone
+    except (OSError, ValueError):
+        return None    # an unreadable record is an error, and errors allow the stop
+    if recorded_near_limit(usage, now):
+        return None
+    found = pace(usage, now)
+    if found and found['near_limit']:
+        return None   # within 2 points of the target: never push Claude toward its limit, even when idle
+    running = event.get('background_tasks')
+    idle = isinstance(running, list) and not running
+    if found and found['more_wanted']:
+        return ('Long run: Claude is behind the allocation pace (' + describe(found['windows']) + '). '
+                'Do not end the turn waiting on one job: start the next independent unit by dev-loop '
+                '(whatsnext.py, PROGRESS.md next steps), in parallel with what is running. '
+                'If the owner only asked a question or every useful action is blocked, stop again.')
+    if idle:
+        detail = f" ({describe(found['windows'])})" if found else ''
+        return ('Long run: nothing is running in the background and the turn is ending' + detail + ', so no '
+                'notification will resume the work. Start the next unit by dev-loop (whatsnext.py, PROGRESS.md '
+                'next steps). If the owner only asked a question or every useful action is blocked, stop again.')
+    return None
+
+
+def record_usage(event, state, now):
+    limits = event.get('rate_limits')
+    if not isinstance(limits, dict):
+        return None
+    kept = {}
+    for window in WINDOWS:   # only the percentage and reset time, never other fields the harness may add
+        item = limits.get(window)
+        if isinstance(item, dict):
+            used, resets = item.get('used_percentage'), item.get('resets_at')
+            if type(used) in (int, float) and 0 <= used <= 100 and type(resets) in (int, float):
+                kept[window] = {'used_percentage': used, 'resets_at': resets}
+    doc = {'recorded_at': now.isoformat(), 'rate_limits': kept}
+    path = Path(state) / USAGE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + f'.{os.getpid()}.tmp')
+    temp.write_text(json.dumps(doc), encoding='utf-8')
+    os.replace(temp, path)
+    return doc
+
+
+def record_stop_event(event, state, now):
+    """Keep the field names (never the values) of the last Stop input, so the idle rule's reliance on
+    ``background_tasks`` can be checked against what the harness really sends."""
+    tasks = event.get('background_tasks')
+    doc = {'recorded_at': now.isoformat(), 'keys': sorted(event),
+           'background_tasks': len(tasks) if isinstance(tasks, list) else None}
+    path = Path(state) / STOP_EVENT_FILE
+    temp = path.with_name(path.name + f'.{os.getpid()}.tmp')
+    temp.write_text(json.dumps(doc), encoding='utf-8')
+    os.replace(temp, path)
+
+
+def status_line(doc, now):
+    found = pace(doc, now) if doc else None
+    if not found:
+        return 'usage: not reported yet'
+    return ' | '.join(f"{'5h' if r['window'] == 'five_hour' else '7d'} {r['used']:.0f}%/{r['expected']:.0f}% "
+                      f"->{r['resets_jst'][-5:]}" for r in found['windows'].values())
+
+
+def main(argv=None, now=None):
+    mode = (argv or sys.argv[1:] or [''])[0]
+    now = now or datetime.now(timezone.utc)
+    try:
+        event = json.loads(sys.stdin.buffer.read(1024 * 1024) or b'{}')
+        state = state_dir()
+        if mode == 'statusline':
+            print(status_line(record_usage(event, state, now), now))
+            return 0
+        if mode == 'stop':
+            record_stop_event(event, state, now)
+            reason = stop_decision(event, state, now)
+            if reason:
+                print(json.dumps({'decision': 'block', 'reason': reason}))
+            return 0
+    except Exception:  # A broken guard must never trap the session.
+        if mode == 'statusline':
+            print('usage: unavailable')
+        return 0
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

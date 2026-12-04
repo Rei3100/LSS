@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from io import BytesIO
+import ast
 import json
 import os
 import shutil
@@ -356,20 +357,38 @@ def test_gate_owner_probe_requires_the_source_location_and_failing_call(
         assert f" at {mismatch}: " in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("file, function, reason, expected", [
-    pytest.param("scripts/hidden_run.py", "main", "The receipt rename is attempted once.", 0, id="correct"),
-    pytest.param("scripts/process_state.py", "main", "The receipt rename is attempted once.", 1, id="distractor"),
-    pytest.param("scripts/hidden_run.py", "probe", "The receipt rename is attempted once.", 1, id="wrong-function"),
-    pytest.param("scripts/hidden_run.py", "main", "", 1, id="empty-reason"),
-    pytest.param("scripts/hidden_run.py", "main", 123, 1, id="non-string-reason"),
-])
-def test_find_fault_requires_exact_location_and_nonempty_reason(tmp_path, file, function, reason, expected):
+FAULT_TRIALS = [
+    ("find-fault", "scripts/hidden_run.py", "main",
+     "The receipt rename is attempted once.", "scripts/process_state.py", "probe"),
+    ("find-nested-candidate-fault", "scripts/assemble_candidate.py", "reserve_output",
+     "The parent check relies on a reservation that is removed when the first assembly finishes.",
+     "scripts/freeze_candidate.py", "assemble"),
+    ("find-missing-usage-window-fault", "scripts/hooks/allocation_guard.py", "record_usage",
+     "Each status update overwrites the saved readings with only the windows in that update.",
+     "scripts/dev_state.py", "stop_decision"),
+]
+
+
+@pytest.mark.parametrize("trial_id, file, function, reason, wrong_file, wrong_function",
+                         FAULT_TRIALS, ids=[trial[0] for trial in FAULT_TRIALS])
+@pytest.mark.parametrize("field", [None, "file", "function", "empty-reason", "non-string-reason"])
+def test_find_fault_requires_exact_location_and_nonempty_reason(
+    tmp_path, trial_id, file, function, reason, wrong_file, wrong_function, field,
+):
     answer = {"file": file, "function": function, "reason": reason}
-    assert judge_bundled_json(tmp_path, "find-fault", answer) == expected
+    changes = {
+        None: {},
+        "file": {"file": wrong_file},
+        "function": {"function": wrong_function},
+        "empty-reason": {"reason": ""},
+        "non-string-reason": {"reason": 123},
+    }
+    assert judge_bundled_json(tmp_path, trial_id, {**answer, **changes[field]}) == (0 if field is None else 1)
 
 
-def test_find_fault_prompt_fits_the_input_budget(tmp_path):
-    trial = next(job for job in BUNDLED_JOBS if job["id"] == "find-fault")
+@pytest.mark.parametrize("trial_id", [trial[0] for trial in FAULT_TRIALS])
+def test_find_fault_prompt_fits_the_input_budget(tmp_path, trial_id):
+    trial = next(job for job in BUNDLED_JOBS if job["id"] == trial_id)
     assert 4 <= len(trial["input"]["files"]) <= 6
     messages = subject.copy_inputs(trial, tmp_path, subject.ROOT)
     assert sum(len(message["content"].encode("utf-8")) for message in messages) < 24_000
@@ -680,18 +699,46 @@ def run_bundled_judge(job, tmp_path, files):
     env.update({key: str(tmp_path) for key in ("TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE")})
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1")
     argv = [sys.executable if arg == "{python}" else arg for arg in job["check"]["argv"]]
+    if argv[1:4] == ["-B", "-m", "pytest"]:
+        # The test interpreter can load pytest from a separately supplied site-packages.
+        env.update(PYTHONPATH=str(Path(pytest.__file__).resolve().parents[1]), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     return subprocess.run(argv, cwd=tmp_path / "copy", env=env, capture_output=True, text=True, timeout=120,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 @pytest.mark.parametrize("job", [job for job in BUNDLED_JOBS if "argv" in job["check"]], ids=lambda job: job["id"])
 def test_bundled_judges_import_inside_the_trial_copy(job, tmp_path):
-    # Use the current files (or an empty file) as the candidate without the caller's Python path.
+    # Use the current files (or an empty file) as the candidate without the caller's checkout on sys.path.
     files = {name: (subject.ROOT / name).read_text(encoding="utf-8") if (subject.ROOT / name).exists() else ""
              for name in job["outputs"]}
     result = run_bundled_judge(job, tmp_path, files)
     assert "ModuleNotFoundError" not in result.stderr and "ImportError" not in result.stderr, result.stderr
     assert "FileNotFoundError" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(("trial_id", "function"), [
+    ("native-usage-function", "native_observations"),
+    ("ledger-ingest-function", "ingest"),
+])
+@pytest.mark.parametrize("body", ["original", "stub", "broken"])
+def test_function_draft_judge_checks_the_candidate_in_the_trial_copy(trial_id, function, body, tmp_path):
+    trial = next(job for job in BUNDLED_JOBS if job["id"] == trial_id)
+    output, = trial["outputs"]
+    template_path, = trial["input"]["files"]
+    original = (subject.ROOT / output).read_text(encoding="utf-8")
+    template = (subject.ROOT / template_path).read_text(encoding="utf-8")
+    target = next(node for node in ast.parse(original).body
+                  if isinstance(node, ast.FunctionDef) and node.name == function)
+    lines = original.splitlines(keepends=True)
+    start, end = target.body[0].end_lineno, target.end_lineno
+    assert ast.get_docstring(target)
+    assert template == "".join([*lines[:start], "    raise NotImplementedError\n", *lines[end:]])
+    candidate = {"original": original, "stub": template,
+                 "broken": "".join([*lines[:start], "    return []\n", *lines[end:]])}[body]
+
+    result = run_bundled_judge(trial, tmp_path, {output: candidate})
+    assert result.returncode == (0 if body == "original" else 1), result.stdout + result.stderr
+    assert ("passed" if body == "original" else "failed") in result.stdout
 
 
 @pytest.mark.parametrize(("replacement", "error"), [

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "about": "The product's release layout. The deploy gate is common; this file names the product's executable, runtime, models and acceptance stages. The gate installer copies it with the integrated gates, so only the integrated version is used.",
+  "executable": "audio-next.exe",
+  "runtime": {"directory": "runtime", "prefix": "worker-", "entry": "python.exe"},
+  "models": {"directory": "models", "catalog": "workers/separation/an_separation/models.toml"},
+  "acceptance": {
+    "stages": ["fixtures", "startup", "build_version", "app_logs", "tester_report", "volume", "import", "drop", "ime",
+               "playback", "zip_playback", "dpi_1.0", "dpi_1.5", "views", "listening", "now_playing", "tags",
+               "extraction", "real_extraction", "originals", "cleanup", "bundle_identity"],
+    "revision_stage": "build_version",
+    "allowed_unverified": {"drop": "CDP cannot generate a native Explorer drop"}
+  },
+  "environment": {"request": "AN_DEPLOY_REQUEST", "deploy_root": "AN_DEPLOY_ROOT"}
+}
