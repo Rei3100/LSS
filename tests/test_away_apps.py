@@ -1231,6 +1231,8 @@ def test_once_monitors_late_exit_and_reports_pending_restores(
     monkeypatch.setattr(idle_local_ai, "Lock", lambda _: nullcontext())
     monkeypatch.setattr(idle_local_ai.time, "monotonic", desktop.clock)
     monkeypatch.setattr(idle_local_ai.time, "sleep", sleep)
+    monkeypatch.setattr(idle_local_ai.pc_state, "sample_load", lambda: {})
+    desktop.foreground_fullscreen = lambda: None
     monkeypatch.setattr(away_apps, "WindowsDesktop", open_desktop)
     monkeypatch.setattr(away_apps, "AwayApps", lambda *args: controller)
 

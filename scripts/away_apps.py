@@ -562,6 +562,7 @@ class WindowsDesktop:
         self.iconic = api(user, "IsIconic", W.BOOL, W.HWND)
         self.window_rect = api(user, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
         self.monitor = api(user, "MonitorFromWindow", W.HMONITOR, W.HWND, W.DWORD)
+        self.foreground = api(user, "GetForegroundWindow", W.HWND)
         self.monitor_info = api(user, "GetMonitorInfoW", W.BOOL, W.HMONITOR, C.POINTER(MonitorInfo))
         self.post = api(user, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
         self.show = api(user, "ShowWindowAsync", W.BOOL, W.HWND, C.c_int)
@@ -686,21 +687,25 @@ class WindowsDesktop:
             raise OSError("Process image unavailable")
         return path.value
 
-    def fullscreen(self, hwnd):
+    def fullscreen(self, hwnd, *, unknown=False):
         if self.iconic(hwnd):
             return False
         monitor = self.monitor(hwnd, 0)  # MONITOR_DEFAULTTONULL
         info = MonitorInfo(size=C.sizeof(MonitorInfo))
         if not monitor or not self.monitor_info(monitor, C.byref(info)):
-            return False
+            return unknown
         bounds = W.RECT()
         # DWM frame bounds omit the invisible resize borders of a maximized window.
         if (self.cloak(hwnd, 9, C.byref(bounds), C.sizeof(bounds)) != 0
                 and not self.window_rect(hwnd, C.byref(bounds))):
-            return False
+            return unknown
         screen = info.monitor
         return (bounds.left <= screen.left and bounds.top <= screen.top
                 and bounds.right >= screen.right and bounds.bottom >= screen.bottom)
+
+    def foreground_fullscreen(self):
+        hwnd = self.foreground()
+        return self.fullscreen(hwnd, unknown=None) if hwnd else None
 
     @staticmethod
     def process_children(table):

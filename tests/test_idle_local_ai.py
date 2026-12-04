@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from io import BytesIO
 import ast
@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 import pytest
 
 from scripts import idle_local_ai as subject
-from scripts import strata_ledger
+from scripts import local_llm, pc_state, strata_ledger
 
 
 class FakeLease:
@@ -49,10 +49,417 @@ def queue(tmp_path, monkeypatch):
     return subject.Queue(tmp_path)
 
 
-def runner(queue, *, events, idle=300, busy=False, model=None, check=None, read_input=None):
+def runner(queue, *, events, idle=300, busy=False, model=None, check=None, read_input=None, presence=None):
     return subject.Runner(queue, queue.path.parent / "ledger.jsonl",
                           read_input=read_input or (lambda: subject.InputReading(1, idle)),
-                          lease=FakeLease(events, busy=busy), model=model, check=check, admit=lambda: None)
+                          lease=FakeLease(events, busy=busy), model=model, check=check, admit=lambda: None,
+                          presence=presence)
+
+
+def light_reading():
+    load = pc_state.Load()
+    load.update(dict.fromkeys(pc_state.RESOURCES, 0))
+    load.video_decode = load.gpu_3d = 0
+    load.total_memory_bytes = 31 * pc_state.GIB
+    return load
+
+
+@pytest.mark.parametrize(("idle", "seconds", "fullscreen", "signal", "expected"), [
+    (None, 12, False, None, None),
+    (300, 0, True, "cpu", subject.AWAY),
+    (299.9, 11.99, False, None, None),
+    (299.9, 12, False, None, subject.PRESENT_LIGHT),
+    (0, 12, True, None, None),
+    (0, 12, None, None, None),
+    (0, 12, False, "cpu", None),
+    (0, 12, False, "disk", None),
+    (0, 12, False, "incomplete", None),
+    (0, 12, False, "video_decode", None),
+    (0, 12, False, "gpu_3d", None),
+])
+def test_choose_mode(idle, seconds, fullscreen, signal, expected):
+    load = light_reading()
+    if signal in pc_state.RESOURCES:
+        load[signal] = pc_state.RESOURCES[signal].threshold
+    elif signal == "incomplete":
+        load.incomplete.add("memory")
+    elif signal == "video_decode":
+        load.video_decode = subject.VIDEO_DECODE_PERCENT
+    elif signal == "gpu_3d":
+        load.gpu_3d = subject.GPU_3D_PERCENT
+    assert subject.choose_mode(idle, 300, load, fullscreen, seconds) == expected
+
+
+@pytest.fixture
+def quiet_presence(monkeypatch):
+    desktop = SimpleNamespace(now=0, fullscreen=False, load=light_reading())
+    monkeypatch.setattr(subject.time, "monotonic", lambda: desktop.now)
+    presence = subject.PresenceMonitor(lambda: desktop.fullscreen, lambda: desktop.load)
+    for desktop.now in range(int(pc_state.SUSTAINED_SECONDS) + 1):
+        presence.observe()
+    return desktop, presence
+
+
+def test_presence_requires_fresh_continuous_readings(quiet_presence):
+    desktop, presence = quiet_presence
+    assert presence.mode(0, 300) == subject.PRESENT_LIGHT
+    desktop.now += pc_state.MAX_SAMPLE_GAP + 1
+    presence.observe()
+    assert presence.mode(0, 300) is None
+    desktop.fullscreen = True
+    presence.observe()
+    assert presence.light_since is None
+
+
+@pytest.fixture
+def local_models(monkeypatch):
+    models = {
+        subject.LIGHT_MODEL: SimpleNamespace(ram_gb=5.6, vram_gib=6),
+        "test-model": SimpleNamespace(ram_gb=7, vram_gib=7),
+        "gpt-oss-20b": SimpleNamespace(ram_gb=13, vram_gib=11),
+    }
+    monkeypatch.setattr(local_llm, "load_registry", lambda: models)
+    monkeypatch.setattr(local_llm, "availability", lambda _: "ok")
+    return models
+
+
+def test_present_light_prefers_ornith_only_where_allocated(local_models, monkeypatch):
+    load = light_reading()
+    trial = job("review", "llama.cpp")
+    chosen, budget = subject.fitting_model(trial, load, prefer_light=True)
+    assert chosen == dict(trial, model=subject.LIGHT_MODEL)
+    assert budget is local_models[subject.LIGHT_MODEL]
+    assert subject.fitting_model(trial, load, prefer_light=False) == (trial, local_models["test-model"])
+    for trial in (job("function-draft"), dict(job(), max_tokens=4097), job("research", "dsh"),
+                  dict(job("function-draft", "llama.cpp"), model="gpt-oss-20b")):
+        assert subject.fitting_model(trial, load, prefer_light=True) == (trial, None)
+    trial = job("review", "llama.cpp")
+    monkeypatch.setattr(local_llm, "availability", lambda model: "missing" if model is budget else "ok")
+    assert subject.fitting_model(trial, load, prefer_light=True) == (trial, local_models["test-model"])
+
+
+@pytest.mark.parametrize("resource", ["memory", "gpu-memory"])
+def test_present_light_defers_when_model_would_exceed_limits(queue, quiet_presence, local_models, resource):
+    desktop, presence = quiet_presence
+    desktop.load[resource] = {"memory": 60, "gpu-memory": 2}[resource]
+    queue.add(job())
+    run = runner(queue, events=[], idle=1, presence=presence, model=lambda *_: pytest.fail("model started"))
+    assert run.run_job(queue.jobs()[0]) == "deferred"
+    assert not queue.records()
+
+
+@pytest.mark.parametrize(("capacity", "owner_vram", "fits"), [
+    (16, 3.5, True),
+    (16, 8, False),
+    (9, 1, True),
+    (9, 1.01, False),
+    (None, 1.99, True),
+    (None, 2, False),
+])
+def test_model_fits_vram_limit_and_reserve(local_models, capacity, owner_vram, fits):
+    load = light_reading()
+    load.total_vram_gib = capacity
+    load["gpu-memory"] = owner_vram
+    assert subject.model_fits(local_models[subject.LIGHT_MODEL], load) is fits
+
+
+@pytest.mark.parametrize("signal", [
+    "typing", "cpu", "fullscreen", "video_decode", "gpu_3d", "memory", "gpu-memory", "unknown",
+])
+def test_present_light_job_checks_contention_but_ignores_typing(
+        queue, quiet_presence, local_models, signal, capsys):
+    desktop, presence = quiet_presence
+    desktop.load.total_vram_gib = 12
+    reading = subject.InputReading(1, 0)
+
+    def model(work, checkpoint):
+        nonlocal reading
+        picked = subject.json_read(work / "job.json")
+        assert (picked["engine"], picked["model"]) == ("llama.cpp", subject.LIGHT_MODEL)
+        desktop.now += 1
+        reading = subject.InputReading(2, 0)
+        if signal == "fullscreen":
+            desktop.fullscreen = True
+        elif signal == "video_decode":
+            desktop.load.video_decode = subject.VIDEO_DECODE_PERCENT
+        elif signal == "gpu_3d":
+            desktop.load.gpu_3d = subject.GPU_3D_PERCENT
+        elif signal == "cpu":
+            desktop.load[signal] = 45
+        elif signal == "memory":
+            desktop.load[signal] = 60
+        elif signal == "gpu-memory":
+            desktop.load[signal] = 4.25
+        elif signal == "unknown":
+            desktop.load.incomplete.add("gpu")
+        return draft(work, checkpoint)
+
+    queue.add(job())
+    trial, = queue.jobs()
+    run = runner(queue, events=[], read_input=lambda: reading, presence=presence, model=model, check=passing_check)
+    status = "PASS" if signal == "typing" else "requeued"
+    assert run.run_job(trial) == status
+    record, = queue.records()
+    assert record["mode"] == subject.PRESENT_LIGHT
+    assert record["mode_seconds"] == {subject.PRESENT_LIGHT: 1}
+    assert record["status"] == ("PASS" if signal == "typing" else "REQUEUED")
+    assert queue.jobs() == ([] if signal == "typing" else [trial])
+    row, = strata_ledger._rows(run.ledger)
+    assert row["mode"] == record["mode"] and row["mode_seconds"] == record["mode_seconds"]
+    subject.report(queue, run.ledger)
+    expected = int(signal != "typing")
+    assert f"present-light: 1 attempts started, {expected} requeued, 1.0 s run" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows load sampling")
+@pytest.mark.parametrize(("gpu_user", "status"), [("development", "PASS"), ("owner", "requeued")])
+def test_present_light_attributes_gpu_load_to_the_registered_job(
+        queue, quiet_presence, local_models, monkeypatch, tmp_path, gpu_user, status):
+    from scripts import strata_process_job
+
+    desktop, presence = quiet_presence
+    worker, server, browser, other_server, owner_server = range(10101, 10106)
+    gib = pc_state.GIB
+    members = {"Local\\LSS-Owned-existing": {other_server}}
+    trial_job = "Local\\LSS-Owned-trial"
+    active = None
+    sampled = []
+
+    def counters(_window):
+        gpu = {browser: (0, 3.5), other_server: (90, 3)}
+        if active is not None:
+            gpu[worker] = (20, 1) if active == server else (0, 0)
+            gpu[active] = (95, 8)
+        sampled.append(active)
+        return {
+            "processes": [{"IDProcess": pid,
+                           "Name": "llama-server" if pid in (server, other_server, owner_server) else "python",
+                           "PercentProcessorTime": 0, "WorkingSetPrivate": 0} for pid in gpu],
+            "engines": [{"Name": f"pid_{pid}_adapter_eng_0_engtype_3D", "UtilizationPercentage": values[0]}
+                        for pid, values in gpu.items()],
+            "gpu_memory": [{"Name": f"pid_{pid}_adapter", "DedicatedUsage": values[1] * gib}
+                           for pid, values in gpu.items()],
+            "adapter_memory": [{"Name": "adapter", "DedicatedUsage": sum(vram for _, vram in gpu.values()) * gib}],
+            "system": [{"TotalVisibleMemorySize": 31 * gib // 1024, "TotalDedicatedVideoMemory": 16 * gib}],
+            "disks": [{"Name": "_Total", "DiskReadBytesPersec": 0, "DiskWriteBytesPersec": 0}],
+        }
+
+    class TrialTree:
+        name = storage_job = trial_job
+
+        def start(self, *_args, **_kwargs):
+            members[self.name] = {worker, server}
+            return SimpleNamespace(wait=lambda **_: 0)
+
+        def set_light_priority(self):
+            pass
+
+        def terminate(self):
+            members.pop(self.name)
+
+        def members(self):
+            return members.get(self.name, ())
+
+        def close(self):
+            pass
+
+    def wait_for_job(_child, checkpoint, *, timeout):
+        nonlocal active
+        active = server if gpu_user == "development" else owner_server
+        for _ in range(2):
+            desktop.now += 1
+            checkpoint()
+        return 0
+
+    def model(work, checkpoint):
+        nonlocal active
+        try:
+            subject.run_owned(["worker"], work, checkpoint, timeout=5)
+        finally:
+            active = None
+        return draft(work, checkpoint)
+
+    monkeypatch.setattr(pc_state, "state_directory", lambda: tmp_path / "pc-load")
+    monkeypatch.setattr(strata_process_job, "job_members", lambda name: members.get(name, ()))
+    monkeypatch.setattr(pc_state, "read_counters", counters)
+    monkeypatch.setattr(subject, "OwnedProcessJob", TrialTree)
+    monkeypatch.setattr(subject, "wait_for_job", wait_for_job)
+    presence.read_load = pc_state.sample_load
+    desktop.now += 1
+    queue.add(job())
+    trial, = queue.jobs()
+    run = runner(queue, events=[], idle=0, presence=presence, model=model, check=passing_check)
+    with pc_state.registered_job("Local\\LSS-Owned-existing"):
+        assert run.run_job(trial) == status
+    record, = queue.records()
+    assert record["status"] == ("PASS" if gpu_user == "development" else "REQUEUED")
+    assert sampled == ([None, server, server] if gpu_user == "development" else [None, owner_server])
+    assert queue.jobs() == ([] if gpu_user == "development" else [trial])
+    assert trial_job not in members
+
+
+@pytest.mark.parametrize("return_state", ["still-away", "light", "fullscreen", "does-not-fit"])
+def test_away_keeps_existing_model_and_checks_present_conditions_only_on_return(
+        queue, quiet_presence, local_models, return_state, capsys):
+    desktop, presence = quiet_presence
+    reading = subject.InputReading(1, 300)
+
+    def model(work, checkpoint):
+        nonlocal reading
+        assert subject.json_read(work / "job.json")["model"] == "test-model"
+        assert checkpoint.mode == subject.AWAY
+        desktop.now += 1
+        if return_state != "still-away":
+            reading = subject.InputReading(2, 0)
+        if return_state in ("fullscreen", "still-away"):
+            desktop.fullscreen = True
+        if return_state == "does-not-fit":
+            desktop.load["gpu-memory"] = 1
+        checkpoint()
+        assert checkpoint.mode == (subject.AWAY if return_state == "still-away" else subject.PRESENT_LIGHT)
+        desktop.now += 1
+        return draft(work, checkpoint)
+
+    queue.add(job("review", "llama.cpp"))
+    trial, = queue.jobs()
+    run = runner(queue, events=[], read_input=lambda: reading, presence=presence, model=model, check=passing_check)
+    assert run.run_job(trial) == ("PASS" if return_state in ("light", "still-away") else "requeued")
+    record, = queue.records()
+    assert record["mode"] == subject.AWAY
+    if return_state == "light":
+        event, row = strata_ledger._rows(run.ledger)
+        assert event["event"] == "mode_changed" and event["mode"] == subject.PRESENT_LIGHT
+        assert row["mode_seconds"] == {subject.AWAY: 1, subject.PRESENT_LIGHT: 1}
+        subject.report(queue, run.ledger)
+        assert "present-light: 0 attempts started, 0 requeued, 1.0 s run" in capsys.readouterr().out
+
+
+def test_present_light_does_not_reclaim_apps_on_admission_deferral(queue, quiet_presence, local_models):
+    _, presence = quiet_presence
+
+    def defer(work, checkpoint):
+        subject.json_write(work / "admission.json", {"reason": "RAM", "need_ram": 5, "min_commit": 4})
+        return subject.DEFERRED
+
+    queue.add(job())
+    run = runner(queue, events=[], idle=1, presence=presence, model=defer)
+    run.apps = SimpleNamespace(restore=lambda *_args, **_kwargs: True,
+                               reclaim=lambda *_args, **_kwargs: pytest.fail("tried to close an app"))
+    assert run.run_job(queue.jobs()[0]) == "deferred"
+    event, = strata_ledger._rows(run.ledger)
+    assert event["event"] == "admission_deferred" and event["mode"] == subject.PRESENT_LIGHT
+
+
+@pytest.mark.parametrize("initial_mode", [subject.AWAY, subject.PRESENT_LIGHT])
+def test_owned_job_sets_priority_at_launch_and_after_becoming_present(tmp_path, monkeypatch, initial_mode):
+    observations = []
+
+    class Checkpoint:
+        mode = initial_mode
+
+        def __call__(self):
+            pass
+
+    class Tree:
+        name = storage_job = "fake-job"
+
+        def start(self, *args, light_priority, **kwargs):
+            observations.append(("start", light_priority))
+            return SimpleNamespace(wait=lambda **_: 0)
+
+        def set_light_priority(self):
+            observations.append("light priority")
+
+        def terminate(self):
+            observations.append("terminate")
+
+        def members(self):
+            return []
+
+        def close(self):
+            observations.append("close")
+
+    checkpoint = Checkpoint()
+
+    def wait_for_job(child, poll, *, timeout):
+        poll()
+        checkpoint.mode = subject.PRESENT_LIGHT
+        poll()
+        return 0
+
+    monkeypatch.setattr(subject, "OwnedProcessJob", Tree)
+    monkeypatch.setattr(pc_state, "registered_job", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(subject, "wait_for_job", wait_for_job)
+    assert subject.run_owned(["python"], tmp_path, checkpoint, timeout=5) == 0
+    light = initial_mode == subject.PRESENT_LIGHT
+    assert observations == [("start", light), *["light priority"] * (1 + light), "terminate", "close"]
+
+
+def test_runner_logs_unexpected_cycle_error_and_continues(queue, monkeypatch, capsys):
+    events = []
+    trial = dict(job(), trial="trial-id")
+    scans = iter([None, [trial]])
+
+    def jobs():
+        found = next(scans)
+        if found is None:
+            raise TypeError("unexpected queue error")
+        return found
+
+    def sleep(seconds):
+        events.append(seconds)
+        if len(events) == 3:
+            raise KeyboardInterrupt
+
+    fake_runner = SimpleNamespace(poll_owner=lambda **_: None, log=lambda *_: None,
+                                  finish_restores=lambda **_: True,
+                                  run_job=lambda picked: events.append(picked) or "PASS")
+    monkeypatch.setattr(queue, "jobs", jobs)
+    monkeypatch.setattr(subject, "Runner", lambda *_args, **_kwargs: fake_runner)
+    monkeypatch.setattr(subject.away_apps, "WindowsDesktop", lambda: SimpleNamespace(foreground_fullscreen=lambda: False))
+    monkeypatch.setattr(subject.away_apps, "AwayApps", lambda *_: SimpleNamespace(policy_settings=lambda: None))
+    monkeypatch.setattr(subject.time, "sleep", sleep)
+    assert subject.run_runner(queue, queue.path.parent / "ledger.jsonl", idle_seconds=300, once=False) == 0
+    assert events == [subject.RETRY_SECONDS, trial, subject.POLL_SECONDS]
+    log = (queue.path.parent / subject.RUNNER_LOG).read_text(encoding="utf-8")
+    assert "Traceback (most recent call last)" in log and "TypeError: unexpected queue error" in log
+    assert not capsys.readouterr().err
+
+
+def test_runner_lock_held_exits_without_starting_or_logging(queue, monkeypatch, capsys):
+    ledger = queue.path.parent / "ledger.jsonl"
+
+    @contextmanager
+    def held_lock(path):
+        raise RuntimeError("another mover is running")
+        yield
+
+    monkeypatch.setattr(subject, "Lock", held_lock)
+    monkeypatch.setattr(subject, "runner_session", lambda *_: pytest.fail("started a second runner"))
+    assert subject.run_runner(queue, ledger, idle_seconds=300, once=False) == 0
+    assert not (ledger.parent / subject.RUNNER_LOG).exists()
+    assert capsys.readouterr() == ("", "")
+
+
+def test_runner_rotates_log_and_retries_session_errors(queue, monkeypatch):
+    attempts = iter(range(5))
+    sleeps = []
+
+    def session(*args):
+        attempt = next(attempts)
+        if attempt == 4:
+            raise KeyboardInterrupt
+        raise RuntimeError(f"session {attempt} " + "x" * (600 * 1024))
+
+    monkeypatch.setattr(subject, "runner_session", session)
+    monkeypatch.setattr(subject.time, "sleep", sleeps.append)
+    assert subject.run_runner(queue, queue.path.parent / "ledger.jsonl", idle_seconds=300, once=False) == 0
+    assert sleeps == [subject.RETRY_SECONDS] * 4
+    logs = sorted(queue.path.parent.glob(subject.RUNNER_LOG + "*"))
+    assert [log.name for log in logs] == [subject.RUNNER_LOG, subject.RUNNER_LOG + ".1", subject.RUNNER_LOG + ".2"]
+    for log, attempt in zip(logs, [3, 2, 1]):
+        assert log.stat().st_size <= 1024**2
+        assert f"RuntimeError: session {attempt}" in log.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(("idle", "busy", "expected"), [(299.99, False, "active"), (300, True, "deferred")])

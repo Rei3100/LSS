@@ -97,6 +97,8 @@ class OwnedProcessJob:
         k.IsProcessInJob.restype = wintypes.BOOL
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k.OpenProcess.restype = wintypes.HANDLE
+        k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.SetPriorityClass.restype = wintypes.BOOL
         k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         k.TerminateJobObject.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -105,6 +107,10 @@ class OwnedProcessJob:
             fn = getattr(self._nt, name)
             fn.argtypes = [wintypes.HANDLE]
             fn.restype = ctypes.c_long
+        self._set_process_info = getattr(self._nt, "NtSetInformationProcess", None)
+        if self._set_process_info is not None:
+            self._set_process_info.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+            self._set_process_info.restype = ctypes.c_long
         self.name = "Local\\LSS-Owned-" + uuid.uuid4().hex
         ctypes.set_last_error(0)
         self._handle = k.CreateJobObjectW(None, self.name)
@@ -129,7 +135,26 @@ class OwnedProcessJob:
         if not self._handle:
             raise RuntimeError("Job is closed")
 
-    def start(self, command, env=None, cwd=None, stdout=None, stderr=None, *, stdin=subprocess.DEVNULL):
+    def set_light_priority(self):
+        """Lower priority for the current tree, including new server and judge children."""
+        for pid in self.members():
+            handle = self._k.OpenProcess(0x0200 | 0x1000, False, pid)  # SET_INFORMATION | QUERY_LIMITED_INFORMATION
+            if handle:
+                try:
+                    contained = wintypes.BOOL()
+                    if self._k.IsProcessInJob(handle, self._handle, ctypes.byref(contained)) and contained.value:
+                        self._light_priority(handle)
+                finally:
+                    self._k.CloseHandle(handle)
+
+    def _light_priority(self, handle):
+        self._k.SetPriorityClass(handle, dev_launch.CPU.priority)
+        if self._set_process_info is not None:
+            io_low = wintypes.ULONG(1)  # IoPriorityLow, below the default IoPriorityNormal
+            self._set_process_info(handle, 33, ctypes.byref(io_low), ctypes.sizeof(io_low))  # ProcessIoPriority
+
+    def start(self, command, env=None, cwd=None, stdout=None, stderr=None, *, stdin=subprocess.DEVNULL,
+              light_priority=False):
         self._require_open()
         if self._started:
             raise RuntimeError("Job already started")
@@ -146,6 +171,8 @@ class OwnedProcessJob:
                 raise ctypes.WinError(ctypes.get_last_error())
             if not contained.value:
                 raise RuntimeError("Started process is not contained in Job")
+            if light_priority:
+                self._light_priority(int(child._handle))
             status = self._nt.NtResumeProcess(int(child._handle))
             if status < 0:
                 raise OSError(f"NtResumeProcess failed: 0x{status & 0xffffffff:08x}")

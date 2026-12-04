@@ -1228,7 +1228,7 @@
       "reason": "Unmodified project-owned source from c9ff191, reviewed as a bug localisation trial input."
     },
     "tests/idle_local_ai_inputs/ledger-ingest-function/scripts/strata_ledger.py": {
-      "blob_oid": "166cf0413a058b7e732ed7a8e20345e6fbb94207",
+      "blob_oid": "e39f08a5ec534c1adf2369394aeab2589a3c2a17",
       "reason": "Project-owned scripts/strata_ledger.py with the ingest implementation removed for a function draft trial."
     },
     "tests/idle_local_ai_inputs/native-usage-function/scripts/codex_pacing.py": {

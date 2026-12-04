@@ -1,4 +1,4 @@
-"""Run judged local drafts while the Windows console is idle.
+"""Run judged local drafts during absences and quiet stretches at the PC.
 
     python scripts/idle_local_ai.py --list
     python scripts/idle_local_ai.py --add job.json
@@ -21,6 +21,13 @@ and protected patterns take precedence. A close requires 60 s without read or
 write I/O. The report includes apps omitted from the closable list, using a
 limit of at most 256 KiB per 60 s.
 Windows read and write I/O counters include disk and device I/O as well as network I/O.
+Away mode starts after --idle-seconds without input and can reclaim apps during a
+long absence. Present-light mode waits for sustained low owner load, a foreground
+window that is not fullscreen, and low video-decode and 3D GPU activity. It uses
+low-priority jobs that fit the memory limits, prefers Ornith for eligible tasks,
+and leaves apps open. Typing and mouse movement are fine. Activity that makes the
+PC busy stops the trial and returns it to the queue. --report shows time in each
+mode. Unexpected runner errors go to idle-local-ai-runner.log in development state.
 """
 from __future__ import annotations
 
@@ -33,6 +40,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from http.client import HTTPException
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 from pathlib import Path
@@ -64,6 +73,14 @@ KINDS = (
 SEEDS = Path(__file__).with_name("idle_local_ai_jobs.json")
 POLL_SECONDS = 1
 RETRY_SECONDS = 30
+RUNNER_LOG = "idle-local-ai-runner.log"
+AWAY = "away"
+PRESENT_LIGHT = "present-light"
+VIDEO_DECODE_PERCENT = 1.0
+GPU_3D_PERCENT = 5.0
+OWNER_VRAM_RESERVE_GIB = 2
+LIGHT_MODEL = "ornith-1.0-9b"
+LIGHT_JOB_KINDS = frozenset({"test-draft", "review", "summary", "doc-draft", "product-evaluation"})
 ONCE_RESTORE_SECONDS = 120
 DEFERRED = 3
 AWAY_APPS_IDLE_SECONDS = 1800
@@ -285,15 +302,146 @@ def keep_idle(read_input, started, minimum):
         raise OwnerReturned
 
 
+def light_load(load, fullscreen):
+    return (fullscreen is False and load is not None and not getattr(load, "incomplete", ())
+            and all(load.get(name) is not None and 0 <= load[name] < limit.threshold
+                    for name, limit in pc_state.RESOURCES.items())
+            and all(value is not None and 0 <= value < threshold for value, threshold in (
+                (getattr(load, "video_decode", None), VIDEO_DECODE_PERCENT),
+                (getattr(load, "gpu_3d", None), GPU_3D_PERCENT))))
+
+
+def choose_mode(input_seconds, idle_seconds, load, fullscreen, light_seconds):
+    """Decide eligibility from a console reading and the measured quiet interval."""
+    if input_seconds is None:
+        return None
+    if input_seconds >= idle_seconds:
+        return AWAY
+    if light_seconds >= pc_state.SUSTAINED_SECONDS and light_load(load, fullscreen):
+        return PRESENT_LIGHT
+    return None
+
+
+class PresenceMonitor:
+    def __init__(self, read_fullscreen, read_load=None):
+        self.read_fullscreen = read_fullscreen
+        self.read_load = read_load if read_load is not None else pc_state.sample_load
+        self.load = None
+        self.fullscreen = None
+        self.sampled_at = None
+        self.light_since = None
+
+    def observe(self):
+        now = time.monotonic()
+        if self.sampled_at is None or now - self.sampled_at >= POLL_SECONDS:
+            if self.sampled_at is None or now - self.sampled_at > pc_state.MAX_SAMPLE_GAP:
+                self.light_since = None
+            self.sampled_at = now
+            self.load = self.read_load()
+            now = time.monotonic()
+        self.fullscreen = self.read_fullscreen()
+        if not light_load(self.load, self.fullscreen):
+            self.light_since = None
+        elif self.light_since is None:
+            self.light_since = now
+
+    def mode(self, input_seconds, idle_seconds):
+        elapsed = 0 if self.light_since is None else time.monotonic() - self.light_since
+        return choose_mode(input_seconds, idle_seconds, self.load, self.fullscreen, elapsed)
+
+
+def model_fits(model, load):
+    if model is None or model.vram_gib is None or not load.total_memory_bytes:
+        return False
+    ram_percent = model.ram_gb * 1e9 / load.total_memory_bytes * 100
+    owner_vram = load["gpu-memory"]
+    owner_limit = pc_state.RESOURCES["gpu-memory"].threshold
+    if not (load["memory"] + ram_percent < pc_state.RESOURCES["memory"].threshold
+            and owner_vram < owner_limit):
+        return False
+    combined_vram = owner_vram + model.vram_gib
+    if load.total_vram_gib is None:
+        return combined_vram < owner_limit
+    return combined_vram <= load.total_vram_gib - OWNER_VRAM_RESERVE_GIB
+
+
+def fitting_model(job, load, *, prefer_light):
+    from scripts import local_llm
+
+    light_allowed = (prefer_light and job["kind"] in LIGHT_JOB_KINDS
+                     and (job["kind"] != "test-draft" or job.get("max_tokens", 4096) <= 4096))
+    if not light_allowed and job["engine"] != "llama.cpp":
+        return job, None
+    models = local_llm.load_registry()
+    if light_allowed:
+        model = models.get(LIGHT_MODEL)
+        if model_fits(model, load) and local_llm.availability(model) == "ok":
+            return dict(job, engine="llama.cpp", model=LIGHT_MODEL), model
+    model = models.get(job["model"]) if job["engine"] == "llama.cpp" else None
+    if model_fits(model, load) and (not prefer_light or local_llm.availability(model) == "ok"):
+        return job, model
+    return job, None
+
+
+class AttemptCheckpoint:
+    def __init__(self, runner, job, started, mode, model):
+        self.runner = runner
+        self.job = job
+        self.started = started
+        self.mode = self.initial_mode = mode
+        self.model = model
+        self.present_since = None
+
+    def __call__(self, minimum=None):
+        runner = self.runner
+        if minimum is not None:
+            if self.mode != AWAY:
+                raise OwnerReturned
+            keep_idle(runner.read_input, self.started, max(runner.idle_seconds, minimum))
+            return
+        try:
+            reading = runner.read_input()
+        except OSError as exc:
+            raise OwnerReturned("console input unavailable" if self.mode == PRESENT_LIGHT else "owner returned") from exc
+        presence = runner.presence
+        if presence is not None:
+            presence.observe()
+        if self.mode == PRESENT_LIGHT:
+            if not light_load(presence.load, presence.fullscreen) or not model_fits(self.model, presence.load):
+                raise OwnerReturned("owner load is no longer light or the model no longer fits")
+            if runner.apps is not None and runner.restore_reason is not None and time.monotonic() >= runner.next_restore:
+                runner.restore_apps(runner.restore_reason, reading)
+        elif reading.tick != self.started.tick or reading.seconds < runner.idle_seconds:
+            if presence is None or presence.mode(reading.seconds, runner.idle_seconds) != PRESENT_LIGHT:
+                raise OwnerReturned
+            _, model = fitting_model(self.job, presence.load, prefer_light=False)
+            if model is None:
+                raise OwnerReturned
+            self.mode = PRESENT_LIGHT
+            self.model = model
+            self.present_since = time.monotonic()
+            runner.restore_apps("owner returned", reading)
+            runner.log("mode_changed", trial=self.job["trial"], previous_mode=AWAY)
+
+    def durations(self, before, seconds):
+        if before is None:
+            return {}
+        if self.present_since is None:
+            return {self.initial_mode: seconds}
+        away_seconds = min(seconds, round(max(0, self.present_since - before), 3))
+        return {AWAY: away_seconds, PRESENT_LIGHT: round(seconds - away_seconds, 3)}
+
+
 def wait_for_job(child, checkpoint, *, timeout, clock=time.monotonic):
     deadline = clock() + timeout
     while True:
+        poll_until = clock() + POLL_SECONDS
         checkpoint()
         remaining = deadline - clock()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(child.args, timeout)
         try:
-            code = child.wait(timeout=min(POLL_SECONDS, remaining))
+            code = child.wait(timeout=min(max(0, poll_until - clock()), remaining))
         except subprocess.TimeoutExpired:
             continue
         checkpoint()
@@ -307,9 +455,16 @@ def run_owned(command, work, checkpoint, *, timeout, env=None,
         with pc_state.registered_job(job.name, storage=job.storage_job == job.name):
             command, environment = dev_launch.prepare(command, env or os.environ)
             checkpoint()
-            child = job.start(command, cwd=work, env=environment, stdout=stdout, stderr=stderr)
+            child = job.start(command, cwd=work, env=environment, stdout=stdout, stderr=stderr,
+                              light_priority=getattr(checkpoint, "mode", None) == PRESENT_LIGHT)
+
+            def check_priority():
+                checkpoint()
+                if getattr(checkpoint, "mode", None) == PRESENT_LIGHT:
+                    job.set_light_priority()
+
             try:
-                return wait_for_job(child, checkpoint, timeout=timeout)
+                return wait_for_job(child, check_priority, timeout=timeout)
             finally:
                 # Drain the Job before the caller releases the GPU mutex or removes the copy.
                 job.terminate()
@@ -381,13 +536,21 @@ def check_command(work, job, checkpoint, result):
 
 def report(queue, ledger):
     idle_rows = [row for row in strata_ledger._rows(ledger) if row.get("source") == "idle-local-ai"]
-    rows = [row for row in idle_rows if row.get("status") in ("PASS", "FAIL", "UNKNOWN")]
+    rows = [row for row in idle_rows if "status" in row]
     recent = queue.records()
     attempts = {record["attempt"] for record in recent}
     rows = [row for row in rows if row.get("attempt") not in attempts] + recent
+    mode_times = defaultdict(float)
+    mode_attempts = defaultdict(list)
+    for row in rows:
+        mode = row.get("mode") or "unrecorded"
+        mode_attempts[mode].append(row)
+        for used_mode, seconds in (row.get("mode_seconds") or {mode: row.get("seconds") or 0}).items():
+            mode_times[used_mode] += seconds
     groups = defaultdict(list)
     for row in rows:
-        groups[row["kind"], row["engine"]].append(row)
+        if not row.get("requeued"):
+            groups[row["kind"], row["engine"]].append(row)
     for (kind, engine), trials in sorted(groups.items()):
         passed = sum(row["status"] == "PASS" for row in trials)
         failed = sum(row["status"] == "FAIL" for row in trials)
@@ -401,6 +564,10 @@ def report(queue, ledger):
             judged = [row for row in runs if row["status"] != "UNKNOWN"]
             unknown_count = f", {len(runs) - len(judged)} unknown" if len(judged) != len(runs) else ""
             print(f"  {model}: {sum(row['status'] == 'PASS' for row in judged)}/{len(judged)} passed{unknown_count}")
+    for mode in (AWAY, PRESENT_LIGHT, "unrecorded"):
+        started = mode_attempts[mode]
+        print(f"{mode}: {len(started)} attempts started, {sum(bool(row.get('requeued')) for row in started)} "
+              f"requeued, {mode_times[mode]:.1f} s run")
     would_close = defaultdict(list)
     for row in idle_rows:
         if row.get("event") == "would_close":
@@ -412,6 +579,8 @@ def report(queue, ledger):
                 line += f" (attempt {row['attempt']})"
             if row["event"] == "would_close_total":
                 line += f" {row['working_set_bytes']:,} bytes total working set"
+            if row.get("mode"):
+                line += f" [{row['mode']}]"
             print(line)
     if would_close:
         print("Eligible unlisted apps by peak working set:")
@@ -429,7 +598,7 @@ def record_event(ledger, event, **details):
 
 class Runner:
     def __init__(self, queue, ledger, *, idle_seconds=300, read_input=windows_input, lease=None,
-                 model=generate, check=check_command, admit=require_gpu_allowed, apps=None):
+                 model=generate, check=check_command, admit=require_gpu_allowed, apps=None, presence=None):
         self.queue = queue
         self.ledger = ledger
         self.idle_seconds = idle_seconds
@@ -439,6 +608,8 @@ class Runner:
         self.check = check
         self.admit = admit
         self.apps = apps
+        self.presence = presence
+        self.attempt = None
         self.last_input = None
         self.restore_reason = "startup"
         self.next_restore = 0
@@ -472,10 +643,12 @@ class Runner:
             time.sleep(min(POLL_SECONDS, remaining))
         return True
 
-    def poll_owner(self):
+    def poll_owner(self, *, observe_presence=True):
         try:
             reading = self.read_input()
         except OSError:
+            if self.presence is not None:
+                self.presence.light_since = None
             return None
         if self.apps is not None:
             if self.last_input is not None and reading.tick != self.last_input:
@@ -483,10 +656,13 @@ class Runner:
             elif self.restore_reason is not None and time.monotonic() >= self.next_restore:
                 self.restore_apps(self.restore_reason, reading)
         self.last_input = reading.tick
+        if observe_presence and self.presence is not None:
+            self.presence.observe()
         return reading
 
     def log(self, event, **details):
         # A reporting error must not interrupt closing or recovery.
+        details.setdefault("mode", self.attempt.mode if self.attempt is not None else None)
         with suppress(OSError):
             record_event(self.ledger, event, **details)
 
@@ -517,7 +693,7 @@ class Runner:
                 log("admission_deferred", reason="could not read the admission receipt")
                 return code
             log("admission_deferred", reason=result["reason"])
-            if self.apps is None or "need_ram" not in result:
+            if checkpoint.mode != AWAY or self.apps is None or "need_ram" not in result:
                 return code
             # Close the owner's apps only in a long absence such as sleep, not a short break.
             try:
@@ -563,11 +739,10 @@ class Runner:
         started = self.poll_owner()
         if started is None:
             return "unavailable"
-        if started.seconds < self.idle_seconds:
+        mode = (self.presence.mode(started.seconds, self.idle_seconds) if self.presence is not None
+                else choose_mode(started.seconds, self.idle_seconds, None, None, 0))
+        if mode is None:
             return "active"
-
-        def checkpoint(minimum=self.idle_seconds):
-            keep_idle(self.read_input, started, max(self.idle_seconds, minimum))
 
         trial = job["trial"]
         previous = next((row for row in strata_ledger._rows(self.ledger)
@@ -581,12 +756,18 @@ class Runner:
                 self._finish_record(record)
                 return "recorded"
 
+        model = None
+        if mode == PRESENT_LIGHT:
+            job, model = fitting_model(job, self.presence.load, prefer_light=True)
+            if model is None:
+                return "deferred"
         if job["engine"] == "dsh":
             from scripts import dsh_local
 
             if not dsh_local.research_installed():
                 return dsh_local.RESEARCH_SETUP
 
+        checkpoint = self.attempt = AttemptCheckpoint(self, job, started, mode, model)
         try:
             self.admit()
             with ExitStack() as stack:
@@ -608,6 +789,8 @@ class Runner:
                 raise
             self.log("admission_deferred", trial=trial, reason="could not remove the admission receipt during cleanup")
             return "deferred"
+        finally:
+            self.attempt = None
 
     def _attempt(self, work, job, checkpoint):
         before = None
@@ -617,6 +800,7 @@ class Runner:
         candidate = None
         reason = None
         unknown = False
+        requeued = False
         try:
             with self.lease.acquire(0, on_wait=no_wait, checkpoint=checkpoint):
                 checkpoint()
@@ -653,8 +837,9 @@ class Runner:
                 elif judge.exit_code != 0:
                     reason = f"judge exited with code {judge.exit_code}"
             checkpoint()
-        except OwnerReturned:
-            reason = "owner returned"
+        except OwnerReturned as exc:
+            reason = str(exc) or "owner returned"
+            requeued = True
         except GPUDeferred:
             return "deferred"
         except (subprocess.TimeoutExpired, TimeoutError):
@@ -667,9 +852,9 @@ class Runner:
             reason = f"{stage} error ({type(exc).__name__})"
 
         seconds = round(time.monotonic() - before, 3) if before is not None else None
-        requeued = reason == "owner returned"
         if requeued:
-            self.restore_apps(reason)
+            if checkpoint.mode == AWAY:
+                self.restore_apps("owner returned")
             if before is None:
                 return "requeued"
         if job["engine"] == "dsh":
@@ -685,8 +870,10 @@ class Runner:
         record = {
             "attempt": uuid4().hex, "trial": job["trial"], "id": job["id"], "kind": job["kind"],
             "engine": receipt.get("engine", job["engine"]), "model": receipt.get("model", job["model"]),
-            "status": "UNKNOWN" if unknown and not requeued else "FAIL" if reason else "PASS",
+            "status": ("REQUEUED" if requeued and checkpoint.mode == PRESENT_LIGHT
+                       else "UNKNOWN" if unknown and not requeued else "FAIL" if reason else "PASS"),
             "reason": reason, "requeued": requeued,
+            "mode": checkpoint.initial_mode, "mode_seconds": checkpoint.durations(before, seconds),
             "seconds": seconds, "tokens": receipt.get("tokens", 0),
             "prompt_bytes": receipt.get("prompt_bytes"), "raw_output": receipt.get("raw_output"),
             "raw_output_truncated": receipt.get("raw_output_truncated", False),
@@ -720,7 +907,8 @@ class Runner:
             kept.unlink(missing_ok=True)
         strata_ledger.record_idle(trial, record["kind"], record["engine"], record["model"], status, 1,
                                   record["seconds"], record["tokens"], ledger=self.ledger,
-                                  attempt=record["attempt"], reason=record["reason"], requeued=record["requeued"])
+                                  attempt=record["attempt"], reason=record["reason"], requeued=record["requeued"],
+                                  mode=record.get("mode"), mode_seconds=record.get("mode_seconds"))
         if record["requeued"]:
             return "requeued"
         self.queue.finish(trial)
@@ -1099,6 +1287,87 @@ def schema_worker(work):
     return schema_failure(output, path, reason, 1)
 
 
+def runner_session(queue, ledger, idle_seconds, once, logger):
+    runner = Runner(queue, ledger, idle_seconds=idle_seconds)
+    try:
+        desktop = away_apps.WindowsDesktop()
+        runner.presence = PresenceMonitor(desktop.foreground_fullscreen)
+        runner.apps = away_apps.AwayApps(ledger.parent, desktop, runner.log)
+        runner.apps.policy_settings()
+    except (OSError, ValueError):
+        logger.exception("Desktop or away-app setup unavailable")
+    finished_once = False
+    try:
+        while True:
+            try:
+                runner.poll_owner(observe_presence=False)
+                jobs = queue.jobs()
+                waiting_for_presence = False
+                for job in jobs:
+                    try:
+                        result = runner.run_job(job)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        logger.exception("Trial deferred (%s)", job["trial"])
+                        continue
+                    if result in ("active", "unavailable", "requeued"):
+                        waiting_for_presence = result == "active"
+                        break
+                    if result != "deferred":
+                        print(f"{job['id']} {job['trial']}: {result}", flush=True)
+                if once:
+                    finished_once = True
+                    break
+                for _ in range(RETRY_SECONDS):
+                    time.sleep(POLL_SECONDS)
+                    reading = runner.poll_owner(observe_presence=bool(jobs))
+                    if (waiting_for_presence and reading is not None and runner.presence is not None
+                            and runner.presence.mode(reading.seconds, idle_seconds) == PRESENT_LIGHT):
+                        break
+            except Exception:
+                logger.exception("Idle local AI runner cycle failed")
+                if once:
+                    return 2
+                time.sleep(RETRY_SECONDS)
+    finally:
+        try:
+            restored = runner.finish_restores(wait=finished_once)
+        except Exception:
+            logger.exception("Could not restore pending apps as the runner stopped")
+            restored = False
+    if not restored and away_apps.read_json(ledger.parent / away_apps.RESTORE_FILE, []) != []:
+        print("idle_local_ai: app restore entries are still pending", file=sys.stderr)
+        return 2
+    return 0
+
+
+def run_runner(queue, ledger, *, idle_seconds, once):
+    logger = logging.Logger("idle-local-ai-runner")
+    log_path = ledger.parent / RUNNER_LOG
+    handler = RotatingFileHandler(log_path, maxBytes=1024**2, backupCount=2, encoding="utf-8", delay=True)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    try:
+        while True:
+            try:
+                with ExitStack() as stack:
+                    try:
+                        stack.enter_context(Lock(queue.path.with_name("idle-local-ai-runner.lock")))
+                    except RuntimeError as exc:
+                        if str(exc) == "another mover is running":
+                            return 0
+                        raise
+                    return runner_session(queue, ledger, idle_seconds, once, logger)
+            except Exception:
+                logger.exception("Idle local AI runner session failed")
+                if once:
+                    return 2
+                time.sleep(RETRY_SECONDS)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        handler.close()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=away_apps.CLOSABLE_RULES,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1108,7 +1377,8 @@ def main(argv=None):
     actions.add_argument("--report", action="store_true")
     actions.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     actions.add_argument("--schema-worker", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--idle-seconds", type=float, default=300)
+    parser.add_argument("--idle-seconds", type=float, default=300,
+                        help="seconds without console input before away mode (default: %(default)s)")
     parser.add_argument("--once", action="store_true",
                         help=f"try each queued job once, then poll pending app restores for up to "
                              f"{ONCE_RESTORE_SECONDS} s before exiting")
@@ -1134,45 +1404,12 @@ def main(argv=None):
         else:
             if os.name != "nt":
                 parser.error("The idle runner requires Windows")
-            runner = Runner(queue, ledger, idle_seconds=args.idle_seconds)
-            with Lock(queue.path.with_name("idle-local-ai-runner.lock")):
-                try:
-                    runner.apps = away_apps.AwayApps(ledger.parent, away_apps.WindowsDesktop(), runner.log)
-                    runner.apps.policy_settings()
-                except (OSError, ValueError) as exc:
-                    runner.log("skipped", reason=f"away-app setup unavailable ({type(exc).__name__})")
-                finished_once = False
-                try:
-                    while True:
-                        runner.poll_owner()
-                        for job in queue.jobs():
-                            try:
-                                result = runner.run_job(job)
-                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                                print(f"{job['id']} {job['trial']}: trial deferred ({type(exc).__name__})",
-                                      file=sys.stderr, flush=True)
-                                continue
-                            if result in ("active", "unavailable", "requeued"):
-                                break
-                            if result != "deferred":
-                                print(f"{job['id']} {job['trial']}: {result}", flush=True)
-                        if args.once:
-                            finished_once = True
-                            break
-                        for _ in range(RETRY_SECONDS):
-                            time.sleep(POLL_SECONDS)
-                            runner.poll_owner()
-                finally:
-                    restored = runner.finish_restores(wait=finished_once)
-                if ((runner.apps is None or not restored)
-                        and away_apps.read_json(ledger.parent / away_apps.RESTORE_FILE, []) != []):
-                    print("idle_local_ai: app restore entries are still pending", file=sys.stderr)
-                    return 2
+            return run_runner(queue, ledger, idle_seconds=args.idle_seconds, once=args.once)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"idle_local_ai: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        return 130
+        return 0
     return 0
 
 

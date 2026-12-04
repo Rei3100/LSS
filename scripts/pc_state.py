@@ -117,6 +117,41 @@ def total_memory_kib():
     return None
 
 
+def total_cuda_vram_bytes():
+    """Read the CUDA adapter's dedicated capacity from the Windows display mappings."""
+    import winreg
+
+    machine = winreg.HKEY_LOCAL_MACHINE
+    prefix = "\\registry\\machine\\"
+    capacities = set()
+    try:
+        with winreg.OpenKey(machine, r"HARDWARE\DEVICEMAP\VIDEO") as devices:
+            _, mappings, _ = winreg.QueryInfoKey(devices)
+            for index in range(mappings):
+                _, path, _ = winreg.EnumValue(devices, index)
+                if not isinstance(path, str) or not path.casefold().startswith(prefix):
+                    continue
+                try:
+                    adapter = winreg.OpenKey(machine, path[len(prefix):])
+                except FileNotFoundError:
+                    continue
+                with adapter:
+                    try:
+                        pci_id, _ = winreg.QueryValueEx(adapter, "MatchingDeviceId")
+                    except FileNotFoundError:
+                        continue  # Virtual displays can lack a PCI ID.
+                    if not isinstance(pci_id, str) or not pci_id.casefold().startswith(r"pci\ven_10de&"):
+                        continue
+                    capacity, kind = winreg.QueryValueEx(adapter, "HardwareInformation.qwMemorySize")
+                    if kind != winreg.REG_QWORD or capacity <= 0:
+                        return None
+                    capacities.add(capacity)
+    except OSError:
+        return None
+    # Multiple display mappings for an adapter can report the same capacity.
+    return capacities.pop() if len(capacities) == 1 else None
+
+
 def read_counters(window):
     pdh = ctypes.WinDLL("pdh")
     query = ctypes.c_void_p()
@@ -145,7 +180,8 @@ def read_counters(window):
         data = {group: instance_rows(values) for group, values in fields.items()}
         data["processes"] = [row for row in data.get("processes", [])
                              if "IDProcess" in row]
-        data["system"] = [{"TotalVisibleMemorySize": total_memory_kib()}]
+        data["system"] = [{"TotalVisibleMemorySize": total_memory_kib(),
+                           "TotalDedicatedVideoMemory": total_cuda_vram_bytes()}]
         data["development_disk"] = storage_rates(before, after, elapsed)
         return data
     finally:
@@ -306,6 +342,10 @@ class Load(dict):
     def __init__(self):
         super().__init__(dict.fromkeys(RESOURCES))
         self.incomplete = set()
+        self.total_memory_bytes = 0
+        self.total_vram_gib = None
+        self.video_decode = None
+        self.gpu_3d = None
 
 
 def owner_load(data):
@@ -315,10 +355,14 @@ def owner_load(data):
     excluded = data.get("development", {0, 4, os.getpid()})
     owner = {row["IDProcess"]: row for row in processes if row["IDProcess"] not in excluded}
     system = (data.get("system") or [{}])[0]
+    load.total_memory_bytes = (system.get("TotalVisibleMemorySize") or 0) * 1024
+    capacity = system.get("TotalDedicatedVideoMemory")
+    if capacity:
+        load.total_vram_gib = capacity / GIB
 
     for resource, field, denominator in (
         ("cpu", "PercentProcessorTime", os.cpu_count() or 1),
-        ("memory", "WorkingSetPrivate", (system.get("TotalVisibleMemorySize") or 0) * 1024 / 100),
+        ("memory", "WorkingSetPrivate", load.total_memory_bytes / 100),
     ):
         values = [row[field] for row in owner.values() if row.get(field) is not None]
         if denominator and processes and (values or not owner):
@@ -335,6 +379,13 @@ def owner_load(data):
                                                   adapters=data.get("adapter_memory"))
             if incomplete:
                 load.incomplete.add(resource)
+    engines = data.get("engines")
+    if processes and engines:
+        for attribute, suffix in (("video_decode", "_engtype_videodecode"), ("gpu_3d", "_engtype_3d")):
+            rows = [row for row in engines if row["Name"].lower().endswith(suffix)]
+            value, incomplete = gpu_load(rows, owner, memory=False)
+            if not incomplete:
+                setattr(load, attribute, value)
     return load
 
 

@@ -101,7 +101,10 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
         ],
         "engines": [
             {"Name": f"pid_{pid}_adapter_eng_{engine}", "UtilizationPercentage": value}
-            for pid, engine, value in [(103, 0, 95), (104, 0, 40), (105, 0, 5), (104, 1, 20)]
+            for pid, engine, value in [
+                (103, "0_engtype_3D", 95), (104, "0_engtype_3D", 40), (105, "0_engtype_3D", 5),
+                (104, "1_engtype_VideoDecode", 20), (103, "1_engtype_VideoDecode", 99),
+            ]
         ],
         "gpu_memory": [
             {"Name": f"pid_{pid}_adapter", "DedicatedUsage": ram, "SharedUsage": 0}
@@ -111,9 +114,13 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
         "system": [{"TotalVisibleMemorySize": 16 * gib // 1024}],
         "disks": [{"Name": "_Total", "DiskReadBytesPersec": reads, "DiskWriteBytesPersec": 0}],
     }
-    assert pc_state.owner_load(data) == {
+    load = pc_state.owner_load(data)
+    assert load == {
         "gpu": 45, "gpu-memory": 3, "cpu": 25, "memory": 18.75, "disk": 32,
     }
+    assert (load.gpu_3d, load.video_decode, load.total_memory_bytes) == (45, 20, 16 * gib)
+    data["engines"][3]["UtilizationPercentage"] = None
+    assert pc_state.owner_load(data).video_decode is None
     data["gpu_memory"][1]["DedicatedUsage"] = None
     assert pc_state.owner_load(data)["gpu-memory"] == 1
     assert "gpu-memory" in pc_state.owner_load(data).incomplete
@@ -122,7 +129,8 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
     data["disks"][0]["DiskReadBytesPersec"] = 0
     assert pc_state.owner_load(data) == dict.fromkeys(pc_state.RESOURCES, 0)
     data["engines"] = None
-    assert pc_state.owner_load(data)["gpu"] is None
+    load = pc_state.owner_load(data)
+    assert load["gpu"] is load.gpu_3d is load.video_decode is None
 
 
 def test_wait_returns_on_first_clear_sample(monkeypatch, clock, capsys):

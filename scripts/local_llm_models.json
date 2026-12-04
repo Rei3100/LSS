@@ -1,5 +1,5 @@
 {
-  "about": "Registry for scripts/local_llm.py. Model metadata is public; path and archive_path are supplied by config/local_llm_models.local.json below LSS_PRIVATE_ROOT. Entries without path are unavailable. archive_only entries are excluded from default hot-path checks. size_bytes must match the file. args contains model-specific llama-server flags; the runner owns model, endpoint, context, f16 K/V cache and kind flags. ram_gb is the admission working-set estimate, plus a shared 4 GB reserve. request is merged into chat requests. Historical measurements are observations, not guarantees for another machine.",
+  "about": "Registry for scripts/local_llm.py. Model metadata is public; path and archive_path are supplied by config/local_llm_models.local.json below LSS_PRIVATE_ROOT. Entries without path are unavailable. archive_only entries are excluded from default hot-path checks. size_bytes must match the file. args contains model-specific llama-server flags; the runner owns model, endpoint, context, f16 K/V cache and kind flags. ram_gb is the admission working-set estimate, plus a shared 4 GB reserve. vram_gib is an optional dedicated-memory budget for present-light idle trials at the configured context. request is merged into chat requests. Historical measurements are observations, not guarantees for another machine.",
   "models": {
     "qwen3.5-4b": {
       "size_bytes": 4482403488,
@@ -24,6 +24,7 @@
         "6"
       ],
       "ram_gb": 13,
+      "vram_gib": 11,
       "request": {
         "chat_template_kwargs": {
           "reasoning_effort": "low"
@@ -71,6 +72,7 @@
       "ctx": 16384,
       "args": [],
       "ram_gb": 5.6,
+      "vram_gib": 6,
       "request": {},
       "notes": "Fully on the GPU.",
       "measured": {
