@@ -320,7 +320,7 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
             # Whole path segments: /project/audio-separator-extra is another package.
             target = VERSION_SOURCE_PATHS[kind]
             if not any(host in VERSION_SOURCE_HOSTS[kind]
-                       and (unquote(path).casefold().rstrip("/") + "/").startswith(target + "/")
+                       and (path.casefold().rstrip("/") + "/").startswith(target + "/")  # raw path: %2F stays inside a segment
                        for _, host, _, path, _ in sources):
                 return 1, "Expected a fetched citation on the release or package page"
             strip_v = kind != "llama-release"

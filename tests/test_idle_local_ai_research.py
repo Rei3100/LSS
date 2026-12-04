@@ -361,3 +361,10 @@ def test_weather_and_fetch_leaks_are_scanned():
 def test_version_citation_must_be_the_target_page(kind, other):
     code, _ = judge.research_verdict(kind, {'answer': 'b101', 'sources': [other]}, [other], latest_at_start='b101')
     assert code == 1
+
+
+def test_version_citation_keeps_encoded_slash_inside_a_segment():
+    other = 'https://github.com/ggml-org/llama.cpp%2Fversions/releases/tag/b101'
+    code, _ = judge.research_verdict('llama-release', {'answer': 'b101', 'sources': [other]}, [other],
+                                     latest_at_start='b101')
+    assert code == 1
