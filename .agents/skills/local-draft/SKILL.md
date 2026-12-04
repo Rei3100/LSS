@@ -71,7 +71,7 @@ For a job that needs a few read/edit/run steps, not one function, DeepSeek Harne
 2. `python scripts/dsh_local.py run --workspace <dir under C:/Users/<you>> --judge "<test command>" "<task>"`. The workspace has to be under the user profile (dsh's sandbox cannot get write access under `%LSS_C_WORK_ROOT%`). The judge decides PASS and the run is appended to the ledger as kind `harness` (`strata_ledger.py gate harness`).
 3. Measured 2026-11-04 on tiny tasks (implement one function until a given test passes): 60 s and 62 s, PASS. Real multi-file work is unmeasured; the ledger window decides whether it pays. Do not run it beside GPU tests or image generation: Strata holds the GPU lease while it serves.
 
-`setup` installs the pinned dsh (`0.2.1-rc.5`, the version the image-generation setup also runs) with npm; the image setup under `%LOCAL_IMAGE_AI_ROOT%` is read only.
+`setup` installs the pinned DeepSeek Harness (`0.2.1-rc.5`) and `dsh-free-search` (`0.9.32`) with npm `--force` (the plugin's peer range `^0.2.0-rc.1` excludes `0.2.1-rc.5` under npm's prerelease rule; without `--force` the install fails, and `--legacy-peer-deps` drops dsh's own peers). Research runs load the plugin by its file URL because dsh resolves bare plugin names from the per-run `DSH_HOME`. The local model writes its own queries, which the plugin sends to keyless third-party search engines; each run records tool call counts and fetched URLs. Measured 2026-12-04 with Ornith 9B: an arXiv identifier question answered correctly in 18 s with the fetched arXiv page as its source.
 
 ## Measured so far (2026-11-04, ledger `.state/strata-ledger.jsonl`)
 

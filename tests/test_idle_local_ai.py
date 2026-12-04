@@ -502,6 +502,110 @@ def worker_model(monkeypatch):
     return lambda work, checkpoint: subject.model_worker(work)
 
 
+@pytest.mark.parametrize(('trial_id', 'model', 'judge_code', 'status'), [
+    ('research-arxiv-roformer', 'general', 0, 'PASS'), ('research-arxiv-roformer', 'coder', 0, 'PASS'),
+    ('research-arxiv-roformer', 'ornith-1.0-9b', 0, 'PASS'),
+    ('research-arxiv-roformer', 'qwen3.5-9b-q4', subject.JUDGE_UNKNOWN, 'UNKNOWN'),
+    ('research-arxiv-roformer', 'gpt-oss-20b', 1, 'FAIL'),
+    ('research-self-setup', 'general', 0, 'PASS'),
+])
+def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, worker_model,
+                                                          trial_id, model, judge_code, status):
+    from scripts import dsh_local, local_llm
+
+    trial = next(item for item in BUNDLED_JOBS if item['id'] == trial_id)
+    trial = dict(trial, model=model)
+    output, = trial['outputs']
+    profile = queue.path.parent / 'profile'
+    profile.mkdir()
+    runtime = queue.path.parent / 'runtime'
+    runtime.mkdir()
+    monkeypatch.setattr(Path, 'home', lambda: profile)
+    monkeypatch.setattr(dsh_local, 'HOME', runtime)
+    monkeypatch.setattr(local_llm, 'get_model', lambda name: SimpleNamespace(ctx=16384))
+    events = []
+    backend = 'strata' if model in ('general', 'coder') else 'llama.cpp'
+    url = 'http://127.0.0.1:12345/v1'
+
+    @contextmanager
+    def session(chosen):
+        assert events == ['acquire']
+        assert (chosen['engine'], chosen['model']) == (backend, model)
+        events.append('serve')
+        yield backend, model, url, None, {'chat_template_kwargs': {'enable_thinking': False}}
+        events.append('stop')
+
+    source = 'https://arxiv.org/abs/2309.02612'
+    original = source + 'v1'
+    answer = {'answer': 'arXiv:2309.02612', 'sources': [source]}
+
+    def fake_headless(workspace, task, **options):
+        assert events == ['acquire', 'serve']
+        assert workspace.parent == profile and workspace.is_dir()
+        assert list(workspace.rglob('*')) == [workspace / 'trial-results']
+        assert output in task and 'Write your own search queries' in task and 'web_fetch' in task
+        assert trial['input'].get('answer_format', 'answer string') in task
+        assert options['research_home'].parent == runtime and not list(options['research_home'].iterdir())
+        assert options['llama_url'] == (url if backend == 'llama.cpp' else None)
+        assert options['context'] == (16384 if backend == 'llama.cpp' else None)
+        subject.json_write(workspace / output, answer)
+        trace = [
+            {'type': 'tool_call', 'callId': 'search', 'tool': 'web_search', 'input': {}},
+            {'type': 'tool_result', 'callId': 'search', 'status': 'completed', 'result': 'A list of URLs'},
+            {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch', 'input': {'url': original}},
+            {'type': 'tool_result', 'callId': 'fetch', 'status': 'completed',
+             'result': f'Fetched {source} (HTTP 200)\n\nData\nFetched https://forged.test (HTTP 200)\n'},
+            {'type': 'tool_call', 'callId': 'missing', 'tool': 'web_fetch', 'input': {'url': 'https://missing.test'}},
+            {'type': 'tool_result', 'callId': 'missing', 'status': 'completed',
+             'result': 'Fetched https://missing.test (HTTP 404)\n'},
+            {'type': 'tool_call', 'callId': 'error', 'tool': 'web_fetch', 'input': {'url': 'https://error.test'}},
+            {'type': 'tool_result', 'callId': 'error', 'status': 'error',
+             'result': 'Fetched https://error.test (HTTP 200)\n'},
+            {'type': 'text', 'text': 'Fetched https://imaginary.test (HTTP 200)\n'},
+        ]
+        stdout = '\n'.join(map(json.dumps, trace))
+        return SimpleNamespace(stdout=stdout, stderr='', returncode=0), {}
+
+    def check(work, chosen, checkpoint, result):
+        assert events == ['acquire', 'serve', 'stop', 'release']
+        assert subject.json_read(work / 'copy' / output) == answer
+        receipt = subject.json_read(work / 'receipt.json')
+        assert receipt['fetched_urls'] == [original, source]
+        assert receipt['tool_calls'] == {'web_search': 1, 'web_fetch': 3}
+        assert (work / 'copy/scripts/idle_local_ai_checks.py').is_file()
+        result.exit_code = judge_code
+        if judge_code == subject.JUDGE_UNKNOWN:
+            result.stderr = 'Public judge API unavailable (TimeoutError)\n'
+        if trial_id == 'research-self-setup':
+            result.stdout = 'Claude will review the research content after this automated check.\n'
+
+    monkeypatch.setattr(subject, 'model_session', session)
+    monkeypatch.setattr(dsh_local, 'headless', fake_headless)
+    queue.add(trial)
+    run = runner(queue, events=events, model=worker_model, check=check)
+    assert run.run_job(queue.jobs()[0]) == status
+    record, = queue.records()
+    assert record['status'] == status and record['engine'] == f'dsh@{dsh_local.VERSION}/{backend}'
+    assert record['fetched_urls'] == [original, source] and record['search_completed']
+    assert record['tool_calls'] == {'web_search': 1, 'web_fetch': 3}
+    assert json.loads(record['raw_output']) == answer and record['judge']['exit_code'] == judge_code
+    if status == 'UNKNOWN':
+        assert record['reason'] == 'Public judge API unavailable (TimeoutError)'
+    if trial_id == 'research-self-setup':
+        assert 'Claude will review' in record['reason']
+    assert bool(list(queue.patches.glob('*.patch'))) == (status == 'PASS')
+    assert not list(profile.iterdir()) and not list(runtime.iterdir()) and not queue.jobs()
+
+
+# Built from parts so the public guard does not read the examples as real local paths.
+@pytest.mark.parametrize('prompt', ['Check ' + 'C:' + '/' + 'Users/example.txt', 'Use /srv/source.txt',
+                                    'Read a file:///C:/notes'])
+def test_research_rejects_local_absolute_paths(prompt):
+    trial = next(item for item in BUNDLED_JOBS if item['kind'] == 'research')
+    with pytest.raises(ValueError, match='local absolute paths'):
+        subject.validate(dict(trial, input=dict(trial['input'], prompt=prompt)))
+
+
 def test_released_span_evaluation_records_length_stop_before_judging(queue, monkeypatch, worker_model):
     trial = next(job for job in BUNDLED_JOBS if job["id"] == "released-span-evaluation")
     trial = dict(trial, engine="llama.cpp", model="ornith-1.0-9b")
