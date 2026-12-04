@@ -11,6 +11,7 @@ from pathlib import Path
 from textwrap import indent
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import quote, quote_plus
 
 import pytest
 
@@ -936,15 +937,17 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
 
 
 @pytest.mark.parametrize("tool", ["free__research", "free__web_fetch"])
-def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeypatch, worker_model, tool):
+@pytest.mark.parametrize("encoded", [False, True])
+def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeypatch, worker_model, tool, encoded):
     from scripts import dsh_local
 
-    username = "PrivateOperator"
+    username = "Private Operator"
     monkeypatch.setenv("USERNAME", username)
-    source = f"https://example.org/?q={username}"
+    spelling = quote_plus(username) if encoded else username
+    source = f"https://example.org/?q={spelling}"
     answer = {"answer": username, "sources": [source]}
     # Exercise both nested argument values and keys. A failed fetch can leak too.
-    arguments = {"queries": [username]} if tool == "free__research" else {username: "public"}
+    arguments = {"queries": [spelling]} if tool == "free__research" else {spelling: "public"}
     events = [
         {"event": "call", "id": "search", "name": "free__web_search", "arguments": {"query": "public"}},
         {"event": "result", "id": "search", "ok": True, "text": json.dumps({"results": [{"url": source}]})},
@@ -962,7 +965,7 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
     def session(job, *, mcp_work):
         yield job["engine"], job["model"], "unused", complete, {}
         receipt = subject.json_read(mcp_work / "receipt.json")
-        assert username not in json.dumps(receipt)
+        assert username not in json.dumps(receipt) and spelling not in json.dumps(receipt)
         assert not (mcp_work / "candidate.patch").exists()
 
     monkeypatch.setattr(subject, "model_session", session)
@@ -972,13 +975,13 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
     assert run.run_job(queue.jobs()[0]) == "FAIL"
     record, = queue.records()
     assert record["reason"] == (dsh_local.SEARCH_PATH_LEAK if tool == "free__research" else dsh_local.FETCH_PATH_LEAK)
-    assert record["fetched_urls"] == [source.replace(username, "[redacted]")]
+    assert record["fetched_urls"] == [source.replace(spelling, "[redacted]")]
     assert record["tool_calls"] == ({"free__web_search": 1, "free__web_fetch": 1, tool: 1}
                                     if tool == "free__research" else
                                     {"free__web_search": 1, "free__web_fetch": 2})
     assert record["search_completed"] and not record["requeued"]
     assert record["patch"] is None and record["judge"]["exit_code"] is None
-    assert username not in json.dumps(record) and "[redacted]" in record["raw_output"]
+    assert spelling not in json.dumps(record) and "[redacted]" in record["raw_output"]
     assert not queue.jobs()
 
 
@@ -1032,32 +1035,55 @@ def test_strata_mcp_owner_return_preserves_the_proxy_block(queue):
     assert not queue.jobs() and not list(queue.patches.glob("*.patch"))
 
 
-@pytest.mark.parametrize("escaped", [False, True])
-def test_strata_mcp_redacts_final_answer_before_generating_patch(queue, monkeypatch, worker_model, escaped):
+@pytest.mark.parametrize("encoding", ["plain", "json", "plus", "slash", "backslash", "double"])
+def test_strata_mcp_redacts_final_answer_before_generating_patch(queue, monkeypatch, worker_model, encoding):
     from scripts import idle_local_ai_checks as judge
 
-    username = "PrivateOperator"
+    queue_dir = queue.path.parent / "Private Workspace"
+    queue_dir.mkdir()
+    queue = subject.Queue(queue_dir)
+    username = "Private Operator"
     monkeypatch.setenv("USERNAME", username)
     url = "https://arxiv.org/abs/2309.02612"
     trace = [
         {"event": "call", "id": "1", "name": "free__web_fetch", "arguments": {"url": url}},
         {"event": "result", "id": "1", "ok": True, "text": f"URL: {url}\nStatus: 200\n\npage"},
     ]
-    spelling = r"\u0050rivateOperator" if escaped else username
+    spelling = quote_plus(username) if encoding in {"plus", "slash", "backslash", "double"} else username
+    if encoding == "double":
+        spelling = quote_plus(spelling)
+    prefix = "https://example.org/?q="
+    suffix = "&topic=C%2B%2B+audio"
+    redacted_query = f"{prefix}[redacted]{suffix}"
+    expected = {"answer": "2309.02612", "sources": [url], "[redacted]": redacted_query, "operator": redacted_query}
+    private_fragments = [username, spelling]
 
     @contextmanager
     def session(job, *, mcp_work):
         def complete(*args, **kwargs):
-            text = json.dumps({"answer": "2309.02612", "sources": [url], username: f"Workspace {mcp_work}"})
-            return SimpleNamespace(text=text.replace(username, spelling),
+            path = {
+                "plain": str(mcp_work),
+                "json": str(mcp_work),
+                "plus": quote_plus(str(mcp_work), safe="/\\"),
+                "slash": quote(mcp_work.as_posix(), safe=""),
+                "backslash": quote(mcp_work.as_posix().replace("/", "\\"), safe=""),
+                "double": quote_plus(quote_plus(str(mcp_work), safe=""), safe=""),
+            }[encoding]
+            private_fragments.append(path)
+            text = json.dumps({"answer": "2309.02612", "sources": [url], spelling: f"{prefix}{path}{suffix}",
+                               "operator": f"{prefix}{spelling}{suffix}"})
+            if encoding == "json":
+                escaped = r"\u0050rivate Operator"
+                text = text.replace(username, escaped)
+                private_fragments.append(escaped)
+            return SimpleNamespace(text=text,
                                    raw={"choices": [{"message": {"strata_mcp": trace}}]}, usage={})
 
         yield "strata-mcp@test", job["model"], "unused", complete, {}
 
     def check(work, job, checkpoint, result):
         output, = job["outputs"]
-        assert subject.json_read(work / "copy" / output)["[redacted]"] == "Workspace [redacted]"
-        assert spelling not in (work / "candidate.patch").read_text(encoding="utf-8")
+        assert subject.json_read(work / "copy" / output) == expected
         with monkeypatch.context() as inside:
             inside.chdir(work / "copy")
             result.exit_code = judge.research_check("arxiv-roformer", output)
@@ -1068,9 +1094,11 @@ def test_strata_mcp_redacts_final_answer_before_generating_patch(queue, monkeypa
     assert runner(queue, events=[], model=worker_model, check=check).run_job(queue.jobs()[0]) == "PASS"
     record, = queue.records()
     saved, = queue.patches.glob("*.patch")
-    assert username not in json.dumps(record) and spelling not in record["raw_output"]
+    assert json.loads(record["raw_output"]) == expected
     assert saved.read_bytes() == record["patch"].encode()
-    assert b"[redacted]" in saved.read_bytes() and username.encode() not in saved.read_bytes()
+    assert expected["[redacted]"] in record["patch"]
+    for stored in (record["raw_output"], record["patch"], queue.history.read_text(encoding="utf-8")):
+        assert all(private not in stored for private in private_fragments)
 
 
 def test_released_span_evaluation_records_length_stop_before_judging(queue, monkeypatch, worker_model):

@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote, quote_plus
 
 import pytest
 
@@ -76,7 +77,8 @@ def test_guard_proxy_forwards_public_calls_with_only_allowed_node_environment(tm
         "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': answer}), flush=True)\n",
         encoding="utf-8",
     )
-    pattern = dsh_local.local_path_pattern(tmp_path)
+    private_path = r"C:\Synthetic\Private Workspace"
+    pattern = dsh_local.local_path_pattern(private_path)
     guard = tmp_path / "mcp-guard.json"
     guard.write_text(json.dumps({
         "command": [sys.executable, "-I", "-B", str(fake_node)],
@@ -88,15 +90,25 @@ def test_guard_proxy_forwards_public_calls_with_only_allowed_node_environment(tm
         {"id": 2, "method": "tools/list"},
         {"id": 3, "method": "tools/call", "params": {"name": "web_fetch", "arguments": {"url": ARXIV}}},
         {"id": 4, "method": "tools/call", "params": {"name": "web_search", "arguments": {"queries": [username]}}},
-        {"id": 5, "method": "tools/call", "params": {"name": "web_fetch", "arguments": {str(tmp_path): "public"}}},
+        {"id": 5, "method": "tools/call", "params": {"name": "web_fetch", "arguments": {private_path: "public"}}},
     ]
+    encoded_paths = [
+        quote_plus(private_path, safe="/\\"),
+        quote(private_path.replace("\\", "/"), safe=""),
+        quote(private_path, safe=""),
+        quote_plus(quote_plus(private_path)),
+    ]
+    for call_id, encoded in enumerate(encoded_paths, start=6):
+        requests.append({"id": call_id, "method": "tools/call", "params": {
+            "name": "web_fetch", "arguments": {"url": f"https://example.org/?q={encoded}"},
+        }})
     result = subprocess.run(
         [sys.executable, "-I", "-B", mcp_guard_proxy.__file__, str(guard)],
         input=b"".join(json.dumps(dict(request, jsonrpc="2.0")).encode() + b"\n" for request in requests),
         capture_output=True, check=True, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     replies = [json.loads(line) for line in result.stdout.splitlines()]
-    assert len(replies) == 5
+    assert len(replies) == len(requests)
     by_id = {reply["id"]: reply["result"] for reply in replies}
     assert by_id[1]["method"] == "initialize" and by_id[2]["method"] == "tools/list"
     assert by_id[3]["arguments"] == requests[2]["params"]
@@ -104,7 +116,7 @@ def test_guard_proxy_forwards_public_calls_with_only_allowed_node_environment(tm
     assert "MCP_DEEPSEEK_FETCH_URL" not in env_names
     assert by_id[3]["settings"] == {"MCP_SEARCH_ENGINE": "auto", "MCP_BROWSER_FETCH": "false"}
     assert env_names - by_id[3]["settings"].keys() <= mcp_guard_proxy.NODE_ENV_NAMES
-    assert all(by_id[call]["isError"] is True for call in (4, 5))
+    assert all(by_id[request["id"]].get("isError") is True for request in requests[3:])
     assert mcp.blocked_reason(tmp_path) == mcp_guard_proxy.BLOCK_REASON
     assert (tmp_path / mcp_guard_proxy.BLOCK_FILE).read_bytes() == b""
     assert username.encode() not in result.stdout + result.stderr

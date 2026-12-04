@@ -11,7 +11,7 @@ import sys
 import time
 from urllib.error import URLError
 
-from scripts import devenv_vars, mcp_guard_proxy
+from scripts import devenv_vars, dsh_local, mcp_guard_proxy
 from scripts.idle_local_ai_checks import url_key
 
 
@@ -26,8 +26,6 @@ class StartupError(RuntimeError):
 
 
 def research_config(base, port, work):
-    from scripts import dsh_local
-
     node = shutil.which("node")
     if node is None:
         raise StartupError("Node.js executable 'node' was not found on PATH")
@@ -89,7 +87,7 @@ def redact_reply(text, local_paths):
         text = json.dumps(json.loads(text), ensure_ascii=False)
     except ValueError:
         pass
-    return local_paths.sub("[redacted]", text)
+    return dsh_local.redact_research(text, local_paths)
 
 
 @contextmanager
@@ -146,8 +144,6 @@ def serving(work, profile):
 
 
 def research_trace(events, local_paths=None):
-    from scripts import dsh_local
-
     calls = {}
     counts = Counter()
     urls = {}
@@ -162,10 +158,9 @@ def research_trace(events, local_paths=None):
             counts[name] += 1
             calls[call_id] = (name, item.get("arguments"))
             # Scan every tool call, including argument keys and nested values.
-            if local_paths is not None and reason is None:
-                arguments = json.dumps(item.get("arguments"), ensure_ascii=False)
-                if local_paths.search(arguments):
-                    reason = dsh_local.FETCH_PATH_LEAK if "fetch" in name else dsh_local.SEARCH_PATH_LEAK
+            if (local_paths is not None and reason is None
+                    and dsh_local.has_local_path(item.get("arguments"), local_paths)):
+                reason = dsh_local.FETCH_PATH_LEAK if "fetch" in name else dsh_local.SEARCH_PATH_LEAK
         elif item.get("event") == "result" and call_id in calls:
             name, arguments = calls.pop(call_id)
             if item.get("ok") is True and not item.get("skipped"):
@@ -182,5 +177,6 @@ def research_trace(events, local_paths=None):
         trace["reason"] = reason
     if local_paths is not None:
         trace = dsh_local.redact_research(trace, local_paths)
-        trace["tool_calls"] = {local_paths.sub("[redacted]", tool): count for tool, count in trace["tool_calls"].items()}
+        trace["tool_calls"] = {dsh_local.redact_research(tool, local_paths): count
+                               for tool, count in trace["tool_calls"].items()}
     return trace

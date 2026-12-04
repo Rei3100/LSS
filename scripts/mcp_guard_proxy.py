@@ -7,6 +7,10 @@ import subprocess
 import sys
 import threading
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import dsh_local
+
 
 BLOCK_FILE = "mcp-path-blocked"
 BLOCK_REASON = "MCP tool call blocked: arguments contained a local path or user name"
@@ -33,7 +37,7 @@ def forward_requests(source, target, send, local_paths, blocked):
             if message.get("method") == "tools/call":
                 params = message.get("params")
                 arguments = params.get("arguments") if isinstance(params, dict) else None
-                if local_paths.search(json.dumps(arguments, ensure_ascii=False)):
+                if dsh_local.has_local_path(arguments, local_paths):
                     blocked.touch()
                     if "id" in message:
                         response = {"jsonrpc": "2.0", "id": message["id"], "result": {
