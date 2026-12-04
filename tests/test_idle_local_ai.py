@@ -813,8 +813,11 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         value, source = "2309.02612", "https://arxiv.org/abs/2309.02612"
     answer = {"answer": value, "sources": [unreturned if cite_only_argument else source]}
     trace = [
+        # A URL in a search query is not a page the model read; the fetched page is.
         {"event": "call", "id": "1", "name": "exa__web_search_exa", "arguments": {"query": unreturned}},
-        {"event": "result", "id": "1", "ok": True, "text": f"URL: {source}"},
+        {"event": "result", "id": "1", "ok": True, "text": f"URL: {unreturned}"},
+        {"event": "call", "id": "2", "name": "parallel__web_fetch", "arguments": {"urls": [source]}},
+        {"event": "result", "id": "2", "ok": True, "text": "page"},
     ]
     trial = next(item for item in BUNDLED_JOBS if item["id"] == f"research-{judge_kind}-mcp")
 
@@ -869,8 +872,8 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     assert subject.json_read(profile) == base
     record, = queue.records()
     assert record["engine"] == f"strata-mcp@{runtime.PIN['engine']}"
-    assert record["returned_urls"] == [source] and record["search_completed"]
-    assert record["tool_calls"] == {"exa__web_search_exa": 1}
+    assert record["fetched_urls"] == [source] and record["search_completed"]
+    assert record["tool_calls"] == {"exa__web_search_exa": 1, "parallel__web_fetch": 1}
     assert json.loads(record["raw_output"]) == answer and record["tokens"] == 120
     assert datetime.fromisoformat(record["run_started_at"]).utcoffset().total_seconds() == 0
     if judge_kind == "llama-release":
@@ -897,6 +900,8 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
         {"event": "result", "id": "search", "ok": True, "text": json.dumps({"results": [{"url": source}]})},
         {"event": "call", "id": "leak", "name": tool, "arguments": arguments},
         {"event": "result", "id": "leak", "ok": False, "text": "Tool failed"},
+        {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [source]}},
+        {"event": "result", "id": "read", "ok": True, "text": "page"},
     ]
 
     def complete(*args, **kwargs):
@@ -917,8 +922,10 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
     assert run.run_job(queue.jobs()[0]) == "FAIL"
     record, = queue.records()
     assert record["reason"] == (dsh_local.SEARCH_PATH_LEAK if tool.startswith("exa__") else dsh_local.FETCH_PATH_LEAK)
-    assert record["returned_urls"] == [source.replace(username, "[redacted]")]
-    assert record["tool_calls"] == {"parallel__web_search": 1, tool: 1}
+    assert record["fetched_urls"] == [source.replace(username, "[redacted]")]
+    assert record["tool_calls"] == ({"parallel__web_search": 1, "parallel__web_fetch": 1, tool: 1}
+                                    if tool != "parallel__web_fetch" else
+                                    {"parallel__web_search": 1, "parallel__web_fetch": 2})
     assert record["search_completed"] and not record["requeued"]
     assert record["patch"] is None and record["judge"]["exit_code"] is None
     assert username not in json.dumps(record) and "[redacted]" in record["raw_output"]
@@ -942,7 +949,7 @@ def test_strata_mcp_timeout_records_available_trial_metadata(queue, monkeypatch,
     record, = queue.records()
     assert record["reason"] == "model timeout" and record["engine"] == "strata-mcp@test"
     assert record["run_started_at"] and record["latest_at_start"] == "b101"
-    assert record["tool_calls"] == {} and record["returned_urls"] == []
+    assert record["tool_calls"] == {} and record["fetched_urls"] == []
     assert not record["requeued"] and not queue.jobs()
 
 

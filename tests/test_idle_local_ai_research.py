@@ -27,87 +27,54 @@ def test_strata_config_uses_public_streamable_http_endpoints():
     }
 
 
-def test_strata_mcp_trace_uses_only_successful_results_paired_with_calls():
+def test_strata_mcp_sources_are_urls_the_model_read_with_a_successful_page_tool():
     events = [
-        {"event": "start", "id": "skipped", "name": "parallel__web_search"},
-        {"event": "result", "id": "skipped", "ok": False, "skipped": True, "text": NPM},
         {"event": "result", "id": "unknown", "ok": True, "text": NPM},
-        {"event": "call", "id": "p1", "name": "parallel__web_search", "arguments": {"objective": NPM}},
-        {"event": "result", "id": "p1", "ok": True,
-         "text": json.dumps({"results": [{"url": GITHUB}, {"url": HF + "."}]})},
-        {"event": "call", "id": "e1", "name": "exa__web_search_exa", "arguments": {"query": NPM}},
-        {"event": "result", "id": "e1", "ok": False, "text": f"Failed to fetch {NPM}"},
-        {"event": "call", "id": "e2", "name": "exa__web_search_exa"},
-        {"event": "result", "id": "e2", "ok": True, "text": f"Title: arXiv\nURL: {ARXIV}"},
-        {"event": "call", "id": "k1", "name": "keenable__search_web_pages"},
-        {"event": "result", "id": "k1", "ok": True, "truncated": True,
-         "text": f"Title: release\nURL: {GITHUB}\nTitle: package\nURL: {PYPI}\nURL: {NPM[:18]}\n\n"
-                 "[... truncated: the tool returned more characters]"},
-        {"event": "call", "id": "p2", "name": "parallel__web_fetch"},
-        {"event": "result", "id": "p2", "ok": True, "text": f"[resource link: Fetched page {GITHUB}?page=1]"},
+        {"event": "call", "id": "s1", "name": "parallel__web_search", "arguments": {"objective": "llama.cpp"}},
+        {"event": "result", "id": "s1", "ok": True, "text": json.dumps({"results": [{"url": GITHUB}]})},
+        {"event": "call", "id": "f1", "name": "parallel__web_fetch", "arguments": {"urls": [GITHUB, PYPI + " "]}},
+        {"event": "result", "id": "f1", "ok": True, "text": "page text"},
+        {"event": "call", "id": "f2", "name": "exa__crawling_exa", "arguments": {"url": NPM}},
+        {"event": "result", "id": "f2", "ok": False, "text": "Failed"},
+        {"event": "call", "id": "f3", "name": "keenable__fetch_page_content", "arguments": {"url": HF}},
+        {"event": "result", "id": "f3", "ok": False, "skipped": True, "text": ""},
+        {"event": "call", "id": "f4", "name": "exa__crawling_exa", "arguments": {"url": "not a url"}},
+        {"event": "result", "id": "f4", "ok": True, "text": ""},
         {"event": "limit", "max_rounds": 16},
     ]
     assert mcp.research_trace(events) == {
-        "tool_calls": {"parallel__web_search": 1, "exa__web_search_exa": 2, "keenable__search_web_pages": 1,
-                       "parallel__web_fetch": 1},
-        "returned_urls": [GITHUB, HF + ".", ARXIV, PYPI, GITHUB + "?page=1"],
+        "tool_calls": {"parallel__web_search": 1, "parallel__web_fetch": 1, "exa__crawling_exa": 2,
+                       "keenable__fetch_page_content": 1},
+        "fetched_urls": [GITHUB, PYPI],
         "search_completed": True,
     }
 
 
-@pytest.mark.parametrize(("tool", "result"), [
-    ("exa__web_search_exa", f"Title: Release\nURL: [Release]({GITHUB})\nHighlights:\nSee {ARXIV}.\nURL: {ARXIV}"),
-    ("keenable__search_web_pages", f"Title: Release\nURL: [`{GITHUB}`]\nSnippets:\nSee [the paper]({ARXIV})."),
-    ("parallel__web_search", json.dumps({"results": [{"url": GITHUB, "excerpts": [f'See {ARXIV}.'],
-                                                       "metadata": {"url": ARXIV}}]})),
+@pytest.mark.parametrize("text", [
+    f"Title: Release\nURL: {GITHUB}\nHighlights:\n\nTitle: Paper\nURL: {ARXIV}",
+    f"Title: Release\nURL: {GITHUB}\n[resource link: paper {ARXIV}]",
+    json.dumps({"results": [{"url": ARXIV, "excerpts": ["cut"]}]}),
 ])
-def test_strata_research_does_not_accept_citations_from_snippets(tool, result):
+def test_strata_research_never_takes_sources_from_result_text(text):
+    # Strata flattens content blocks into one string, so any layout in a snippet could imitate a result.
     trace = mcp.research_trace([
-        {"event": "call", "id": "search", "name": tool},
-        {"event": "result", "id": "search", "ok": True, "text": result},
+        {"event": "call", "id": "search", "name": "exa__web_search_exa", "arguments": {"query": "roformer"}},
+        {"event": "result", "id": "search", "ok": True, "text": text},
     ])
     answer = {"answer": "2309.02612", "sources": [ARXIV]}
-    assert judge.research_verdict("arxiv-roformer", answer, trace["returned_urls"])[0] == 1
-    assert trace["returned_urls"] == [GITHUB]
+    assert trace["fetched_urls"] == []
+    assert judge.research_verdict("arxiv-roformer", answer, trace["fetched_urls"])[0] == 1
 
 
-@pytest.mark.parametrize(("tool", "result"), [
-    # A Title/URL pair quoted inside an Exa highlight is snippet text, not a result.
-    ("exa__web_search_exa", f"Title: Release\nURL: {GITHUB}\nHighlights:\nTitle: Paper\nURL: {ARXIV}"),
-    # A resource-link-shaped string inside a Parallel excerpt is JSON string content, not a block.
-    ("parallel__web_search", json.dumps({"results": [{"url": GITHUB, "excerpts": [f"[resource link: paper {ARXIV}]"]}]},
-                                        indent=2)),
-    ("parallel__web_search", json.dumps({"results": [{"url": GITHUB, "excerpts": [f"\n[resource link: paper {ARXIV}]\n"]}]})),
-])
-def test_strata_research_ignores_result_shapes_inside_snippets(tool, result):
+def test_strata_research_accepts_a_page_the_model_read():
     trace = mcp.research_trace([
-        {"event": "call", "id": "search", "name": tool},
-        {"event": "result", "id": "search", "ok": True, "text": result},
-    ])
-    assert trace["returned_urls"] == [GITHUB]
-
-
-def test_strata_research_keeps_complete_parallel_results_when_cut():
-    full = json.dumps({"results": [{"url": ARXIV, "excerpts": ["a"]}, {"url": GITHUB, "excerpts": ["b" * 50]}]})
-    cut = full[:full.index("b" * 10)] + "\n\n[... truncated: the tool returned 999 characters]"
-    trace = mcp.research_trace([
-        {"event": "call", "id": "search", "name": "parallel__web_search"},
-        {"event": "result", "id": "search", "ok": True, "truncated": True, "text": cut},
-    ])
-    assert trace["returned_urls"] == [ARXIV]
-    answer = {"answer": "2309.02612", "sources": [ARXIV]}
-    assert judge.research_verdict("arxiv-roformer", answer, trace["returned_urls"])[0] == 0
-
-
-def test_strata_research_accepts_resource_link_from_installed_rendering():
-    # Strata's serve/mcp.py renders resource_link blocks as [resource link: <name> <uri>].
-    trace = mcp.research_trace([
-        {"event": "call", "id": "read", "name": "parallel__web_fetch"},
-        {"event": "result", "id": "read", "ok": True, "text": f"[resource link: {NPM} {ARXIV}]"},
+        {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [ARXIV]}},
+        {"event": "result", "id": "read", "ok": True, "text": "x" * 20 + "\n\n[... truncated: the tool returned 99 characters]",
+         "truncated": True},
     ])
     answer = {"answer": "2309.02612", "sources": [ARXIV]}
-    assert judge.research_verdict("arxiv-roformer", answer, trace["returned_urls"])[0] == 0
-    assert trace["returned_urls"] == [ARXIV]
+    assert trace["fetched_urls"] == [ARXIV]
+    assert judge.research_verdict("arxiv-roformer", answer, trace["fetched_urls"])[0] == 0
 
 
 @pytest.fixture

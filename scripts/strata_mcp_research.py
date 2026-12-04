@@ -79,83 +79,23 @@ def serving(work, profile):
     raise StartupError("Strata MCP server did not become healthy within 1200 seconds")
 
 
-# Strata's serve/mcp.py renders an MCP resource_link block as "[resource link: <name> <uri>]".
-RESOURCE_LINK = re.compile(r"\[resource link: (?:[^\]\n]* )?(https?://[^\s\]]+)\]")
-MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^\s)]+)\)")
+# A source counts only when the model read the page itself: the URL it passed to a page-reading tool
+# whose call succeeded. Search result text is not parsed, because Strata flattens every content block
+# into one string and a snippet can imitate any result layout.
+PAGE_TOOL = re.compile(r"(?:fetch|crawl|scrape|read_page|page_content|get_page)", re.IGNORECASE)
 
 
-def source_url(value):
-    """Return the URL a provider gives as a result's own address, or None."""
-    value = value.strip()
-    link = MARKDOWN_LINK.fullmatch(value)
-    if link:
-        value = link[1]
-    value = value.strip("[]<>`* ")
-    match = URL_PATTERN.fullmatch(value)
-    if match and url_key(value) is not None:
-        return value
-    return None
-
-
-SNIPPET_HEADINGS = {"Highlights", "Text", "Summary", "Snippets", "Excerpts", "Content"}
-
-
-def parallel_result_urls(text):
-    start = re.search(r'"results"\s*:\s*\[', text)
-    if not start:
-        return
-    decoder = json.JSONDecoder()
-    position = start.end()
-    while True:
-        while position < len(text) and text[position] in " \t\r\n,":
-            position += 1
-        if position >= len(text) or text[position] != "{":
-            return
-        try:
-            item, position = decoder.raw_decode(text, position)
-        except ValueError:
-            return  # cut by the result limit
-        if isinstance(item, dict) and isinstance(item.get("url"), str) and source_url(item["url"]):
-            yield item["url"].strip()
-
-
-def result_urls(result):
-    """Yield each result's own source URL; URLs quoted inside snippets do not count as returned sources."""
-    text = result.get("text")
-    if not isinstance(text, str):
-        return
-    truncated = result.get("truncated") is True
-    if truncated:
-        text = text.rsplit("\n\n[... truncated:", 1)[0]
-    lines = text.split("\n")
-    # Strata joins content blocks with newlines; a resource_link block is a whole line of its own.
-    for line in lines:
-        link = RESOURCE_LINK.fullmatch(line.strip())
-        if link and url_key(link[1]) is not None:
-            yield link[1]
-    if text.lstrip().startswith("{"):
-        # Parallel returns {"results": [{"url": ...}, ...]}; nested metadata URLs and excerpts are not the
-        # result's address. Decode result objects one by one so a result cut by Strata's limit drops alone.
-        yield from parallel_result_urls(text)
-        return
-    # Exa and Keenable list each result as a "Title:" line followed by its "URL:" line. Inside a snippet
-    # section a "Title:" starts a new result only after a blank line.
-    expecting = True
-    in_snippet = False
-    for index, line in enumerate(lines):
-        if line.startswith("Title:"):
-            if in_snippet and (index == 0 or lines[index - 1].strip()):
-                continue
-            expecting, in_snippet = True, False
-        elif line.rstrip(":") in SNIPPET_HEADINGS or line.split(":", 1)[0] in SNIPPET_HEADINGS:
-            expecting, in_snippet = False, True
-        elif expecting and not in_snippet and line.startswith("URL:"):
-            expecting = False
-            if truncated and index == len(lines) - 1:
-                continue  # the line may have been cut by Strata's result limit
-            url = source_url(line[4:])
-            if url:
-                yield url
+def argument_urls(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if URL_PATTERN.fullmatch(value) and url_key(value) is not None:
+            yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from argument_urls(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from argument_urls(item)
 
 
 def research_trace(events, local_paths=None):
@@ -173,18 +113,19 @@ def research_trace(events, local_paths=None):
         name = item.get("name")
         if item.get("event") == "call" and isinstance(name, str):
             counts[name] += 1
-            calls[call_id] = name
+            calls[call_id] = (name, item.get("arguments"))
             # Every MCP tool here reaches the network, so any argument (key or value) counts.
             if local_paths is not None and reason is None:
                 arguments = json.dumps(item.get("arguments"), ensure_ascii=False)
                 if local_paths.search(arguments):
                     reason = dsh_local.FETCH_PATH_LEAK if "fetch" in name else dsh_local.SEARCH_PATH_LEAK
         elif item.get("event") == "result" and call_id in calls:
-            name = calls.pop(call_id)
+            name, arguments = calls.pop(call_id)
             if item.get("ok") is True and not item.get("skipped"):
-                urls.update(dict.fromkeys(result_urls(item)))
+                if PAGE_TOOL.search(name):
+                    urls.update(dict.fromkeys(argument_urls(arguments)))
                 search_completed |= name in SEARCH_TOOLS
-    trace = {"tool_calls": dict(counts), "returned_urls": list(urls), "search_completed": search_completed}
+    trace = {"tool_calls": dict(counts), "fetched_urls": list(urls), "search_completed": search_completed}
     if reason:
         trace["reason"] = reason
     if local_paths is not None:

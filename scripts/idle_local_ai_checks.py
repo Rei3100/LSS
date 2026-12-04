@@ -362,7 +362,7 @@ def research_check(kind, output):
     latest_at_start = receipt.get("latest_at_start")
     if kind == "npm-dsh" and "latest_at_start" not in receipt:
         latest_at_start = receipt.get("npm_latest_at_start")
-    source_urls = receipt.get("returned_urls", receipt.get("fetched_urls", []))
+    source_urls = receipt.get("fetched_urls", [])
     code, reason = research_verdict(kind, data, source_urls, latest_at_start=latest_at_start)
     if reason:
         print(reason, file=sys.stderr if code else sys.stdout)
