@@ -445,5 +445,103 @@
     },
     "copy_files": [],
     "max_tokens": 1024
+  },
+  {
+    "id": "research-llama-release",
+    "kind": "research",
+    "engine": "dsh",
+    "model": "general",
+    "input": {
+      "prompt": "What is the latest release tag of the ggml-org/llama.cpp GitHub repository? Include the full tag.",
+      "answer_format": "Put only the full release tag in the answer string. Include a sources list of URL strings.",
+      "files": []
+    },
+    "outputs": ["trial-results/research-llama-release.json"],
+    "check": {"argv": ["{python}", "-B", "scripts/idle_local_ai_checks.py", "research", "llama-release", "trial-results/research-llama-release.json"]},
+    "copy_files": ["scripts/idle_local_ai_checks.py"]
+  },
+  {
+    "id": "research-pypi-audio-separator",
+    "kind": "research",
+    "engine": "dsh",
+    "model": "general",
+    "input": {
+      "prompt": "What is the latest published version of the PyPI package audio-separator?",
+      "answer_format": "Put only the version in the answer string. Include a sources list of URL strings.",
+      "files": []
+    },
+    "outputs": ["trial-results/research-pypi-audio-separator.json"],
+    "check": {"argv": ["{python}", "-B", "scripts/idle_local_ai_checks.py", "research", "pypi-audio-separator", "trial-results/research-pypi-audio-separator.json"]},
+    "copy_files": ["scripts/idle_local_ai_checks.py"]
+  },
+  {
+    "id": "research-arxiv-roformer",
+    "kind": "research",
+    "engine": "dsh",
+    "model": "general",
+    "input": {
+      "prompt": "What is the arXiv identifier of the paper Music Source Separation with Band-Split RoPE Transformer?",
+      "answer_format": "Put only the arXiv identifier in the answer string. Include a sources list of URL strings.",
+      "files": []
+    },
+    "outputs": ["trial-results/research-arxiv-roformer.json"],
+    "check": {"argv": ["{python}", "-B", "scripts/idle_local_ai_checks.py", "research", "arxiv-roformer", "trial-results/research-arxiv-roformer.json"]},
+    "copy_files": ["scripts/idle_local_ai_checks.py"]
+  },
+  {
+    "id": "research-hf-whisper-license",
+    "kind": "research",
+    "engine": "dsh",
+    "model": "general",
+    "input": {
+      "prompt": "Which license is declared on the Hugging Face model card for openai/whisper-large-v3?",
+      "answer_format": "Put only the license identifier in the answer string. Include a sources list of URL strings.",
+      "files": []
+    },
+    "outputs": ["trial-results/research-hf-whisper-license.json"],
+    "check": {"argv": ["{python}", "-B", "scripts/idle_local_ai_checks.py", "research", "hf-whisper-license", "trial-results/research-hf-whisper-license.json"]},
+    "copy_files": ["scripts/idle_local_ai_checks.py"]
+  },
+  {
+    "id": "research-npm-dsh",
+    "kind": "research",
+    "engine": "dsh",
+    "model": "general",
+    "input": {
+      "prompt": "What is the latest version of the npm package @deepseek-ai/dsh?",
+      "answer_format": "Put only the version in the answer string. Include a sources list of URL strings.",
+      "files": []
+    },
+    "outputs": ["trial-results/research-npm-dsh.json"],
+    "check": {"argv": ["{python}", "-B", "scripts/idle_local_ai_checks.py", "research", "npm-dsh", "trial-results/research-npm-dsh.json"]},
+    "copy_files": ["scripts/idle_local_ai_checks.py"]
+  },
+  {
+    "id": "research-llama-release-ja",
+    "kind": "research",
+    "engine": "dsh",
+    "model": "general",
+    "input": {
+      "prompt": "Summarize what changed in the newest ggml-org/llama.cpp GitHub release. Write the answer in Japanese in at least two sentences and cite the GitHub release page for that specific tag. Name at least one concrete change from the release notes with its PR or issue number, or an identifier of at least five ASCII characters from the notes.",
+      "files": []
+    },
+    "outputs": ["trial-results/research-llama-release-ja.json"],
+    "check": {"argv": ["{python}", "-B", "scripts/idle_local_ai_checks.py", "research", "llama-release-ja", "trial-results/research-llama-release-ja.json"]},
+    "copy_files": ["scripts/idle_local_ai_checks.py"]
+  },
+  {
+    "id": "research-self-setup",
+    "kind": "research",
+    "engine": "dsh",
+    "model": "general",
+    "input": {
+      "prompt": "Research how a local model on this machine (Windows 11, one consumer NVIDIA GPU, 31 GB RAM, served by Strata's OpenAI-compatible server, driven headless by DeepSeek Harness with the dsh-free-search plugin) can do web research best. Compare at least: (a) dsh + dsh-free-search as now, (b) running a web-search MCP server (including dsh-free-search's MCP-related options, if any) and connecting it to Strata or to another agent harness directly, (c) other open-source local agent harnesses with web search. Also find concrete ways to raise this setup's research quality and speed.",
+      "answer_format": "Include at least three options (each with nonempty name, how_it_works, pros, cons, and sources), a nonempty recommendation, at least two performance_tips (each with nonempty tip, expected_effect, and sources), and unknowns. Use distinct option names, how_it_works descriptions, and tip texts. Mention dsh or DeepSeek Harness in at least one how_it_works description and MCP in at least one. Every option and tip must cite a URL fetched in this run. Cite at least three distinct fetched URLs from at least two hosts.",
+      "files": []
+    },
+    "outputs": ["trial-results/research-self-setup.json"],
+    "check": {"argv": ["{python}", "-B", "scripts/idle_local_ai_checks.py", "research", "self-setup", "trial-results/research-self-setup.json"]},
+    "copy_files": ["scripts/idle_local_ai_checks.py"],
+    "max_tokens": 4096
   }
 ]

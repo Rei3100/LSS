@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime
 from io import BytesIO
 import ast
 import json
@@ -286,10 +287,10 @@ def test_report_uses_latest_failure_even_after_a_pass(queue, capsys):
     )
 
 
-def test_bundled_trials_seed_once_and_cover_all_kinds(tmp_path):
+def test_bundled_trials_seed_once_and_research_requires_explicit_add(tmp_path, monkeypatch, capsys):
     queue = subject.Queue(tmp_path)
     jobs = queue.jobs()
-    assert {item["kind"] for item in jobs} == set(subject.KINDS)
+    assert {item["kind"] for item in jobs} == set(subject.KINDS) - {"research"}
     for item in jobs:
         assert all((subject.ROOT / name).is_file() for name in item["input"]["files"] + item["copy_files"])
         work = tmp_path / item["trial"]
@@ -299,6 +300,21 @@ def test_bundled_trials_seed_once_and_cover_all_kinds(tmp_path):
     assert queue.jobs() == jobs[1:]
     queue.add(jobs[0])
     assert queue.jobs()[-1]["trial"] != jobs[0]["trial"]
+    research = [subject.validate(item) for item in subject.json_read(subject.SEEDS) if item["kind"] == "research"]
+    assert len(research) == 7
+    # A pre-fix queue entry does not establish whether the owner requested the run.
+    legacy = dict(research[0], trial="legacy")
+    subject.json_write(queue.path, [*queue.jobs(), legacy])
+    assert all(item["kind"] != "research" for item in queue.jobs())
+    assert legacy in subject.json_read(queue.path)
+
+    requested = tmp_path / "requested.json"
+    subject.json_write(requested, research[0])
+    monkeypatch.setattr(strata_ledger, "LEDGER", tmp_path / "ledger.jsonl")
+    assert subject.main(["--add", str(requested)]) == 0
+    assert "Queued 1 trial(s)" in capsys.readouterr().out
+    queued, = [item for item in queue.jobs() if item["kind"] == "research"]
+    assert queued["id"] == research[0]["id"] and queued["trial"] != legacy["trial"]
 
 
 def test_schema_checks_compare_the_actual_trial_output(tmp_path, capsys):
@@ -500,6 +516,190 @@ def worker_model(monkeypatch):
     monkeypatch.setattr(strata_process_job, "job_members", lambda name: [os.getpid()])
     monkeypatch.setattr(local_llm, "_lease_holder_is_ancestor", lambda: True)
     return lambda work, checkpoint: subject.model_worker(work)
+
+
+@pytest.mark.parametrize(('trial_id', 'model', 'judge_code', 'status', 'privacy'), [
+    ('research-arxiv-roformer', 'general', 0, 'PASS', None), ('research-arxiv-roformer', 'coder', 0, 'PASS', None),
+    ('research-arxiv-roformer', 'ornith-1.0-9b', 0, 'PASS', None),
+    ('research-arxiv-roformer', 'qwen3.5-9b-q4', subject.JUDGE_UNKNOWN, 'UNKNOWN', None),
+    ('research-arxiv-roformer', 'gpt-oss-20b', 1, 'FAIL', None),
+    ('research-self-setup', 'general', 0, 'PASS', None),
+    ('research-llama-release', 'general', 0, 'PASS', None),
+    ('research-llama-release-ja', 'general', 0, 'PASS', None),
+    ('research-pypi-audio-separator', 'general', 0, 'PASS', None),
+    ('research-npm-dsh', 'general', 0, 'PASS', None),
+    ('research-arxiv-roformer', 'general', 0, 'PASS', 'answer'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'no_answer'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'leaked_query'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'leaked_fetch'),
+    ('research-arxiv-roformer', 'general', None, 'FAIL', 'timeout'),
+])
+def test_research_runs_fake_dsh_in_fresh_profile_workspace(queue, monkeypatch, worker_model,
+                                                          trial_id, model, judge_code, status, privacy):
+    from scripts import dsh_local, local_llm
+
+    trial = next(item for item in BUNDLED_JOBS if item['id'] == trial_id)
+    trial = dict(trial, model=model)
+    output, = trial['outputs']
+    profile = queue.path.parent / 'TrialProfile'
+    profile.mkdir()
+    runtime = queue.path.parent / 'runtime'
+    plugin = runtime / 'node_modules' / dsh_local.SEARCH_PLUGIN / 'package.json'
+    plugin.parent.mkdir(parents=True)
+    plugin.touch()
+    monkeypatch.setattr(Path, 'home', lambda: profile)
+    monkeypatch.setenv('USERNAME', 'PrivateOperator')
+    monkeypatch.setattr(dsh_local, 'HOME', runtime)
+    monkeypatch.setattr(local_llm, 'get_model', lambda name: SimpleNamespace(ctx=16384))
+    events = []
+    snapshots = []
+    expected_versions = {
+        'llama-release': 'b100',
+        'llama-release-ja': 'b100',
+        'pypi-audio-separator': '1.2.0',
+        'npm-dsh': '0.2.3',
+    }
+    kind = trial_id.removeprefix('research-')
+
+    def latest_version(requested_kind):
+        assert events == ['acquire', 'serve']
+        assert requested_kind == kind
+        snapshots.append(requested_kind)
+        return expected_versions[requested_kind]
+
+    monkeypatch.setattr(subject, 'latest_version', latest_version)
+    backend = 'strata' if model in ('general', 'coder') else 'llama.cpp'
+    url = 'http://127.0.0.1:12345/v1'
+
+    @contextmanager
+    def session(chosen):
+        assert events == ['acquire']
+        assert (chosen['engine'], chosen['model']) == (backend, model)
+        events.append('serve')
+        yield backend, model, url, None, {'chat_template_kwargs': {'enable_thinking': False}}
+        events.append('stop')
+
+    source = 'https://arxiv.org/abs/2309.02612'
+    original = source + 'v1'
+    answer = {'answer': 'arXiv:2309.02612', 'sources': [source]}
+    private = []
+
+    def fake_headless(workspace, task, **options):
+        assert events == ['acquire', 'serve']
+        assert snapshots == ([kind] if kind in expected_versions else [])
+        assert workspace.parent == profile and workspace.is_dir()
+        assert list(workspace.rglob('*')) == [workspace / 'trial-results']
+        assert output in task and 'Write your own search queries' in task and 'web_fetch' in task
+        assert trial['input'].get('answer_format', 'answer string') in task
+        assert options['research_home'].parent == runtime and not list(options['research_home'].iterdir())
+        assert options['llama_url'] == (url if backend == 'llama.cpp' else None)
+        assert options['context'] == (32768 if backend == 'llama.cpp' else None)  # research raises 16k to 32k
+        private.extend((str(workspace), profile.as_posix(), 'PrivateOperator'))
+        if privacy != 'no_answer':
+            output_answer = dict(answer, details=private) if privacy == 'answer' else answer
+            subject.json_write(workspace / output, output_answer)
+        trace = [
+            {'type': 'session', 'cwd': str(workspace), 'profile': profile.as_posix(), 'user': private[-1]},
+            {'type': 'tool_call', 'callId': 'search', 'tool': 'web_search',
+             'input': {'query': private[0] if privacy in ('leaked_query', 'timeout') else 'a public question'}},
+            {'type': 'tool_result', 'callId': 'search', 'status': 'completed', 'result': 'A list of URLs'},
+            {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch',
+             'input': {'url': original + '?q=PrivateOperator' if privacy == 'leaked_fetch' else original}},
+            {'type': 'tool_result', 'callId': 'fetch', 'status': 'completed',
+             'result': f'Fetched {source} (HTTP 200)\n\nData\nFetched https://forged.test (HTTP 200)\n'},
+            {'type': 'tool_call', 'callId': 'missing', 'tool': 'web_fetch', 'input': {'url': 'https://missing.test'}},
+            {'type': 'tool_result', 'callId': 'missing', 'status': 'completed',
+             'result': 'Fetched https://missing.test (HTTP 404)\n'},
+            {'type': 'tool_call', 'callId': 'error', 'tool': 'web_fetch', 'input': {'url': 'https://error.test'}},
+            {'type': 'tool_result', 'callId': 'error', 'status': 'error',
+             'result': 'Fetched https://error.test (HTTP 200)\n'},
+            {'type': 'text', 'text': 'Fetched https://imaginary.test (HTTP 200)\n'},
+        ]
+        stdout = '\n'.join(map(json.dumps, trace))
+        if privacy == 'timeout':
+            raise subprocess.TimeoutExpired(['node'], 10, output=stdout.encode())
+        return SimpleNamespace(stdout=stdout, stderr='', returncode=0), {}
+
+    def check(work, chosen, checkpoint, result):
+        assert judge_code is not None
+        assert events == ['acquire', 'serve', 'stop', 'release']
+        expected = dict(answer, details=['[redacted]'] * 3) if privacy == 'answer' else answer
+        assert subject.json_read(work / 'copy' / output) == expected
+        receipt = subject.json_read(work / 'receipt.json')
+        assert datetime.fromisoformat(receipt['run_started_at']).utcoffset().total_seconds() == 0
+        if kind in expected_versions:
+            assert receipt['latest_at_start'] == expected_versions[kind]
+        assert receipt['fetched_urls'] == [source]
+        assert receipt['tool_calls'] == {'web_search': 1, 'web_fetch': 3}
+        assert (work / 'copy/scripts/idle_local_ai_checks.py').is_file()
+        result.exit_code = judge_code
+        if judge_code == subject.JUDGE_UNKNOWN:
+            result.stderr = 'Public judge API unavailable (TimeoutError)\n'
+        if trial_id == 'research-self-setup':
+            result.stdout = 'Claude will review the research content after this automated check.\n'
+        if privacy == 'answer':
+            result.stdout = ' | '.join(private)
+            result.stderr = json.dumps(private)
+
+    monkeypatch.setattr(subject, 'model_session', session)
+    monkeypatch.setattr(dsh_local, 'headless', fake_headless)
+    queue.add(trial)
+    run = runner(queue, events=events, model=worker_model, check=check)
+    assert run.run_job(queue.jobs()[0]) == status
+    record, = queue.records()
+    assert record['status'] == status and record['engine'] == f'dsh@{dsh_local.VERSION}/{backend}'
+    assert record['fetched_urls'] == [source] and record['search_completed']
+    assert record['tool_calls'] == {'web_search': 1, 'web_fetch': 3}
+    assert datetime.fromisoformat(record['run_started_at']).utcoffset().total_seconds() == 0
+    assert record['judge']['exit_code'] == judge_code
+    if privacy == 'answer':
+        assert json.loads(record['raw_output']) == dict(answer, details=['[redacted]'] * 3)
+        assert record['judge']['stdout'] == '[redacted] | [redacted] | [redacted]'
+        assert record['judge']['stderr'] == json.dumps(['[redacted]'] * 3)
+        assert record['patch'].count('[redacted]') == 3
+    elif privacy == 'no_answer':
+        event = json.loads(record['raw_output'].splitlines()[0])
+        assert event == {'type': 'session', 'cwd': '[redacted]', 'profile': '[redacted]', 'user': '[redacted]'}
+    elif privacy in ('leaked_query', 'timeout'):
+        assert record['reason'] == 'local path sent in a search query'
+        assert record['patch'] is None
+    elif privacy == 'leaked_fetch':
+        assert record['reason'] == 'local path sent in a web_fetch URL'
+        assert record['patch'] is None
+    else:
+        assert json.loads(record['raw_output']) == answer
+    if status == 'UNKNOWN':
+        assert record['reason'] == 'Public judge API unavailable (TimeoutError)'
+    if trial_id == 'research-self-setup':
+        assert 'Claude will review' in record['reason']
+    if kind in expected_versions:
+        assert record['latest_at_start'] == expected_versions[kind]
+    else:
+        assert 'latest_at_start' not in record
+    assert bool(list(queue.patches.glob('*.patch'))) == (status == 'PASS')
+    assert not list(profile.iterdir()) and list(runtime.rglob('package.json')) == [plugin] and not queue.jobs()
+
+
+def test_missing_dsh_home_reports_setup_before_starting_trial(queue, monkeypatch):
+    from scripts import dsh_local
+
+    missing = queue.path.parent / 'missing-dsh'
+    monkeypatch.setattr(dsh_local, 'HOME', missing)
+    queue.add(next(item for item in BUNDLED_JOBS if item['kind'] == 'research'))
+    trial, = queue.jobs()
+    run = runner(queue, events=[], model=lambda *_: pytest.fail('model started before dsh setup'))
+    assert 'run scripts/dsh_local.py setup' in run.run_job(trial)
+    assert queue.jobs() == [trial]
+    assert not missing.exists() and not list(queue.path.parent.glob('idle-ai-*'))
+
+
+# Built from parts so the public guard does not read the examples as real local paths.
+@pytest.mark.parametrize('prompt', ['Check ' + 'C:' + '/' + 'Users/example.txt', 'Use /srv/source.txt',
+                                    'Read a file:///C:/notes'])
+def test_research_rejects_local_absolute_paths(prompt):
+    trial = next(item for item in BUNDLED_JOBS if item['kind'] == 'research')
+    with pytest.raises(ValueError, match='local absolute paths'):
+        subject.validate(dict(trial, input=dict(trial['input'], prompt=prompt)))
 
 
 def test_released_span_evaluation_records_length_stop_before_judging(queue, monkeypatch, worker_model):

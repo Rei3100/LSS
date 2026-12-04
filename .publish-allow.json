@@ -797,6 +797,7 @@
     "tests/test_listening_product.py",
     "tests/test_listening_reference_naming.py",
     "tests/test_idle_local_ai.py",
+    "tests/test_idle_local_ai_research.py",
     "tests/test_local_ai_aider_trial.py",
     "tests/test_local_ai_audio_repair.py",
     "tests/test_local_ai_bench.py",
