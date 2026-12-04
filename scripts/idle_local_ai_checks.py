@@ -173,10 +173,17 @@ def latest_version(kind):
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+VERSION_SOURCE_HOSTS = {"llama-release": ("github.com",), "pypi-audio-separator": ("pypi.org",),
+                        "npm-dsh": ("www.npmjs.com", "npmjs.com")}
+VERSION_SOURCE_PATHS = {"llama-release": "/ggml-org/llama.cpp", "pypi-audio-separator": "/project/audio-separator",
+                        "npm-dsh": "/package/@deepseek-ai/dsh"}
+
+
 def normalized_version(value, strip_v=True):
-    value = value.strip().casefold()
-    # A release tag such as b101 is compared whole; only package versions drop a leading v.
-    return value.removeprefix("v") if strip_v else value
+    # A Git release tag is compared exactly (b101 and B101 are different refs); package versions ignore case
+    # and one leading v.
+    value = value.strip()
+    return value.casefold().removeprefix("v") if strip_v else value
 
 
 def has_license(answer, licenses):
@@ -310,6 +317,9 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
         if not accepted:
             return JUDGE_UNKNOWN, "Public judge API unavailable at run start and at judgment"
         if kind != "llama-release-ja":
+            if not any(host in VERSION_SOURCE_HOSTS[kind] and VERSION_SOURCE_PATHS[kind] in unquote(path).casefold()
+                       for _, host, _, path, _ in sources):
+                return 1, "Expected a fetched citation on the release or package page"
             strip_v = kind != "llama-release"
             if normalized_version(answer, strip_v) in {normalized_version(value, strip_v) for value in accepted}:
                 return 0, ""
@@ -319,7 +329,8 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
         except PUBLIC_API_ERRORS as exc:
             return JUDGE_UNKNOWN, f"Public judge API unavailable ({type(exc).__name__})"
         failure = "Expected two Japanese sentences naming a change in the notes of the fetched release tag"
-        return (0, "") if correct else (1, failure)
+        # The judge cannot tell whether the summary agrees with the notes; Claude reads passing summaries.
+        return (0, "PASS by form; Claude reviews whether the summary agrees with the notes") if correct else (1, failure)
 
     if kind != "hf-whisper-license":
         raise RuntimeError(f"Unknown research judge: {kind}")

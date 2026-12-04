@@ -678,6 +678,9 @@ class Runner:
             if receipt.get("reason") in (dsh_local.SEARCH_PATH_LEAK, dsh_local.FETCH_PATH_LEAK):
                 reason = receipt["reason"]
                 requeued = False
+            elif requeued:
+                # An interrupted research run may already have sent queries; it is not run again automatically.
+                reason, requeued = "owner returned during research", False
 
         record = {
             "attempt": uuid4().hex, "trial": job["trial"], "id": job["id"], "kind": job["kind"],

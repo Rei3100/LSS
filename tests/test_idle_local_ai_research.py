@@ -46,7 +46,7 @@ def test_github_uses_designated_latest_over_newer_publication(api):
     replies[f'{judge.LLAMA_RELEASES}?per_page=100&page=1'] = [newer, designated]
     snapshot = judge.latest_version('llama-release')
     assert snapshot == 'b100'
-    assert check_version('llama-release', GITHUB, ' \tB100\n', snapshot) == 0
+    assert check_version('llama-release', GITHUB, ' \tb100\n', snapshot) == 0
     assert check_version('llama-release', GITHUB, 'b101', snapshot) == 1
     assert calls == [RELEASE_LATEST] * 3
 
@@ -102,8 +102,11 @@ def test_version_judges_require_whole_field_equality(api, kind, source, endpoint
     replies, _ = api
     replies[endpoint] = reply
     assert judge.latest_version(kind) == version
-    prefix = '' if kind == 'llama-release' else 'V'  # a release tag is compared whole
-    assert check_version(kind, source, f'  {prefix}{version.upper()}  ') == 0
+    # A release tag is compared exactly; package versions ignore case and one leading v.
+    loose = version if kind == 'llama-release' else f'V{version.upper()}'
+    assert check_version(kind, source, f'  {loose}  ') == 0
+    if kind == 'llama-release':
+        assert check_version(kind, source, version.upper()) == 1
     assert check_version(kind, source, f'{version} is incorrect. The version is 1.0.0.') == 1
     assert check_version(kind, source, f'{version}0') == 1
     assert check_version(kind, source, f'{version}-rc1') == 1
@@ -184,7 +187,8 @@ def test_japanese_release_summary_checks_notes_for_cited_tag(api, source, answer
     code, reason = judge.research_verdict('llama-release-ja', {'answer': answer, 'sources': [source]}, [source],
                                          latest_at_start='b101')
     assert code == (0 if accepted else 1)
-    assert (reason == '') == accepted
+    # A passing summary is flagged for Claude's content review.
+    assert ('Claude reviews' in reason) == accepted
 
 
 def test_release_identifiers_ignore_urls_markdown_targets_and_generic_words():
