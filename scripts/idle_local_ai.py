@@ -680,7 +680,7 @@ class Runner:
                 requeued = False
             elif requeued:
                 # An interrupted research run may already have sent queries; it is not run again automatically.
-                reason, requeued = "owner returned during research", False
+                reason, requeued, unknown = "owner returned during research", False, False
 
         record = {
             "attempt": uuid4().hex, "trial": job["trial"], "id": job["id"], "kind": job["kind"],

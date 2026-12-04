@@ -351,3 +351,13 @@ def test_weather_and_fetch_leaks_are_scanned():
     from scripts import dsh_local
     assert "weather" in dsh_local.patch("m", dsh_local.Path.home() / "ws", research=True)
     assert "weather" not in dsh_local.LOCAL_TOOLS and "web_fetch" not in dsh_local.LOCAL_TOOLS
+
+
+@pytest.mark.parametrize(('kind', 'other'), [
+    ('llama-release', 'https://github.com/ggml-org/llama.cpp-extra/releases/tag/b101'),
+    ('pypi-audio-separator', 'https://pypi.org/project/audio-separator-extra/'),
+    ('npm-dsh', 'https://www.npmjs.com/package/@deepseek-ai/dsh-extra'),
+])
+def test_version_citation_must_be_the_target_page(kind, other):
+    code, _ = judge.research_verdict(kind, {'answer': 'b101', 'sources': [other]}, [other], latest_at_start='b101')
+    assert code == 1
