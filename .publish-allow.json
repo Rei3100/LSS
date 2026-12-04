@@ -1680,6 +1680,34 @@
       "blob_oid": "c8c5454c65762503b0eb70a72e97134001c2e387",
       "reason": "Claude Design drawing of the project tray icons and cursors (the owner's own design); tests/test_ui_system_assets.py checks the generated assets against it. Reviewed 2026-11-14: geometry notes only."
     },
+    ".github/pull_request_template.md": {
+      "blob_oid": "7c66cb06063a94a30272be9f19df886f9acf2332",
+      "reason": "Pull request template derived from the repository CI and review contract."
+    },
+    "README.md": {
+      "blob_oid": "cb858a5fbb2f96d84570926c89910757c4fabab2",
+      "reason": "Project overview and build commands based on the repository's product and CI documentation."
+    },
+    "docs/decisions/README.md": {
+      "blob_oid": "4cb9d919071bf8f1b3ea76122f9ad24557012282",
+      "reason": "Project-authored decision record format."
+    },
+    "docs/decisions/ci-requires-result.md": {
+      "blob_oid": "b4e01921d3276c737167398a5c90d54320398d11",
+      "reason": "Project-authored rationale for the existing CI policy."
+    },
+    "docs/decisions/integration-and-deployment.md": {
+      "blob_oid": "eae577fade8a0f8274ecc1bf54f126d771be93c2",
+      "reason": "Project-authored rationale for the existing deployment gate."
+    },
+    "docs/decisions/original-files-are-read-only.md": {
+      "blob_oid": "0881a4cea22a6b81b32423732f83df17c119885c",
+      "reason": "Project-authored rationale for read-only handling of original media."
+    },
+    "docs/decisions/review-without-repository-secrets.md": {
+      "blob_oid": "7011fadd4cf353fd9a90c6d60a3f8d126fb0ea1a",
+      "reason": "Project-authored rationale for the existing review policy."
+    },
     "docs/dev/AGENT_PLAYBOOK.md": {
       "blob_oid": "d7614a3922cd2c3124a519ee9b3890f96e6f07cb",
       "reason": "Content, rights and privacy reviewed; work names replaced by corpus ids and machine paths by environment names (2026-11-11)"
@@ -2367,6 +2395,10 @@
     "workers/separation/vendor/sfc_locoformer/spectral_feature_compression/core/model/model_wrapper.py": {
       "blob_oid": "4103f5ddc90fcd91ee57fcfe270c9b6843657d15",
       "reason": "Owner-reviewed source or asset; see THIRD_PARTY_NOTICES.md where applicable."
+    },
+    ".agents/skills/decision-record/SKILL.md": {
+      "blob_oid": "e3b90f34bcf5bf0b9c1c00b9e2c5afd22646e317",
+      "reason": "Project-authored procedure for decision records, modelled on the public adr skill of the model repositories."
     }
   },
   "note": "Candidate patterns use fnmatchcase: star matches slash. Patterns are not approvals. Record code review before adding exact reviewed_code_paths. Individual approvals require path: {blob_oid, reason}; changes invalidate them. Only this policy has a fixed self-path exception; content checks still apply. Binary type exceptions never override priority path exclusions, content rules or the size ceiling. All approval sets start empty."

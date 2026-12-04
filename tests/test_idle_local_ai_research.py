@@ -18,72 +18,85 @@ RELEASE_LATEST = f'{judge.LLAMA_RELEASES}/latest'
 SUMMARY = 'TokenizerV2 was updated in #1234. ' + '\u5b9f\u884c\u901f\u5ea6\u304c\u6539\u5584\u3055\u308c\u307e\u3057\u305f\u3002\u4e0d\u5177\u5408\u3082\u4fee\u6b63\u3055\u308c\u307e\u3057\u305f\u3002'
 
 
-def test_strata_config_uses_public_streamable_http_endpoints():
+@pytest.mark.parametrize("configured", [True, False], ids=["setting", "pinned-default"])
+def test_strata_config_uses_standalone_stdio_server(tmp_path, monkeypatch, configured):
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "node.exe" if name == "node" else None)
+    monkeypatch.setenv("DEVENV_WORK_ROOT", str(tmp_path))
+    monkeypatch.delenv("LSS_WORK_ROOT", raising=False)
+    if configured:
+        package = tmp_path / "configured package"
+        monkeypatch.setenv("DEVENV_FREE_SEARCH_MCP", str(package))
+    else:
+        monkeypatch.delenv("DEVENV_FREE_SEARCH_MCP", raising=False)
+        monkeypatch.delenv("LSS_FREE_SEARCH_MCP", raising=False)
+        package = tmp_path / "local-ai-runtimes/dsh-free-search-0.9.97/node_modules/dsh-free-search"
+    entry = package / "bin" / "mcp.js"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+
     config = mcp.research_config({}, 12345, "trial.log")
     assert config["mcp_servers"] == {
-        "exa": {"url": "https://mcp.exa.ai/mcp"},
-        "parallel": {"url": "https://search.parallel.ai/mcp"},
-        "keenable": {"url": "https://api.keenable.ai/mcp"},
+        "free": {"command": "node.exe", "args": [str(entry.resolve())],
+                 "env": {"MCP_SEARCH_ENGINE": "auto", "MCP_BROWSER_FETCH": "false"}},
     }
 
 
-def test_strata_mcp_sources_are_urls_the_model_read_with_a_successful_page_tool():
-    events = [
-        {"event": "result", "id": "unknown", "ok": True, "text": NPM},
-        {"event": "call", "id": "s1", "name": "parallel__web_search", "arguments": {"objective": "llama.cpp"}},
-        {"event": "result", "id": "s1", "ok": True, "text": json.dumps({"results": [{"url": GITHUB}]})},
-        # The call succeeds as a whole; only pages whose URL appears in the returned text count.
-        {"event": "call", "id": "f1", "name": "parallel__web_fetch", "arguments": {"urls": [GITHUB, PYPI + " ", NPM]}},
-        {"event": "result", "id": "f1", "ok": True, "text": f"URL: {GITHUB}\npage\nURL: {PYPI}\npage"},
-        # A name that only looks like a page tool is not one of the endpoints' page tools.
-        {"event": "call", "id": "f5", "name": "exa__crawling_exa", "arguments": {"urls": [HF]}},
-        {"event": "result", "id": "f5", "ok": True, "text": HF},
-        {"event": "call", "id": "f2", "name": "exa__web_fetch_exa", "arguments": {"url": NPM}},
-        {"event": "result", "id": "f2", "ok": False, "text": "Failed"},
-        {"event": "call", "id": "f3", "name": "keenable__fetch_page_content", "arguments": {"url": HF}},
-        {"event": "result", "id": "f3", "ok": False, "skipped": True, "text": ""},
-        {"event": "call", "id": "f4", "name": "exa__web_fetch_exa", "arguments": {"url": "not a url"}},
-        {"event": "result", "id": "f4", "ok": True, "text": ""},
-        {"event": "limit", "max_rounds": 16},
-    ]
-    assert mcp.research_trace(events) == {
-        "tool_calls": {"parallel__web_search": 1, "parallel__web_fetch": 1, "exa__web_fetch_exa": 2,
-                       "keenable__fetch_page_content": 1, "exa__crawling_exa": 1},
-        "fetched_urls": [GITHUB, PYPI],
-        "search_completed": True,
-    }
+def test_strata_config_reports_missing_package(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "node.exe")
+    package = tmp_path / "missing package"
+    monkeypatch.setenv("DEVENV_FREE_SEARCH_MCP", str(package))
+    with pytest.raises(mcp.StartupError, match="dsh-free-search MCP entry point is missing") as error:
+        mcp.research_config({}, 12345, "trial.log")
+    assert str(package.resolve() / "bin" / "mcp.js") in str(error.value)
 
 
-@pytest.mark.parametrize("text", [
-    f"Title: Release\nURL: {GITHUB}\nHighlights:\n\nTitle: Paper\nURL: {ARXIV}",
-    f"Title: Release\nURL: {GITHUB}\n[resource link: paper {ARXIV}]",
-    json.dumps({"results": [{"url": ARXIV, "excerpts": ["cut"]}]}),
+def test_strata_config_reports_missing_node(monkeypatch):
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: None)
+    with pytest.raises(mcp.StartupError, match="'node' was not found on PATH"):
+        mcp.research_config({}, 12345, "trial.log")
+
+
+@pytest.mark.parametrize(("tool", "searched"), [
+    ("free__web_search", True), ("free__advanced_search", True), ("free__multi_search", True),
+    ("free__research", False),
 ])
-def test_strata_research_never_takes_sources_from_result_text(text):
-    # Strata flattens content blocks into one string, so any layout in a snippet could imitate a result.
+def test_strata_research_ignores_urls_in_non_fetch_results(tool, searched):
     trace = mcp.research_trace([
-        {"event": "call", "id": "search", "name": "exa__web_search_exa", "arguments": {"query": "roformer"}},
-        {"event": "result", "id": "search", "ok": True, "text": text},
+        {"event": "call", "id": "search", "name": tool, "arguments": {"query": "roformer"}},
+        {"event": "result", "id": "search", "ok": True, "text": f"URL: {ARXIV}\nStatus: 200\n\nResult"},
     ])
     answer = {"answer": "2309.02612", "sources": [ARXIV]}
-    assert trace["fetched_urls"] == []
+    assert trace == {"tool_calls": {tool: 1}, "fetched_urls": [], "search_completed": searched}
     assert judge.research_verdict("arxiv-roformer", answer, trace["fetched_urls"])[0] == 1
 
 
-def test_strata_research_needs_the_whole_url_in_the_returned_text():
-    longer = PYPI.rstrip("/") + "-extra/"
+@pytest.mark.parametrize(("arguments", "text", "ok", "skipped"), [
+    pytest.param({"url": ARXIV}, f"URL: {ARXIV}\nStatus: 302", True, False, id="redirect-status"),
+    pytest.param({"url": ARXIV}, f"URL: {ARXIV}\nStatus: 404", True, False, id="error-status"),
+    pytest.param({"url": ARXIV}, f"URL: {ARXIV}\nStatus: 2000", True, False, id="invalid-status"),
+    pytest.param({"url": ARXIV}, f"URL: {ARXIV}#section\nStatus: 200\n\n{ARXIV}", True, False,
+                 id="different-url-even-if-url-key-matches"),
+    pytest.param({"url": [ARXIV]}, f"URL: {ARXIV}\nStatus: 200", True, False, id="url-is-a-list"),
+    pytest.param({"urls": [ARXIV]}, f"URL: {ARXIV}\nStatus: 200", True, False, id="no-url-field"),
+    pytest.param({"url": "not a url"}, "URL: not a url\nStatus: 200", True, False, id="invalid-url"),
+    pytest.param({"url": ARXIV}, f"page\nURL: {ARXIV}\nStatus: 200", True, False, id="header-inside-body"),
+    pytest.param({"url": ARXIV}, f"URL: {ARXIV}\nStatus: 200", False, False, id="failed-call"),
+    pytest.param({"url": ARXIV}, f"URL: {ARXIV}\nStatus: 200", True, True, id="skipped-call"),
+])
+def test_strata_research_rejects_unverified_fetches(arguments, text, ok, skipped):
     trace = mcp.research_trace([
-        {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [PYPI.rstrip("/"), longer]}},
-        {"event": "result", "id": "read", "ok": True, "text": f"URL: {longer}\npage"},
+        {"event": "call", "id": "read", "name": "free__web_fetch", "arguments": arguments},
+        {"event": "result", "id": "read", "ok": ok, "skipped": skipped, "text": text},
     ])
-    assert trace["fetched_urls"] == [longer]
+    assert trace["fetched_urls"] == []
 
 
 def test_strata_research_accepts_a_page_the_model_read():
     trace = mcp.research_trace([
-        {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [ARXIV]}},
+        {"event": "call", "id": "read", "name": "free__web_fetch", "arguments": {"url": ARXIV}},
         {"event": "result", "id": "read", "ok": True,
-         "text": f"URL: {ARXIV}\n" + "x" * 20 + "\n\n[... truncated: the tool returned 99 characters]",
+         "text": f"URL: {ARXIV}\nStatus: 206\n\nURL: {GITHUB}\nStatus: 200\n\n"
+                 "[... truncated: the tool returned 999 characters]",
          "truncated": True},
     ])
     answer = {"answer": "2309.02612", "sources": [ARXIV]}

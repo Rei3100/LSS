@@ -1,24 +1,22 @@
-"""Start an owned Strata server with public MCP tools and read its research trace."""
+"""Start an owned Strata server with the standalone search MCP and read its research trace."""
 from collections import Counter
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import time
 from urllib.error import URLError
 
+from scripts import devenv_vars
 from scripts.idle_local_ai_checks import url_key
 
 
-# The anonymous Streamable HTTP endpoints used by dsh-free-search.
-ENDPOINTS = {
-    "exa": "https://mcp.exa.ai/mcp",
-    "parallel": "https://search.parallel.ai/mcp",
-    "keenable": "https://api.keenable.ai/mcp",
-}
-SEARCH_TOOLS = {"exa__web_search_exa", "parallel__web_search", "keenable__search_web_pages"}
-URL_PATTERN = re.compile(r"""https?://[^\s<>"'\x60\\]+""", re.IGNORECASE)
+SEARCH_TOOLS = {"free__web_search", "free__advanced_search", "free__multi_search"}
+PAGE_TOOLS = {"free__web_fetch"}
+FETCH_HEADER = re.compile(r"URL: ([^\r\n]+)\r?\nStatus: 2[0-9]{2}(?:\r?\n|\Z)")
 
 
 class StartupError(RuntimeError):
@@ -26,13 +24,25 @@ class StartupError(RuntimeError):
 
 
 def research_config(base, port, log):
-    # Use only this trial's providers, including when the base uses Claude's spelling.
+    node = shutil.which("node")
+    if node is None:
+        raise StartupError("Node.js executable 'node' was not found on PATH")
+    package_dir = devenv_vars.get("FREE_SEARCH_MCP")
+    if package_dir is None:
+        work_root = Path(devenv_vars.get("WORK_ROOT") or Path.home() / ".lss-work")
+        package_dir = work_root / "local-ai-runtimes/dsh-free-search-0.9.97/node_modules/dsh-free-search"
+    entry = Path(package_dir).resolve() / "bin" / "mcp.js"
+    if not entry.is_file():
+        raise StartupError(f"Standalone dsh-free-search MCP entry point is missing: {entry}")
+
+    # Strata 0.1.73 advertises every tool from the server's tools/list; it has no tool allow-list.
     config = dict(base)
     for key in ("mcpServers", "api_key", "trusted_origins", "before_load"):
         config.pop(key, None)
     config.update(
         host="127.0.0.1", port=port, parallel=1, open_browser=False, log=str(log),
-        mcp_servers={name: {"url": url} for name, url in ENDPOINTS.items()},
+        mcp_servers={"free": {"command": node, "args": [str(entry)],
+                              "env": {"MCP_SEARCH_ENGINE": "auto", "MCP_BROWSER_FETCH": "false"}}},
         mcp={"max_rounds": 16, "max_result_chars": 12000},
     )
     return config
@@ -58,7 +68,10 @@ def serving(work, profile):
     # The terminal launcher does not forward --mcp-config, and that flag only adds
     # servers. The run config carries both the server list and loop settings.
     env = runtime.environment(home)
-    env.pop("STRATA_API_KEY", None)
+    # Stdio children inherit Strata's environment. Keyed engines must stay unavailable.
+    for name in tuple(env):
+        if name.upper().endswith(("_API_KEY", "_APIKEY", "_TOKEN")):
+            del env[name]
     env["NO_PROXY"] = "*"
     server = subprocess.Popen(runtime.cli_command(home, "serve", "--config", str(config)),
                               env=env, creationflags=runtime.FLAGS, stdin=subprocess.DEVNULL)
@@ -79,26 +92,6 @@ def serving(work, profile):
     raise StartupError("Strata MCP server did not become healthy within 1200 seconds")
 
 
-# A source counts only when the model read the page itself: the URL it passed to a page-reading tool
-# whose call succeeded. Search result text is not parsed, because Strata flattens every content block
-# into one string and a snippet can imitate any result layout.
-# Read from each endpoint's tools/list on 2026-12-04; all take a urls list (Keenable also a single url).
-PAGE_TOOLS = {"exa__web_fetch_exa", "parallel__web_fetch", "keenable__fetch_page_content"}
-
-
-def argument_urls(value):
-    if isinstance(value, str):
-        value = value.strip()
-        if URL_PATTERN.fullmatch(value) and url_key(value) is not None:
-            yield value
-    elif isinstance(value, list):
-        for item in value:
-            yield from argument_urls(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from argument_urls(item)
-
-
 def research_trace(events, local_paths=None):
     from scripts import dsh_local
 
@@ -115,7 +108,7 @@ def research_trace(events, local_paths=None):
         if item.get("event") == "call" and isinstance(name, str):
             counts[name] += 1
             calls[call_id] = (name, item.get("arguments"))
-            # Every MCP tool here reaches the network, so any argument (key or value) counts.
+            # Scan every tool call, including argument keys and nested values.
             if local_paths is not None and reason is None:
                 arguments = json.dumps(item.get("arguments"), ensure_ascii=False)
                 if local_paths.search(arguments):
@@ -123,13 +116,14 @@ def research_trace(events, local_paths=None):
         elif item.get("event") == "result" and call_id in calls:
             name, arguments = calls.pop(call_id)
             if item.get("ok") is True and not item.get("skipped"):
-                if name in PAGE_TOOLS:
-                    # The call succeeds as a whole even when some requested pages return nothing,
-                    # so a requested URL counts only when the returned text names it.
-                    text = item.get("text") if isinstance(item.get("text"), str) else ""
-                    named = {match[0] for match in URL_PATTERN.finditer(text)}
-                    urls.update(dict.fromkeys(url for url in argument_urls(arguments) if url in named))
                 search_completed |= name in SEARCH_TOOLS
+                if name in PAGE_TOOLS and isinstance(arguments, dict):
+                    url = arguments.get("url")
+                    result = item.get("text")
+                    if url_key(url) is not None and isinstance(result, str):
+                        header = FETCH_HEADER.match(result)
+                        if header and header[1] == url:
+                            urls[url] = None
     trace = {"tool_calls": dict(counts), "fetched_urls": list(urls), "search_completed": search_completed}
     if reason:
         trace["reason"] = reason

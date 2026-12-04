@@ -328,9 +328,11 @@ def test_bundled_research_trials_pair_both_routes():
         output = f"trial-results/{mcp_id}.json"
         bundle = dict(base["input"])
         if trial == "research-self-setup":
-            bundle["answer_format"] = (bundle["answer_format"]
-                                       .replace("URL fetched in this run", "URL returned by a research tool in this run")
-                                       .replace("fetched URLs", "URLs"))
+            prompt = mcp[mcp_id]["input"]["prompt"]
+            assert "Strata using the standalone dsh-free-search stdio MCP server as in this trial" in prompt
+            bundle["prompt"] = prompt
+            bundle["answer_format"] = bundle["answer_format"].replace("URL fetched in this run",
+                                                                     "URL fetched with free__web_fetch in this run")
         assert mcp[mcp_id] == dict(base, id=mcp_id, engine="strata-mcp", input=bundle, outputs=[output],
                                   check={"argv": [*base["check"]["argv"][:-1], output]})
 
@@ -768,6 +770,13 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     runtime = strata_queue.runtime
     mcp = subject.strata_mcp_research
     profile = queue.path.parent / "prepared.json"
+    package = queue.path.parent / "search package"
+    entry = package / "bin" / "mcp.js"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    monkeypatch.setenv("DEVENV_FREE_SEARCH_MCP", str(package))
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "node.exe" if name == "node" else None)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-placeholder")
     base = {"args": ["--native", "model.gguf"], "host": "127.0.0.1", "open_browser": True,
             "mcpServers": {"old": {"command": "unused"}}, "mcp": {"max_rounds": 8}}
     subject.json_write(profile, base)
@@ -794,11 +803,14 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         config_path = Path(command[-1])
         assert config_path.parent.parent == queue.path.parent
         assert creationflags == runtime.FLAGS and stdin == subprocess.DEVNULL
-        assert env["NO_PROXY"] == "*" and "STRATA_API_KEY" not in env
+        assert env["NO_PROXY"] == "*" and "STRATA_API_KEY" not in env and "DEEPSEEK_API_KEY" not in env
         config = subject.json_read(config_path)
         assert config["args"] == base["args"] and config["open_browser"] is False
         assert (config["host"], config["port"], config["parallel"]) == ("127.0.0.1", runtime.PORT, 1)
-        assert config["mcp_servers"] == {name: {"url": url} for name, url in mcp.ENDPOINTS.items()}
+        assert config["mcp_servers"] == {
+            "free": {"command": "node.exe", "args": [str(entry.resolve())],
+                     "env": {"MCP_SEARCH_ENGINE": "auto", "MCP_BROWSER_FETCH": "false"}},
+        }
         assert "mcpServers" not in config and "api_key" not in config
         assert config["mcp"] == {"max_rounds": 16, "max_result_chars": 12000}
         assert not (config_path.parent / "research-workspace.json").exists()
@@ -813,11 +825,10 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         value, source = "2309.02612", "https://arxiv.org/abs/2309.02612"
     answer = {"answer": value, "sources": [unreturned if cite_only_argument else source]}
     trace = [
-        # A URL in a search query is not a page the model read; the fetched page is.
-        {"event": "call", "id": "1", "name": "exa__web_search_exa", "arguments": {"query": unreturned}},
-        {"event": "result", "id": "1", "ok": True, "text": f"URL: {unreturned}"},
-        {"event": "call", "id": "2", "name": "parallel__web_fetch", "arguments": {"urls": [source]}},
-        {"event": "result", "id": "2", "ok": True, "text": f"URL: {source}\npage"},
+        {"event": "call", "id": "1", "name": "free__web_search", "arguments": {"query": unreturned}},
+        {"event": "result", "id": "1", "ok": True, "text": f"URL: {unreturned}\nStatus: 200\n\nSnippet"},
+        {"event": "call", "id": "2", "name": "free__web_fetch", "arguments": {"url": source}},
+        {"event": "result", "id": "2", "ok": True, "text": f"URL: {source}\nStatus: 200\n\npage"},
     ]
     trial = next(item for item in BUNDLED_JOBS if item["id"] == f"research-{judge_kind}-mcp")
 
@@ -836,6 +847,9 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         message, = body["messages"]
         assert message["role"] == "user" and trial["input"]["prompt"] in message["content"]
         assert trial["input"]["answer_format"] in message["content"]
+        assert ("Use free__web_search to find pages, then read each page you cite with free__web_fetch, "
+                "one URL per call. Only pages you read with free__web_fetch in this run qualify as sources."
+                in message["content"])
         assert "only the JSON answer in your final message" in message["content"]
         assert body["model"] == "local-model" and body["max_tokens"] == 2048
         assert body["strata_mcp"] is True and body["stream"] is False and "response_format" not in body
@@ -873,7 +887,7 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     record, = queue.records()
     assert record["engine"] == f"strata-mcp@{runtime.PIN['engine']}"
     assert record["fetched_urls"] == [source] and record["search_completed"]
-    assert record["tool_calls"] == {"exa__web_search_exa": 1, "parallel__web_fetch": 1}
+    assert record["tool_calls"] == {"free__web_search": 1, "free__web_fetch": 1}
     assert json.loads(record["raw_output"]) == answer and record["tokens"] == 120
     assert datetime.fromisoformat(record["run_started_at"]).utcoffset().total_seconds() == 0
     if judge_kind == "llama-release":
@@ -885,7 +899,7 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
     assert bool(list(queue.patches.glob("*.patch"))) == (expected == "PASS")
 
 
-@pytest.mark.parametrize("tool", ["exa__web_search_exa", "parallel__web_fetch"])
+@pytest.mark.parametrize("tool", ["free__research", "free__web_fetch"])
 def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeypatch, worker_model, tool):
     from scripts import dsh_local
 
@@ -894,14 +908,14 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
     source = f"https://example.org/?q={username}"
     answer = {"answer": username, "sources": [source]}
     # Exercise both nested argument values and keys. A failed fetch can leak too.
-    arguments = {"queries": [username]} if tool.startswith("exa__") else {username: "public"}
+    arguments = {"queries": [username]} if tool == "free__research" else {username: "public"}
     events = [
-        {"event": "call", "id": "search", "name": "parallel__web_search", "arguments": {"objective": "public"}},
+        {"event": "call", "id": "search", "name": "free__web_search", "arguments": {"query": "public"}},
         {"event": "result", "id": "search", "ok": True, "text": json.dumps({"results": [{"url": source}]})},
         {"event": "call", "id": "leak", "name": tool, "arguments": arguments},
         {"event": "result", "id": "leak", "ok": False, "text": "Tool failed"},
-        {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [source]}},
-        {"event": "result", "id": "read", "ok": True, "text": f"URL: {source}\npage"},
+        {"event": "call", "id": "read", "name": "free__web_fetch", "arguments": {"url": source}},
+        {"event": "result", "id": "read", "ok": True, "text": f"URL: {source}\nStatus: 200\n\npage"},
     ]
 
     def complete(*args, **kwargs):
@@ -921,11 +935,11 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
                  check=lambda *_: pytest.fail("a trial with a sent leak reached its judge"))
     assert run.run_job(queue.jobs()[0]) == "FAIL"
     record, = queue.records()
-    assert record["reason"] == (dsh_local.SEARCH_PATH_LEAK if tool.startswith("exa__") else dsh_local.FETCH_PATH_LEAK)
+    assert record["reason"] == (dsh_local.SEARCH_PATH_LEAK if tool == "free__research" else dsh_local.FETCH_PATH_LEAK)
     assert record["fetched_urls"] == [source.replace(username, "[redacted]")]
-    assert record["tool_calls"] == ({"parallel__web_search": 1, "parallel__web_fetch": 1, tool: 1}
-                                    if tool != "parallel__web_fetch" else
-                                    {"parallel__web_search": 1, "parallel__web_fetch": 2})
+    assert record["tool_calls"] == ({"free__web_search": 1, "free__web_fetch": 1, tool: 1}
+                                    if tool == "free__research" else
+                                    {"free__web_search": 1, "free__web_fetch": 2})
     assert record["search_completed"] and not record["requeued"]
     assert record["patch"] is None and record["judge"]["exit_code"] is None
     assert username not in json.dumps(record) and "[redacted]" in record["raw_output"]
