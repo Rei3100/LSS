@@ -1,7 +1,10 @@
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +24,33 @@ RESET = (NVIDIA_SMI, "-i", GPU, "-rgc")
 LOCK = (NVIDIA_SMI, "-i", GPU, "-lgc", "250,850")
 RESTORE_GPU2 = (NVIDIA_SMI, "-i", GPU2, "-pl", "60")
 RESET_GPU2 = (NVIDIA_SMI, "-i", GPU2, "-rgc")
+
+
+def test_installation_procedure_lists_installed_files():
+    staging, _, installation = quiet.__doc__.partition("Run step 2")
+    for path in quiet.INSTALLED_FILES:
+        assert f"'{path}'" in staging
+        assert f"'{path}'" in installation
+
+
+def test_installed_quiet_sleep_help(tmp_path):
+    checkout = Path(__file__).resolve().parents[1]
+    for path in quiet.INSTALLED_FILES:
+        destination = tmp_path / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(checkout / path, destination)
+
+    env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(tmp_path / "scripts" / "quiet_sleep.py"), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def sample(age, *, tick=1, audio=False, display_off=True):

@@ -28,11 +28,14 @@ and a clone under your own LocalAppData:
     $commit = git -C $source rev-parse --verify origin/main
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve origin/main' }
     New-Item -ItemType Directory -Force $stage | Out-Null
-    $files = 'quiet_sleep.py', 'quiet_sleep.json', 'away_recorder.py', 'pc_state.py',
-        'dev_state.py', 'devenv_vars.py'
+    $files = 'scripts/quiet_sleep.py', 'scripts/quiet_sleep.json', 'scripts/away_recorder.py',
+        'scripts/pc_state.py', 'scripts/dev_state.py', 'scripts/devenv_vars.py',
+        'gates/protected_env.py'
     foreach ($file in $files) {
+        $staged = Join-Path $stage $file
+        New-Item -ItemType Directory -Force (Split-Path -Parent $staged) | Out-Null
         # cmd.exe /d skips AutoRun and its redirection preserves Git's bytes.
-        cmd /d /c "git -C `"$source`" show ${commit}:scripts/$file > `"$stage\$file`""
+        cmd /d /c "git -C `"$source`" show ${commit}:$file > `"$staged`""
         if ($LASTEXITCODE -ne 0) { throw "Cannot stage $file" }
     }
 
@@ -45,7 +48,7 @@ For a first installation, review the staged files themselves. Then print the has
     }
 
 Run step 2 in an elevated PowerShell under the same Windows account. Paste the
-six SHA256 values from step 1 as literals. Any mismatch stops the installation
+seven SHA256 values from step 1 as literals. Any mismatch stops the installation
 before copying. The destination must be protected from writes by accounts outside
 Administrators and SYSTEM. The ACL check also covers any existing installed files.
 
@@ -53,14 +56,14 @@ Administrators and SYSTEM. The ACL check also covers any existing installed file
     $stage = Join-Path $env:LOCALAPPDATA 'quiet-sleep-stage'
     $parent = 'C:\ProgramData\DevEnv'
     $install = Join-Path $parent 'quiet-sleep'
-    $target = Join-Path $install 'scripts'
     $expected = @{
-        'quiet_sleep.py'   = '<SHA256 of quiet_sleep.py>'
-        'quiet_sleep.json' = '<SHA256 of quiet_sleep.json>'
-        'away_recorder.py' = '<SHA256 of away_recorder.py>'
-        'pc_state.py'      = '<SHA256 of pc_state.py>'
-        'dev_state.py'     = '<SHA256 of dev_state.py>'
-        'devenv_vars.py'   = '<SHA256 of devenv_vars.py>'
+        'scripts/quiet_sleep.py'   = '<SHA256 of scripts/quiet_sleep.py>'
+        'scripts/quiet_sleep.json' = '<SHA256 of scripts/quiet_sleep.json>'
+        'scripts/away_recorder.py' = '<SHA256 of scripts/away_recorder.py>'
+        'scripts/pc_state.py'      = '<SHA256 of scripts/pc_state.py>'
+        'scripts/dev_state.py'     = '<SHA256 of scripts/dev_state.py>'
+        'scripts/devenv_vars.py'   = '<SHA256 of scripts/devenv_vars.py>'
+        'gates/protected_env.py'   = '<SHA256 of gates/protected_env.py>'
     }
     $verified = @{}
     foreach ($file in $expected.Keys) {
@@ -122,24 +125,29 @@ Administrators and SYSTEM. The ACL check also covers any existing installed file
     if ($LASTEXITCODE -ne 0) { throw 'Cannot remove inherited installation directory permissions' }
     Assert-QuietSleepAccess (Get-Item -LiteralPath $install -Force) -Tree
 
-    if (-not (Test-Path -LiteralPath $target)) {
-        New-Item -ItemType Directory -Path $target | Out-Null
-        icacls.exe $target /setowner "*$admins"
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot set the scripts directory owner' }
+    foreach ($folder in 'scripts', 'gates') {
+        $target = Join-Path $install $folder
+        if (-not (Test-Path -LiteralPath $target)) {
+            New-Item -ItemType Directory -Path $target | Out-Null
+            icacls.exe $target /setowner "*$admins"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot set the $folder directory owner" }
+        }
+        if (-not (Test-Path -LiteralPath $target -PathType Container)) {
+            throw "The $folder path must be a directory"
+        }
+        Assert-QuietSleepAccess (Get-Item -LiteralPath $target -Force)
     }
-    if (-not (Test-Path -LiteralPath $target -PathType Container)) {
-        throw 'The scripts path must be a directory'
-    }
-    Assert-QuietSleepAccess (Get-Item -LiteralPath $target -Force)
     foreach ($file in $verified.Keys) {
-        $destination = Join-Path $target $file
+        $destination = Join-Path $install $file
         [IO.File]::WriteAllBytes($destination, $verified[$file])
         icacls.exe $destination /setowner "*$admins"
         if ($LASTEXITCODE -ne 0) { throw "Cannot set the owner of $file" }
+        Assert-QuietSleepAccess (Get-Item -LiteralPath $destination -Force)
     }
+    $script = Join-Path $install 'scripts/quiet_sleep.py'
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\DevEnv\python311\pythonw.exe' `
-        -Argument "-I -B `"$target\quiet_sleep.py`""
+        -Argument "-I -B `"$script`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $owner
     $principal = New-ScheduledTaskPrincipal -UserId $owner -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
@@ -191,6 +199,15 @@ else:
     from away_recorder import InputReading, WindowsSignals
 
 
+INSTALLED_FILES = (
+    "scripts/quiet_sleep.py",
+    "scripts/quiet_sleep.json",
+    "scripts/away_recorder.py",
+    "scripts/pc_state.py",
+    "scripts/dev_state.py",
+    "scripts/devenv_vars.py",
+    "gates/protected_env.py",
+)
 DEFAULT_POLICY = Path(__file__).with_suffix(".json")
 RETRY_SECONDS = 30
 SESSION_RESTORE_SECONDS = 5
