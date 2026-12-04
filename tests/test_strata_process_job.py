@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from strata_process_job import OwnedProcessJob
+from strata_process_job import JobPriorityError, OwnedProcessJob
 from gpu_run import _run_capped
 
 
@@ -84,18 +84,33 @@ class OwnedProcessJobTest(unittest.TestCase):
         child = None
         try:
             with mock.patch.object(job._k, 'SetInformationJobObject', return_value=False) as limit:
-                with mock.patch.object(job, '_light_priority') as lower:
+                with self.assertLogs('idle-local-ai-runner', 'WARNING') as messages, \
+                        mock.patch.object(job, '_light_priority', return_value=True) as lower:
                     child = job.start([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(30)'],
-                                      light_priority=True)
+                                      light_priority=True, allow_priority_fallback=True)
                     lower.assert_called_once_with(int(child._handle))
                     lower.reset_mock()
                     job.set_light_priority()
                     lower.assert_called()
                 limit.assert_called_once()
+                self.assertIn('using per-process priority', messages.output[0])
         finally:
             job.close()
             if child is not None:
                 child.wait(timeout=10)
+
+    def test_light_job_blocks_process_creation_when_priority_limit_is_required(self):
+        job = OwnedProcessJob()
+        try:
+            with mock.patch.object(job._k, 'SetInformationJobObject', return_value=False), \
+                    mock.patch('subprocess.Popen') as popen, \
+                    self.assertLogs('idle-local-ai-runner', 'WARNING') as messages:
+                with self.assertRaises(JobPriorityError):
+                    job.start(['worker'], light_priority=True)
+            popen.assert_not_called()
+            self.assertIn('worker start blocked', messages.output[0])
+        finally:
+            job.close()
 
     def test_signal_tolerates_only_the_terminating_status(self):
         job = OwnedProcessJob()

@@ -22,8 +22,9 @@ write I/O. The report includes apps omitted from the closable list, using a
 limit of at most 256 KiB per 60 s.
 Windows read and write I/O counters include disk and device I/O as well as network I/O.
 Away mode starts after --idle-seconds without input and can reclaim apps during a
-long absence. Both modes pause for fullscreen, video-decode, or 3D activity and
-put interrupted trials back in the queue. Present-light mode also waits for
+long absence. Both modes pause for fullscreen, video-decode, or 3D activity or
+unavailable readings. Interrupted trials return to the queue unless a research
+worker already started. Present-light mode also waits for
 sustained low owner load, starts models only when they fit the memory limits,
 prefers Ornith for eligible tasks, and leaves apps open. Typing and mouse movement
 are fine in present-light mode. --report shows time in each mode. Unexpected
@@ -64,7 +65,7 @@ from scripts.idle_local_ai_checks import JUDGE_UNKNOWN, LATEST_VERSION_APIS, lat
 from scripts.dev_quiet_mode import GPUDeferred, require_gpu_allowed
 from scripts.gpu_lease import WindowsMutexLease
 from scripts.storage_tiers import Lock
-from scripts.strata_process_job import OwnedProcessJob
+from scripts.strata_process_job import JobPriorityError, OwnedProcessJob
 
 KINDS = (
     "test-draft", "function-draft", "multi-file-change", "bug-localisation",
@@ -294,23 +295,26 @@ def no_wait():
 
 
 def light_load(load, fullscreen):
-    return (fullscreen is False and load is not None and not getattr(load, "incomplete", ())
+    return (not watching_or_playing(load, fullscreen) and known_vram(load) and not load.incomplete
             and all(load.get(name) is not None and 0 <= load[name] < limit.threshold
-                    for name, limit in pc_state.RESOURCES.items())
-            and all(value is not None and 0 <= value < threshold for value, threshold in (
-                (getattr(load, "video_decode", None), VIDEO_DECODE_PERCENT),
-                (getattr(load, "gpu_3d", None), GPU_3D_PERCENT))))
+                    for name, limit in pc_state.RESOURCES.items()))
 
 
 def watching_or_playing(load, fullscreen):
-    return fullscreen is True or any(value is not None and value >= threshold for value, threshold in (
-        (getattr(load, "video_decode", None), VIDEO_DECODE_PERCENT),
-        (getattr(load, "gpu_3d", None), GPU_3D_PERCENT)))
+    return fullscreen is not False or any(
+        signal in getattr(load, "incomplete", ()) or (value := getattr(load, signal, None)) is None
+        or not 0 <= value < threshold
+        for signal, threshold in (("video_decode", VIDEO_DECODE_PERCENT), ("gpu_3d", GPU_3D_PERCENT))
+    )
+
+
+def known_vram(load):
+    return getattr(load, "total_vram_gib", None) is not None and load.used_vram_gib is not None
 
 
 def choose_mode(input_seconds, idle_seconds, load, fullscreen, light_seconds):
     """Decide eligibility from a console reading and the measured quiet interval."""
-    if input_seconds is None:
+    if input_seconds is None or not known_vram(load):
         return None
     if input_seconds >= idle_seconds:
         return None if watching_or_playing(load, fullscreen) else AWAY
@@ -329,16 +333,21 @@ class PresenceMonitor:
         self.sampled_job = None
         self.light_since = None
 
-    def observe(self, *, own_job=None):
+    def observe(self, *, own_job=None, vram_baseline=None, refresh=False):
         now = time.monotonic()
-        if self.sampled_at is None or now - self.sampled_at >= POLL_SECONDS or own_job != self.sampled_job:
+        if refresh or self.sampled_at is None or now - self.sampled_at >= POLL_SECONDS or own_job != self.sampled_job:
             if self.sampled_at is None or now - self.sampled_at > pc_state.MAX_SAMPLE_GAP:
                 self.light_since = None
-            self.load = self.read_load() if own_job is None else self.read_load(own_job=own_job)
+            self.load = None
+            with suppress(OSError, ValueError):
+                self.load = (self.read_load() if own_job is None
+                             else self.read_load(own_job=own_job, vram_baseline=vram_baseline))
             self.sampled_at = now
             self.sampled_job = own_job
             now = time.monotonic()
-        self.fullscreen = self.read_fullscreen()
+        self.fullscreen = None
+        with suppress(OSError, ValueError):
+            self.fullscreen = self.read_fullscreen()
         if not light_load(self.load, self.fullscreen):
             self.light_since = None
         elif self.light_since is None:
@@ -351,7 +360,7 @@ class PresenceMonitor:
 
 def model_fits(model, load):
     if (model is None or model.vram_gib is None or not load.total_memory_bytes
-            or load.total_vram_gib is None or load.used_vram_gib is None):
+            or not known_vram(load)):
         return False
     ram_percent = model.ram_gb * 1e9 / load.total_memory_bytes * 100
     owner_vram = load["gpu-memory"]
@@ -388,8 +397,9 @@ class AttemptCheckpoint:
         self.mode = self.initial_mode = mode
         self.model = model
         self.present_since = None
+        self.worker_started = False
 
-    def __call__(self, minimum=None, *, own_job=None):
+    def __call__(self, minimum=None, *, own_job=None, vram_baseline=None, refresh=False, priority_limited=True):
         runner = self.runner
         if minimum is not None and self.mode != AWAY:
             raise OwnerReturned
@@ -398,10 +408,13 @@ class AttemptCheckpoint:
         except OSError as exc:
             raise OwnerReturned("console input unavailable" if self.mode == PRESENT_LIGHT else "owner returned") from exc
         presence = runner.presence
-        if presence is not None:
-            presence.observe(own_job=own_job)
-            if self.mode == AWAY and watching_or_playing(presence.load, presence.fullscreen):
-                raise OwnerReturned("fullscreen, video decode, or 3D activity")
+        if presence is None:
+            raise OwnerReturned("presence unavailable")
+        presence.observe(own_job=own_job, vram_baseline=vram_baseline, refresh=refresh)
+        if watching_or_playing(presence.load, presence.fullscreen):
+            raise OwnerReturned("fullscreen, video decode, or 3D activity or unavailable readings")
+        if not known_vram(presence.load):
+            raise OwnerReturned("dedicated VRAM reading unavailable")
         if minimum is not None:
             if reading.tick != self.started.tick or reading.seconds < max(runner.idle_seconds, minimum):
                 raise OwnerReturned
@@ -412,7 +425,9 @@ class AttemptCheckpoint:
             if runner.apps is not None and runner.restore_reason is not None and time.monotonic() >= runner.next_restore:
                 runner.restore_apps(runner.restore_reason, reading)
         elif reading.tick != self.started.tick or reading.seconds < runner.idle_seconds:
-            if presence is None or presence.mode(reading.seconds, runner.idle_seconds) != PRESENT_LIGHT:
+            if not priority_limited:
+                raise OwnerReturned("owner returned while using per-process priority")
+            if presence.mode(reading.seconds, runner.idle_seconds) != PRESENT_LIGHT:
                 raise OwnerReturned
             _, model = fitting_model(self.job, presence.load, prefer_light=False)
             if model is None:
@@ -466,18 +481,33 @@ def cleanup_owned_job(cleanup):
 
 
 def run_owned(command, work, checkpoint, *, timeout, env=None,
-              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, on_exit=None):
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, on_exit=None, model_worker=False):
     job = OwnedProcessJob()
     with cleanup_owned_job(job.close):
         with pc_state.registered_job(job.name, storage=job.storage_job == job.name):
             command, environment = dev_launch.prepare(command, env or os.environ)
-            checkpoint()
-            child = job.start(command, cwd=work, env=environment, stdout=stdout, stderr=stderr,
-                              light_priority=True)
+            attempt = checkpoint if isinstance(checkpoint, AttemptCheckpoint) else None
+            baseline = None
+            if attempt is None:
+                checkpoint()
+            else:
+                checkpoint(refresh=True)
+                if model_worker:
+                    baseline = attempt.runner.presence.load.adapter_vram_bytes
+                    if baseline is None:
+                        raise OwnerReturned("dedicated VRAM baseline unavailable")
+            try:
+                child = job.start(command, cwd=work, env=environment, stdout=stdout, stderr=stderr,
+                                  light_priority=True, allow_priority_fallback=attempt is not None and attempt.mode == AWAY)
+            except JobPriorityError as exc:
+                raise OwnerReturned(str(exc)) from exc
+            if attempt is not None and model_worker:
+                attempt.worker_started = True
 
             def check_priority():
-                if isinstance(checkpoint, AttemptCheckpoint):
-                    checkpoint(own_job=job.name)
+                if attempt is not None:
+                    checkpoint(own_job=job if model_worker else None, vram_baseline=baseline,
+                               priority_limited=job.priority_limited)
                 else:
                     checkpoint()
                 job.set_light_priority()
@@ -517,7 +547,7 @@ def generate(work, checkpoint):
     env["NO_PROXY"] = "127.0.0.1,localhost"
     with gpu_holder():
         return run_owned([sys.executable, "-B", str(Path(__file__).resolve()), "--worker", str(work)],
-                         ROOT, checkpoint, timeout=7200, env=env)
+                         ROOT, checkpoint, timeout=7200, env=env, model_worker=True)
 
 
 def check_command(work, job, checkpoint, result):
@@ -875,15 +905,14 @@ class Runner:
                 self.restore_apps("owner returned")
             if before is None:
                 return "requeued"
+        if job["kind"] == "research" and requeued and checkpoint.worker_started:
+            # Once a research worker starts, an interruption may have happened after queries were sent.
+            reason, requeued, unknown = "owner returned during research", False, False
         if job["engine"] == "dsh":
             from scripts import dsh_local
 
-            if receipt.get("reason") in (dsh_local.SEARCH_PATH_LEAK, dsh_local.FETCH_PATH_LEAK):
+            if not requeued and receipt.get("reason") in (dsh_local.SEARCH_PATH_LEAK, dsh_local.FETCH_PATH_LEAK):
                 reason = receipt["reason"]
-                requeued = False
-            elif requeued:
-                # An interrupted research run may already have sent queries; it is not run again automatically.
-                reason, requeued, unknown = "owner returned during research", False, False
 
         record = {
             "attempt": uuid4().hex, "trial": job["trial"], "id": job["id"], "kind": job["kind"],
