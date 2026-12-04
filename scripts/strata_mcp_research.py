@@ -82,7 +82,8 @@ def serving(work, profile):
 # A source counts only when the model read the page itself: the URL it passed to a page-reading tool
 # whose call succeeded. Search result text is not parsed, because Strata flattens every content block
 # into one string and a snippet can imitate any result layout.
-PAGE_TOOL = re.compile(r"(?:fetch|crawl|scrape|read_page|page_content|get_page)", re.IGNORECASE)
+# Read from each endpoint's tools/list on 2026-12-04; all take a urls list (Keenable also a single url).
+PAGE_TOOLS = {"exa__web_fetch_exa", "parallel__web_fetch", "keenable__fetch_page_content"}
 
 
 def argument_urls(value):
@@ -122,8 +123,11 @@ def research_trace(events, local_paths=None):
         elif item.get("event") == "result" and call_id in calls:
             name, arguments = calls.pop(call_id)
             if item.get("ok") is True and not item.get("skipped"):
-                if PAGE_TOOL.search(name):
-                    urls.update(dict.fromkeys(argument_urls(arguments)))
+                if name in PAGE_TOOLS:
+                    # The call succeeds as a whole even when some requested pages return nothing,
+                    # so a requested URL counts only when the returned text names it.
+                    text = item.get("text") if isinstance(item.get("text"), str) else ""
+                    urls.update(dict.fromkeys(url for url in argument_urls(arguments) if url in text))
                 search_completed |= name in SEARCH_TOOLS
     trace = {"tool_calls": dict(counts), "fetched_urls": list(urls), "search_completed": search_completed}
     if reason:

@@ -32,19 +32,23 @@ def test_strata_mcp_sources_are_urls_the_model_read_with_a_successful_page_tool(
         {"event": "result", "id": "unknown", "ok": True, "text": NPM},
         {"event": "call", "id": "s1", "name": "parallel__web_search", "arguments": {"objective": "llama.cpp"}},
         {"event": "result", "id": "s1", "ok": True, "text": json.dumps({"results": [{"url": GITHUB}]})},
-        {"event": "call", "id": "f1", "name": "parallel__web_fetch", "arguments": {"urls": [GITHUB, PYPI + " "]}},
-        {"event": "result", "id": "f1", "ok": True, "text": "page text"},
-        {"event": "call", "id": "f2", "name": "exa__crawling_exa", "arguments": {"url": NPM}},
+        # The call succeeds as a whole; only pages whose URL appears in the returned text count.
+        {"event": "call", "id": "f1", "name": "parallel__web_fetch", "arguments": {"urls": [GITHUB, PYPI + " ", NPM]}},
+        {"event": "result", "id": "f1", "ok": True, "text": f"URL: {GITHUB}\npage\nURL: {PYPI}\npage"},
+        # A name that only looks like a page tool is not one of the endpoints' page tools.
+        {"event": "call", "id": "f5", "name": "exa__crawling_exa", "arguments": {"urls": [HF]}},
+        {"event": "result", "id": "f5", "ok": True, "text": HF},
+        {"event": "call", "id": "f2", "name": "exa__web_fetch_exa", "arguments": {"url": NPM}},
         {"event": "result", "id": "f2", "ok": False, "text": "Failed"},
         {"event": "call", "id": "f3", "name": "keenable__fetch_page_content", "arguments": {"url": HF}},
         {"event": "result", "id": "f3", "ok": False, "skipped": True, "text": ""},
-        {"event": "call", "id": "f4", "name": "exa__crawling_exa", "arguments": {"url": "not a url"}},
+        {"event": "call", "id": "f4", "name": "exa__web_fetch_exa", "arguments": {"url": "not a url"}},
         {"event": "result", "id": "f4", "ok": True, "text": ""},
         {"event": "limit", "max_rounds": 16},
     ]
     assert mcp.research_trace(events) == {
-        "tool_calls": {"parallel__web_search": 1, "parallel__web_fetch": 1, "exa__crawling_exa": 2,
-                       "keenable__fetch_page_content": 1},
+        "tool_calls": {"parallel__web_search": 1, "parallel__web_fetch": 1, "exa__web_fetch_exa": 2,
+                       "keenable__fetch_page_content": 1, "exa__crawling_exa": 1},
         "fetched_urls": [GITHUB, PYPI],
         "search_completed": True,
     }
@@ -69,7 +73,8 @@ def test_strata_research_never_takes_sources_from_result_text(text):
 def test_strata_research_accepts_a_page_the_model_read():
     trace = mcp.research_trace([
         {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [ARXIV]}},
-        {"event": "result", "id": "read", "ok": True, "text": "x" * 20 + "\n\n[... truncated: the tool returned 99 characters]",
+        {"event": "result", "id": "read", "ok": True,
+         "text": f"URL: {ARXIV}\n" + "x" * 20 + "\n\n[... truncated: the tool returned 99 characters]",
          "truncated": True},
     ])
     answer = {"answer": "2309.02612", "sources": [ARXIV]}

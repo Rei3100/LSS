@@ -817,7 +817,7 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         {"event": "call", "id": "1", "name": "exa__web_search_exa", "arguments": {"query": unreturned}},
         {"event": "result", "id": "1", "ok": True, "text": f"URL: {unreturned}"},
         {"event": "call", "id": "2", "name": "parallel__web_fetch", "arguments": {"urls": [source]}},
-        {"event": "result", "id": "2", "ok": True, "text": "page"},
+        {"event": "result", "id": "2", "ok": True, "text": f"URL: {source}\npage"},
     ]
     trial = next(item for item in BUNDLED_JOBS if item["id"] == f"research-{judge_kind}-mcp")
 
@@ -901,7 +901,7 @@ def test_strata_mcp_research_fails_sent_leaks_and_redacts_records(queue, monkeyp
         {"event": "call", "id": "leak", "name": tool, "arguments": arguments},
         {"event": "result", "id": "leak", "ok": False, "text": "Tool failed"},
         {"event": "call", "id": "read", "name": "parallel__web_fetch", "arguments": {"urls": [source]}},
-        {"event": "result", "id": "read", "ok": True, "text": "page"},
+        {"event": "result", "id": "read", "ok": True, "text": f"URL: {source}\npage"},
     ]
 
     def complete(*args, **kwargs):
