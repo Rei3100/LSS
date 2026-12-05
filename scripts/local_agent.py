@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from scripts import dsh_local, local_agent_tools, mcp_guard_proxy, strata_ledger, strata_mcp_research
+from scripts import research_privacy, local_agent_tools, mcp_guard_proxy, strata_ledger, strata_mcp_research
 from scripts.dev_quiet_mode import GPUDeferred, require_gpu_allowed
 from scripts.gpu_lease import WindowsMutexLease
 from scripts.idle_local_ai_checks import url_key
@@ -98,7 +98,7 @@ def audit(work, name="local-tools.jsonl"):
 
 def result_record(work, answer, choice, config):
     events = choice.get("message", {}).get("strata_mcp")
-    local_paths = dsh_local.local_path_pattern(work, ROOT, config["write"])
+    local_paths = research_privacy.local_path_pattern(work, ROOT, config["write"])
     # The trace's private-path check applies only to tool calls that can send data to free-search.
     events = [event for event in events or () if isinstance(event, dict)]
     web_ids = {event["id"] for event in events if config["web"] and event.get("event") == "call"
@@ -236,7 +236,7 @@ def main(argv=None):
     try:
         config = local_agent_tools.policy(args.allow_read, args.allow_cmd, args.allow_write, args.allow_web)
         if args.allow_cmd or args.allow_web:
-            dsh_local.check_research_task(args.task)
+            research_privacy.check_research_task(args.task)
         return run_cli(args.task, config, args.profile)
     except (OSError, ValueError) as exc:
         parser.exit(2, f"local_agent: {exc}\n")

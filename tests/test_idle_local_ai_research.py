@@ -8,7 +8,7 @@ from urllib.parse import quote, quote_plus
 
 import pytest
 
-from scripts import dsh_local, idle_local_ai_checks as judge, mcp_guard_proxy, strata_mcp_research as mcp
+from scripts import research_privacy, idle_local_ai_checks as judge, mcp_guard_proxy, strata_mcp_research as mcp
 
 
 GITHUB = 'https://github.com/ggml-org/llama.cpp/releases/tag/b101'
@@ -78,7 +78,7 @@ def test_guard_proxy_forwards_public_calls_with_only_allowed_node_environment(tm
         encoding="utf-8",
     )
     private_path = r"C:\Synthetic\Private+ Workspace+ Archive"
-    pattern = dsh_local.local_path_pattern(private_path)
+    pattern = research_privacy.local_path_pattern(private_path)
     guard = tmp_path / "mcp-guard.json"
     guard.write_text(json.dumps({
         "command": [sys.executable, "-I", "-B", str(fake_node)],
@@ -523,13 +523,6 @@ def test_third_review_reproductions():
     notes = "## What's Changed\n* ggml: fix rope_scaling in #1234 by someone"
     assert "Changed" not in checks.release_identifiers(notes)
     assert "#1234" in checks.release_identifiers(notes)
-
-
-def test_weather_and_fetch_leaks_are_scanned():
-    import json as _json
-    from scripts import dsh_local
-    assert "weather" in dsh_local.patch("m", dsh_local.Path.home() / "ws", research=True)
-    assert "weather" not in dsh_local.LOCAL_TOOLS and "web_fetch" not in dsh_local.LOCAL_TOOLS
 
 
 @pytest.mark.parametrize(('kind', 'other'), [

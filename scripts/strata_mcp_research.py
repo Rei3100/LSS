@@ -10,7 +10,7 @@ import sys
 import time
 from urllib.error import URLError
 
-from scripts import devenv_vars, dsh_local, mcp_guard_proxy
+from scripts import devenv_vars, research_privacy, mcp_guard_proxy
 from scripts.idle_local_ai_checks import url_key
 
 
@@ -37,7 +37,7 @@ def free_server(work, *, tools=None, private_paths=()):
         raise StartupError(f"Standalone dsh-free-search MCP entry point is missing: {entry}")
 
     proxy = Path(mcp_guard_proxy.__file__).resolve()
-    local_paths = dsh_local.local_path_pattern(work, proxy.parents[1], *private_paths)
+    local_paths = research_privacy.local_path_pattern(work, proxy.parents[1], *private_paths)
     guard = work / "mcp-guard.json"
     settings = {"command": [node, str(entry)], "path_pattern": local_paths.pattern,
                 "path_flags": local_paths.flags}
@@ -97,9 +97,9 @@ def redact_reply(text, local_paths):
     try:
         value = json.loads(text)
     except ValueError:
-        return dsh_local.redact_research(text, local_paths)
+        return research_privacy.redact_research(text, local_paths)
     # Redact inside each string so token-level redaction preserves JSON syntax.
-    return json.dumps(dsh_local.redact_research(value, local_paths, redact_keys=True), ensure_ascii=False)
+    return json.dumps(research_privacy.redact_research(value, local_paths, redact_keys=True), ensure_ascii=False)
 
 
 @contextmanager
@@ -171,8 +171,8 @@ def research_trace(events, local_paths=None):
             calls[call_id] = (name, item.get("arguments"))
             # Scan every tool call, including argument keys and nested values.
             if (local_paths is not None and reason is None
-                    and dsh_local.has_local_path(item.get("arguments"), local_paths)):
-                reason = dsh_local.FETCH_PATH_LEAK if "fetch" in name else dsh_local.SEARCH_PATH_LEAK
+                    and research_privacy.has_local_path(item.get("arguments"), local_paths)):
+                reason = research_privacy.FETCH_PATH_LEAK if "fetch" in name else research_privacy.SEARCH_PATH_LEAK
         elif item.get("event") == "result" and call_id in calls:
             name, arguments = calls.pop(call_id)
             if item.get("ok") is True and not item.get("skipped"):
@@ -188,7 +188,7 @@ def research_trace(events, local_paths=None):
     if reason:
         trace["reason"] = reason
     if local_paths is not None:
-        trace = dsh_local.redact_research(trace, local_paths)
-        trace["tool_calls"] = {dsh_local.redact_research(tool, local_paths): count
+        trace = research_privacy.redact_research(trace, local_paths)
+        trace["tool_calls"] = {research_privacy.redact_research(tool, local_paths): count
                                for tool, count in trace["tool_calls"].items()}
     return trace
