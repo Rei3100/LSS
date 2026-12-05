@@ -6,12 +6,13 @@
 
 Exit 3 defers work when a server, the GPU lease, or memory is unavailable,
 or when apply --allow-minor has insufficient SSD capacity.
-Receipts, interrupted updates, and rejected release/package hashes use development state.
+Receipts, interrupted updates, and rejected candidates use development state.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ REPO = 'https://github.com/Niko1221/Strata'
 RECEIPTS = dev_state_root(ROOT) / 'strata-updates'
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 COMPONENTS = ('engine', 'control')
+UPDATER_SHA256 = hashlib.sha256(Path(__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
 
 
 class Refused(RuntimeError):
@@ -181,14 +183,11 @@ def component_command(action, argument):
     if action == 'cli':
         from strata_cli.cli import main
         raise SystemExit(main(json.loads(argument)))
-    if action in ('smoke-status', 'smoke-stop'):
+    if action == 'smoke-stop':
         from strata_control import runtime
         instances = runtime.active_managed_instances()
-        if action == 'smoke-stop':
-            stopped = [runtime.stop(item['profile'], timeout=180) for item in instances]
-            print(json.dumps({'ok': all(item.get('ok') for item in stopped)}))
-        else:
-            print(json.dumps({'ok': any(item['state'] == 'ready' for item in instances)}))
+        stopped = [runtime.stop(item['profile'], timeout=180) for item in instances]
+        print(json.dumps({'ok': all(item.get('ok') for item in stopped)}))
         return
 
     from strata_control import engine_component as ec, feed, signing, updater
@@ -422,6 +421,39 @@ class Ops:
             if not path.is_file() or path.stat().st_size != size:
                 raise Refused('install the Coder model before running the update smoke')
 
+    def start_smoke(self, runtime):
+        def run(*args):
+            proc = self.native('cli', [*args, '--output', 'json'], check=False, runtime=runtime)
+            try:
+                report = json.loads(proc.stdout.strip().splitlines()[-1])
+            except (IndexError, ValueError):
+                report = None
+            if not isinstance(report, dict):
+                raise RuntimeError(f'Strata {args[0]} produced no startup result (exit {proc.returncode})')
+            return proc.returncode, report
+
+        self.dev.require_model_files(self.model, 'coder')
+        profile = self.dev.prepared_profile(self.home, self.model, 'coder')
+        if profile is None:
+            code, report = run(*self.dev.launch_args(self.model, 'coder'))
+            if code == 0 and report.get('ok') and self.dev.URL in report.get('urls', []):
+                return
+            if code == 6:  # A launch can save a valid profile before its synchronous startup fails.
+                profile = self.dev.prepared_profile(self.home, self.model, 'coder')
+        if profile is not None:
+            # The HTTP listener opens before Control has verified a first token from this managed instance.
+            code, report = run('runtime', 'start', '--profile', profile, '--wait', '1200')
+            if report.get('engine_fallback'):
+                raise RuntimeError('Strata fell back to the previous engine during the smoke start')
+            if code == 0 and report.get('ok') and report.get('state') == 'ready':
+                return
+        error = report.get('error') or report.get('engine_problem') or report.get('message')
+        if isinstance(error, dict):
+            error = error.get('message') or error.get('code')
+        phase = report.get('phase') or report.get('state')
+        detail = ', '.join(str(value) for value in (phase, error) if value)
+        raise RuntimeError(f"Strata smoke startup failed (exit {code}): {detail or 'no ready instance reported'}")
+
     def gate(self, out):
         self.admit_smoke()
         with socket.socket() as probe:
@@ -433,15 +465,11 @@ class Ops:
                 raise
         # Reuse the profile settings, with an isolated runtime so cleanup cannot stop another server.
         runtime = out / 'smoke-runtime'
-        old_cli = self.dev.cli
-        self.dev.cli = lambda home, *args, check=True: self.native('cli', args, check=check, runtime=runtime)
         started = False
         try:
             try:
-                self.dev.start_ready(self.home, self.model, 'coder')
-                started = self.native('smoke-status', {}, runtime=runtime)['ok']
-                if not started:
-                    raise RuntimeError('the smoke runtime did not start')
+                self.start_smoke(runtime)
+                started = True
                 report = api_smoke(self.dev.request)
                 write_state(out / 'smoke.json', report)
                 return report
@@ -452,8 +480,6 @@ class Ops:
             if not started and not isinstance(exc, Deferred):
                 self.admit_smoke()  # After cleanup, classify a port race or memory pressure as a deferral.
             raise
-        finally:
-            self.dev.cli = old_cli
 
 
 def api_smoke(request):
@@ -570,8 +596,10 @@ def apply_update(ops, pin, out, directory, *, allow_minor=False, force=False, sa
     decision = result['decision'] = do_check(ops, pin, allow_minor=allow_minor)
     if decision['action'] != 'update':
         return finish('refused', reason=decision['reason']) if decision['action'] == 'refuse' else finish('current')
-    key = {'tag': decision['tag'], 'sha256': {name: pkg['sha256'] for name, pkg in decision['packages'].items()}}
+    key = {'tag': decision['tag'], 'sha256': {name: pkg['sha256'] for name, pkg in decision['packages'].items()},
+           'updater_sha256': UPDATER_SHA256}
     history = read_json(rejected) if rejected.exists() else {'candidates': []}
+    # A legacy entry has no updater hash and therefore records a failure from before this revision.
     if key in history['candidates'] and not force:
         return finish('rejected-candidate', reason='this release and package combination already failed')
     before = decision['before']
