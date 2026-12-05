@@ -2,6 +2,7 @@
 import ctypes
 from contextlib import contextmanager
 from ctypes import wintypes
+import logging
 import math
 import os
 from pathlib import Path
@@ -23,6 +24,13 @@ WATCH_TIMEOUT_ENV = "LSS_IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
 _STORAGE_JOB = "DEV_STORAGE_JOB"
 _WATCH_TIMEOUT = "IN_PROCESS_JOB_WATCH_TIMEOUT_SECONDS"
 DEFAULT_WATCH_TIMEOUT = 86400
+JOB_EXTENDED_LIMIT_INFORMATION = 9
+JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x0020
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+
+class JobPriorityError(OSError):
+    pass
 
 
 class _Basic(ctypes.Structure):
@@ -105,6 +113,10 @@ class OwnedProcessJob:
             fn = getattr(self._nt, name)
             fn.argtypes = [wintypes.HANDLE]
             fn.restype = ctypes.c_long
+        self._set_process_info = getattr(self._nt, "NtSetInformationProcess", None)
+        if self._set_process_info is not None:
+            self._set_process_info.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+            self._set_process_info.restype = ctypes.c_long
         self.name = "Local\\LSS-Owned-" + uuid.uuid4().hex
         ctypes.set_last_error(0)
         self._handle = k.CreateJobObjectW(None, self.name)
@@ -117,23 +129,42 @@ class OwnedProcessJob:
         self._kill_on_close = kill_on_close
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        info = _Extended()
-        info.basic.flags = 0x2000 if kill_on_close else 0  # no breakaway
-        if not k.SetInformationJobObject(self._handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        if not self._set_limits():
             error = ctypes.get_last_error()
             self.close()
             raise ctypes.WinError(error)
         self.storage_job = storage_accounting_job(k, self._handle, self.name)
 
+    def _set_limits(self, priority=None):
+        info = _Extended()
+        if self._kill_on_close:
+            info.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if priority is not None:
+            info.basic.flags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            info.basic.priority = priority
+        return self._k.SetInformationJobObject(self._handle, JOB_EXTENDED_LIMIT_INFORMATION,
+                                               ctypes.byref(info), ctypes.sizeof(info))
+
     def _require_open(self):
         if not self._handle:
             raise RuntimeError("Job is closed")
 
-    def start(self, command, env=None, cwd=None, stdout=None, stderr=None, *, stdin=subprocess.DEVNULL):
+    def _lower_io_priority(self, handle):
+        if self._set_process_info is not None:
+            io_low = wintypes.ULONG(1)  # IoPriorityLow, below the default IoPriorityNormal
+            self._set_process_info(handle, 33, ctypes.byref(io_low), ctypes.sizeof(io_low))  # ProcessIoPriority
+
+    def start(self, command, env=None, cwd=None, stdout=None, stderr=None, *, stdin=subprocess.DEVNULL,
+              light_priority=False):
         self._require_open()
         if self._started:
             raise RuntimeError("Job already started")
         self._started = True
+        if light_priority and not self._set_limits(dev_launch.CPU.priority):
+            error = ctypes.get_last_error()
+            logging.getLogger("idle-local-ai-runner").warning(
+                "Windows rejected the Job priority limit (error %d); worker start blocked", error)
+            raise JobPriorityError("Windows rejected the Job priority limit")
         child_env = storage_job_environment(env, self.storage_job)
         devenv_vars.set_both(child_env, "OWNED_PROCESS_JOB", self.name)
         child = subprocess.Popen(command, env=child_env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
@@ -146,6 +177,8 @@ class OwnedProcessJob:
                 raise ctypes.WinError(ctypes.get_last_error())
             if not contained.value:
                 raise RuntimeError("Started process is not contained in Job")
+            if light_priority:
+                self._lower_io_priority(int(child._handle))
             status = self._nt.NtResumeProcess(int(child._handle))
             if status < 0:
                 raise OSError(f"NtResumeProcess failed: 0x{status & 0xffffffff:08x}")

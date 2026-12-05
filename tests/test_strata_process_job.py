@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from strata_process_job import OwnedProcessJob
+from strata_process_job import JobPriorityError, OwnedProcessJob
 from gpu_run import _run_capped
 
 
@@ -56,6 +56,41 @@ class OwnedProcessJobTest(unittest.TestCase):
         finally:
             job.close()
             child.wait(timeout=10)
+
+    def test_light_job_limits_children_that_request_normal_priority(self):
+        report = ('import ctypes; k = ctypes.windll.kernel32; '
+                  'print(k.GetPriorityClass(ctypes.c_void_p(-1)), flush=True)')
+
+        def spawn(code):
+            return (report + '\nimport subprocess, sys\n'
+                    f'child = subprocess.run([sys.executable, "-I", "-B", "-c", {code!r}], check=True, '
+                    'stdout=subprocess.PIPE, text=True, '
+                    'creationflags=subprocess.CREATE_NO_WINDOW | subprocess.NORMAL_PRIORITY_CLASS)\n'
+                    'print(child.stdout, end="", flush=True)\n')
+
+        launcher = spawn(spawn(report))
+        job = OwnedProcessJob()
+        try:
+            root = job.start([sys.executable, '-I', '-B', '-c', launcher], light_priority=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout, stderr = root.communicate(timeout=10)
+            self.assertEqual(root.returncode, 0, stderr)
+            self.assertEqual(list(map(int, stdout.split())), [subprocess.BELOW_NORMAL_PRIORITY_CLASS] * 3)
+        finally:
+            job.close()
+
+    def test_light_job_blocks_process_creation_when_priority_limit_is_required(self):
+        job = OwnedProcessJob()
+        try:
+            with mock.patch.object(job._k, 'SetInformationJobObject', return_value=False), \
+                    mock.patch('subprocess.Popen') as popen, \
+                    self.assertLogs('idle-local-ai-runner', 'WARNING') as messages:
+                with self.assertRaises(JobPriorityError):
+                    job.start(['worker'], light_priority=True)
+            popen.assert_not_called()
+            self.assertIn('worker start blocked', messages.output[0])
+        finally:
+            job.close()
 
     def test_signal_tolerates_only_the_terminating_status(self):
         job = OwnedProcessJob()
