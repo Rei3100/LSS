@@ -29,7 +29,9 @@ worker already started. Present-light mode also waits for
 sustained low owner load, starts models only when they fit the memory limits,
 prefers Ornith for eligible tasks, and leaves apps open. Typing and mouse movement
 are fine in present-light mode. --report shows time in each mode. Unexpected
-runner errors go to idle-local-ai-runner.log in development state.
+runner errors, each change of the runner's state (eligible mode, or what stops it:
+queue empty, full screen, video, 3D, owner load, input) and each trial result go to
+idle-local-ai-runner.log in development state.
 """
 from __future__ import annotations
 
@@ -360,6 +362,62 @@ def choose_mode(input_seconds, idle_seconds, load, fullscreen, light_seconds):
     if light_seconds >= pc_state.SUSTAINED_SECONDS and light_load(load, fullscreen):
         return PRESENT_LIGHT
     return None
+
+
+def waiting_reason(reading, presence, idle_seconds, queued):
+    """One short state for the runner log: what it can do now, or what stops it."""
+    if not queued:
+        return "queue empty"
+    if presence is None:
+        return "presence unavailable"
+    if reading is None:
+        return "input unavailable"
+    mode = presence.mode(reading.seconds, idle_seconds)
+    if mode is not None:
+        return mode
+    load, fullscreen = presence.load, presence.fullscreen
+    who = "away" if reading.seconds >= idle_seconds else "present"
+    if load is None or not known_vram(load):
+        return f"{who}: readings unavailable"
+    if fullscreen is not False:
+        return f"{who}: full-screen window" if fullscreen else f"{who}: full-screen state unknown"
+    for signal, limit in (("video_decode", VIDEO_DECODE_PERCENT), ("gpu_3d", GPU_3D_PERCENT)):
+        value = getattr(load, signal, None)
+        if signal in load.incomplete or value is None or not 0 <= value < limit:
+            return f"{who}: {signal.replace('_', ' ')}"
+    if who == "present":
+        over = [name for name, limit in pc_state.RESOURCES.items()
+                if load.get(name) is None or not 0 <= load[name] < limit.threshold]
+        if over or load.incomplete:
+            return "present: owner load " + ",".join(over or sorted(load.incomplete))
+        return "present: waiting for sustained light load"
+    return f"{who}: waiting"
+
+
+class StateLog:
+    """Write the runner's state to its log each time it changes, so idle time explains itself."""
+
+    HOLD_SECONDS = 5  # a state that lasts less than this (a one-sample jump) is not written
+
+    def __init__(self, logger):
+        self.logger = logger
+        self.state = self.pending = None
+        self.since = self.pending_since = time.monotonic()
+
+    def __call__(self, state, reading=None, presence=None):
+        now = time.monotonic()
+        if state == self.state:
+            self.pending = None
+            return
+        if state != self.pending:
+            self.pending, self.pending_since = state, now
+        if now - self.pending_since < self.HOLD_SECONDS:
+            return
+        held = "" if self.state is None else f" after {self.pending_since - self.since:.0f} s of {self.state!r}"
+        idle = "" if reading is None else f"; input idle {reading.seconds:.0f} s"
+        readings = "" if presence is None else reading_summary(presence.load, presence.fullscreen)
+        self.logger.info("state %r%s%s%s", state, held, idle, readings)
+        self.state, self.since, self.pending = state, self.pending_since, None
 
 
 class PresenceMonitor:
@@ -1383,6 +1441,7 @@ def runner_session(queue, ledger, idle_seconds, once, logger):
     runner = Runner(queue, ledger, idle_seconds=idle_seconds)
     desktop_error_logged = False
     finished_once = False
+    state_log = StateLog(logger)
     try:
         while True:
             try:
@@ -1415,12 +1474,15 @@ def runner_session(queue, ledger, idle_seconds, once, logger):
                         break
                     if result != "deferred":
                         print(f"{job['id']} {job['trial']}: {result}", flush=True)
+                        logger.info("trial %s %s %s %s: %s", job["id"], job["kind"], job["engine"], job["model"], result)
                 if once:
                     finished_once = True
                     break
                 for _ in range(RETRY_SECONDS):
                     time.sleep(POLL_SECONDS)
                     reading = runner.poll_owner(observe_presence=bool(jobs))
+                    state_log(waiting_reason(reading, runner.presence, idle_seconds, bool(jobs)),
+                              reading, runner.presence)
                     if (waiting_for_presence and reading is not None and runner.presence is not None
                             and runner.presence.mode(reading.seconds, idle_seconds) is not None):
                         break
@@ -1447,6 +1509,7 @@ def run_runner(queue, ledger, *, idle_seconds, once):
     handler = RotatingFileHandler(log_path, maxBytes=1024**2, backupCount=2, encoding="utf-8", delay=True)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
     try:
         while True:
             try:
