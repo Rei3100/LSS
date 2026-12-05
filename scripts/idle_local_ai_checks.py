@@ -159,7 +159,8 @@ def url_key(value):
         return re.sub(r"%[0-9A-Fa-f]{2}", replace, text)
 
     default_port = 443 if parts.scheme == "https" else 80
-    return parts.scheme, parts.hostname, port or default_port, normalize(parts.path or "/"), normalize(parts.query)
+    return (parts.scheme, parts.hostname, default_port if port is None else port,
+            normalize(parts.path or "/"), normalize(parts.query))
 
 
 def latest_version(kind):
@@ -236,7 +237,13 @@ def japanese_summary(answer, sources, tags):
     return False
 
 
-def self_setup_verdict(data, fetched):
+def verified_source_keys(citations, fetched, exact_urls):
+    if exact_urls:
+        return {url_key(value) for value in citations if value in fetched} - {None}
+    return {url_key(value) for value in citations} & fetched
+
+
+def self_setup_verdict(data, fetched, *, exact_urls=False):
     if not isinstance(data, dict) or not {"options", "recommendation", "performance_tips", "unknowns"} <= data.keys():
         return 1, "Expected options, recommendation, performance_tips and unknowns"
 
@@ -269,9 +276,9 @@ def self_setup_verdict(data, fetched):
             sources = item["sources"]
             if not isinstance(sources, list) or not sources or not all(nonempty_text(value) for value in sources):
                 return 1, f"{group} item {index} sources must be a nonempty list of URL strings"
-            verified = {url_key(value) for value in sources} & fetched
+            verified = verified_source_keys(sources, fetched, exact_urls)
             if not verified:
-                return 1, f"{group} item {index} must cite a URL fetched in this run"
+                return 1, f"{group} item {index} must cite a URL recorded by a research tool in this run"
             cited.update(verified)
     options = data["options"]
     descriptions = distinct_texts(options, "how_it_works")
@@ -285,28 +292,29 @@ def self_setup_verdict(data, fetched):
     if len(distinct_texts(tips, "tip")) != len(tips):
         return 1, "Performance tips must have distinct tip texts"
     if len(cited) < 3 or len({host for _, host, _, _, _ in cited}) < 2:
-        return 1, "Expected at least three distinct cited URLs fetched in this run from at least two hosts"
+        return 1, "Expected at least three distinct cited URLs recorded by research tools in this run from at least two hosts"
     return 0, "Claude will review the research content after this automated check."
 
 
-def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
-    fetched = {url_key(value) for value in fetched_urls} - {None}
+def research_verdict(kind, data, fetched_urls, *, latest_at_start=None, exact_urls=False):
+    fetched = ({value for value in fetched_urls if isinstance(value, str)} if exact_urls
+               else {url_key(value) for value in fetched_urls} - {None})
     if kind == "self-setup":
-        return self_setup_verdict(data, fetched)
+        return self_setup_verdict(data, fetched, exact_urls=exact_urls)
 
     if not isinstance(data, dict) or not isinstance(data.get("answer"), str) or not data["answer"].strip():
         return 1, "Answer must be a nonempty string"
     citations = data.get("sources")
     if not isinstance(citations, list) or not all(isinstance(value, str) for value in citations):
         return 1, "Sources must be a list of URL strings"
-    sources = {url_key(value) for value in citations} & fetched
+    sources = verified_source_keys(citations, fetched, exact_urls)
     if not sources:
-        return 1, "No cited source was successfully fetched by dsh in this run"
+        return 1, "No cited URL was recorded by a successful research tool in this run"
 
     answer = data["answer"]
     if kind == "arxiv-roformer":
         if not any("2309.02612" in unquote(f"{path}?{query}") for _, _, _, path, query in sources):
-            return 1, "Expected a fetched citation URL containing 2309.02612"
+            return 1, "Expected a citation URL containing 2309.02612"
         correct = arxiv_identifier(answer) == "2309.02612"
         return (0, "") if correct else (1, "Expected arXiv identifier 2309.02612")
 
@@ -322,7 +330,7 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
             if not any(host in VERSION_SOURCE_HOSTS[kind]
                        and (path.casefold().rstrip("/") + "/").startswith(target + "/")  # raw path: %2F stays inside a segment
                        for _, host, _, path, _ in sources):
-                return 1, "Expected a fetched citation on the release or package page"
+                return 1, "Expected a citation on the release or package page"
             strip_v = kind != "llama-release"
             if normalized_version(answer, strip_v) in {normalized_version(value, strip_v) for value in accepted}:
                 return 0, ""
@@ -331,14 +339,14 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None):
             correct = japanese_summary(answer, sources, accepted)
         except PUBLIC_API_ERRORS as exc:
             return JUDGE_UNKNOWN, f"Public judge API unavailable ({type(exc).__name__})"
-        failure = "Expected two Japanese sentences naming a change in the notes of the fetched release tag"
+        failure = "Expected two Japanese sentences naming a change in the notes of the cited release tag"
         # The judge cannot tell whether the summary agrees with the notes; Claude reads passing summaries.
         return (0, "PASS by form; Claude reviews whether the summary agrees with the notes") if correct else (1, failure)
 
     if kind != "hf-whisper-license":
         raise RuntimeError(f"Unknown research judge: {kind}")
     if not any("openai/whisper-large-v3" in unquote(f"{path}?{query}") for _, _, _, path, query in sources):
-        return 1, "Expected a fetched citation URL containing openai/whisper-large-v3"
+        return 1, "Expected a citation URL containing openai/whisper-large-v3"
     try:
         license_data = public_json(HF_WHISPER)["cardData"]["license"]
         accepted = license_data if isinstance(license_data, list) else [license_data]
@@ -357,12 +365,17 @@ def research_check(kind, output):
         data = json.loads(Path(output).read_text(encoding="utf-8-sig"))
         receipt = json.loads(Path("../receipt.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        print("Unable to read the answer JSON or dsh fetch receipt", file=sys.stderr)
+        print("Unable to read the answer JSON or research receipt", file=sys.stderr)
         return 1
     latest_at_start = receipt.get("latest_at_start")
     if kind == "npm-dsh" and "latest_at_start" not in receipt:
         latest_at_start = receipt.get("npm_latest_at_start")
-    code, reason = research_verdict(kind, data, receipt.get("fetched_urls", []), latest_at_start=latest_at_start)
+    source_urls = receipt.get("fetched_urls", [])
+    engine = receipt.get("engine")
+    exact_urls = receipt.get("exact_source_urls") is True or (
+        isinstance(engine, str) and engine.split("@", 1)[0] == "strata-mcp"
+    )
+    code, reason = research_verdict(kind, data, source_urls, latest_at_start=latest_at_start, exact_urls=exact_urls)
     if reason:
         print(reason, file=sys.stderr if code else sys.stdout)
     return code

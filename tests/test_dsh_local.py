@@ -2,7 +2,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 import pytest
 import yaml
@@ -218,20 +218,44 @@ def test_research_redirect_aliases_count_as_one_fetched_url():
     assert dsh_local.fetched_urls('\n'.join(map(json.dumps, trace))) == [final]
 
 
-def test_web_fetch_url_is_checked_and_redacted(tmp_path, monkeypatch):
-    workspace = tmp_path / 'Private Workspace'
+@pytest.mark.parametrize('encoding', ['percent', 'plus', 'double', 'triple', 'json-in-query', 'query-in-json',
+                                      'json-query-json', 'username'])
+def test_web_fetch_url_is_checked_and_redacted(monkeypatch, encoding):
+    workspace = 'C:\\Synthetic\\Private Wörkspace \U0001f3a7'
     monkeypatch.setenv('USERNAME', 'PrivateOperator')
     local_paths = dsh_local.local_path_pattern(workspace)
-    for private in (quote(str(workspace), safe=''), 'privateoperator'):
-        url = f'https://docs.example/?q={private}'
-        trace = [
-            {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch', 'input': {'url': url}},
-            {'type': 'tool_result', 'callId': 'fetch', 'status': 'completed', 'result': f'Fetched {url} (HTTP 200)\n'},
-        ]
-        receipt = dsh_local.research_trace('\n'.join(map(json.dumps, trace)), local_paths)
-        assert receipt['reason'] == 'local path sent in a web_fetch URL'
-        assert receipt['fetched_urls'] == ['https://docs.example/?q=[redacted]']
-        assert not receipt['search_completed']
+    plus = quote_plus(workspace)
+    double = quote_plus(plus)
+    private = {
+        'percent': quote(workspace, safe=''),
+        'plus': plus,
+        'double': double,
+        'triple': quote_plus(double),
+        'json-in-query': quote_plus(json.dumps(workspace)[1:-1]),
+        'query-in-json': plus.replace('%', r'\u0025'),
+        'json-query-json': quote_plus(json.dumps(workspace)[1:-1]).replace('%', r'\u0025'),
+        'username': '%70rivateoperator',
+    }[encoding]
+    suffix = '&public=%C3%A9+%2B'
+    url = f'https://docs.example/?q={private}{suffix}'
+    trace = [
+        {'type': 'tool_call', 'callId': 'fetch', 'tool': 'web_fetch', 'input': {'url': url}},
+        {'type': 'tool_result', 'callId': 'fetch', 'status': 'completed', 'result': f'Fetched {url} (HTTP 200)\n'},
+    ]
+    receipt = dsh_local.research_trace('\n'.join(map(json.dumps, trace)), local_paths)
+    assert receipt['reason'] == 'local path sent in a web_fetch URL'
+    assert receipt['fetched_urls'] == [f'https://docs.example/?q=[redacted]{suffix}']
+    assert not receipt['search_completed']
+
+
+def test_redaction_covers_the_whole_token_when_a_match_splits_a_decoded_span(monkeypatch):
+    monkeypatch.setenv('USERNAME', '\ufffdOperator')
+    local_paths = dsh_local.local_path_pattern(r'C:\Synthetic\Workspace')
+    # One malformed percent-encoded UTF-8 group decodes to two replacement characters.
+    for token in ('prefix%FF%80Operator/suffix', 'https://docs.example/?q=%FF%80Operator&public=1'):
+        text = f'before {token} after'
+        assert dsh_local.has_local_path(text, local_paths)
+        assert dsh_local.redact_research(text, local_paths) == 'before [redacted] after'
 
 
 @pytest.mark.parametrize('tool', sorted(dsh_local.SEARCH_TOOLS))
