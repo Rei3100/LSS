@@ -321,6 +321,22 @@ def watching_or_playing(load, fullscreen):
     )
 
 
+def reading_summary(load, fullscreen):
+    """The readings behind a requeue, so one record shows which limit stopped the trial."""
+    if load is None:
+        return " (no reading)"
+    parts = [f"fullscreen={fullscreen}"]
+    for name in ("video_decode", "gpu_3d", *pc_state.RESOURCES):
+        value = load.get(name) if name in pc_state.RESOURCES else getattr(load, name, None)
+        parts.append(f"{name}={value:.1f}" if isinstance(value, (int, float)) else f"{name}={value}")
+    total, used = getattr(load, "total_vram_gib", None), getattr(load, "used_vram_gib", None)
+    if total is not None and used is not None:
+        parts.append(f"free_vram_gib={total - used:.1f}")
+    if getattr(load, "incomplete", None):
+        parts.append("incomplete=" + ",".join(sorted(load.incomplete)))
+    return " (" + " ".join(parts) + ")"
+
+
 def known_vram(load):
     return (getattr(load, "total_vram_gib", None) is not None and load.used_vram_gib is not None
             and load.trial_vram_credit_gib is not None)
@@ -430,7 +446,8 @@ class AttemptCheckpoint:
             raise OwnerReturned("presence unavailable")
         presence.observe(own_job=own_job, vram_baseline=vram_baseline, refresh=refresh)
         if watching_or_playing(presence.load, presence.fullscreen):
-            raise OwnerReturned("fullscreen, video decode, or 3D activity or unavailable readings")
+            raise OwnerReturned("fullscreen, video decode, or 3D activity or unavailable readings"
+                                + reading_summary(presence.load, presence.fullscreen))
         if not known_vram(presence.load):
             raise OwnerReturned("dedicated VRAM reading unavailable")
         if minimum is not None:
@@ -439,7 +456,8 @@ class AttemptCheckpoint:
             return
         if self.mode == PRESENT_LIGHT:
             if not light_load(presence.load, presence.fullscreen) or not model_fits(self.model, presence.load):
-                raise OwnerReturned("owner load is no longer light or the model no longer fits")
+                raise OwnerReturned("owner load is no longer light or the model no longer fits"
+                                    + reading_summary(presence.load, presence.fullscreen))
             if runner.apps is not None and runner.restore_reason is not None and time.monotonic() >= runner.next_restore:
                 runner.restore_apps(runner.restore_reason, reading)
         elif reading.tick != self.started.tick or reading.seconds < runner.idle_seconds:

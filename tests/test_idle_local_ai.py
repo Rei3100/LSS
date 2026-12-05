@@ -514,7 +514,7 @@ def test_cleanup_failure_preserves_the_fullscreen_abort(queue, quiet_presence, m
     assert queue.jobs() == [trial]
     record, = queue.records()
     assert record["status"] == "REQUEUED" and record["requeued"]
-    assert record["reason"] == "fullscreen, video decode, or 3D activity or unavailable readings"
+    assert record["reason"].startswith("fullscreen, video decode, or 3D activity or unavailable readings (")
     assert calls == ["terminate", "close"]
     assert "Could not clean up interrupted trial Job" in caplog.text
 
