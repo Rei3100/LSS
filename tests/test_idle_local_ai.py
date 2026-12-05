@@ -213,8 +213,11 @@ def test_model_fits_vram_limit_and_reserve(local_models, capacity, owner_vram, u
     assert subject.model_fits(local_models[subject.LIGHT_MODEL], load) is fits
 
 
+LASTING = ("cpu", "unknown")
+
+
 @pytest.mark.parametrize("signal", [
-    "typing", "cpu", "fullscreen", "video_decode", "gpu_3d", "memory", "gpu-memory", "unknown", "brief-unknown",
+    "typing", "cpu", "fullscreen", "video_decode", "gpu_3d", "memory", "gpu-memory", "unknown", "brief-unknown", "brief-cpu",
 ])
 def test_present_light_job_checks_contention_but_ignores_typing(
         queue, quiet_presence, local_models, signal, capsys):
@@ -234,27 +237,30 @@ def test_present_light_job_checks_contention_but_ignores_typing(
             desktop.load.video_decode = subject.VIDEO_DECODE_PERCENT
         elif signal == "gpu_3d":
             desktop.load.gpu_3d = subject.GPU_3D_PERCENT
-        elif signal == "cpu":
-            desktop.load[signal] = 45
+        elif signal in ("cpu", "brief-cpu"):
+            desktop.load["cpu"] = 45
         elif signal == "memory":
             desktop.load[signal] = 60
         elif signal == "gpu-memory":
             desktop.load[signal] = desktop.load.used_vram_gib = 4.25
         elif signal in ("unknown", "brief-unknown"):
             desktop.load.incomplete.add("gpu")
+        if signal in LASTING:
+            # Over a limit for one sample is tolerated; a lasting load requeues the trial.
             checkpoint()
-            if signal == "unknown":
-                desktop.now += subject.INCOMPLETE_GRACE_SECONDS
+            desktop.now += subject.LIGHT_LOSS_SECONDS
+        elif signal.startswith("brief-"):
+            checkpoint()
         return draft(work, checkpoint)
 
     queue.add(job())
     trial, = queue.jobs()
     run = runner(queue, events=[], read_input=lambda: reading, presence=presence, model=model, check=passing_check)
-    passes = signal in ("typing", "brief-unknown")
+    passes = signal in ("typing", "brief-unknown", "brief-cpu")
     status = "PASS" if passes else "requeued"
     assert run.run_job(trial) == status
     record, = queue.records()
-    seconds = 1 + (subject.INCOMPLETE_GRACE_SECONDS if signal == "unknown" else 0)
+    seconds = 1 + (subject.LIGHT_LOSS_SECONDS if signal in LASTING else 0)
     assert record["mode"] == subject.PRESENT_LIGHT
     assert record["mode_seconds"] == {subject.PRESENT_LIGHT: seconds}
     assert record["status"] == ("PASS" if passes else "REQUEUED")

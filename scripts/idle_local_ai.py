@@ -75,9 +75,11 @@ KINDS = (
 SEEDS = Path(__file__).with_name("idle_local_ai_jobs.json")
 RESEARCH_ENGINES = ("strata-mcp",)
 POLL_SECONDS = 1
-# A process that starts during a sample has no counter yet. A running trial tolerates such a gap
-# this long when every measured value is light; a gap that persists still requeues it.
-INCOMPLETE_GRACE_SECONDS = 3
+# A running present-light trial is requeued when the owner's load stays over a limit, or a counter
+# stays missing, this long. Browser and desktop load jumps over a limit for a sample at a time, and a
+# process that starts during a sample has no counter yet. Full screen, video, 3D and a model that no
+# longer fits in memory still requeue it at once.
+LIGHT_LOSS_SECONDS = 3
 RETRY_SECONDS = 30
 RUNNER_LOG = "idle-local-ai-runner.log"
 AWAY = "away"
@@ -311,15 +313,10 @@ def no_wait():
     raise LeaseBusy
 
 
-def light_values(load, fullscreen):
-    """Every measured value is under its limit; a counter may still be missing for a process."""
-    return (not watching_or_playing(load, fullscreen) and known_vram(load)
+def light_load(load, fullscreen):
+    return (not watching_or_playing(load, fullscreen) and known_vram(load) and not load.incomplete
             and all(load.get(name) is not None and 0 <= load[name] < limit.threshold
                     for name, limit in pc_state.RESOURCES.items()))
-
-
-def light_load(load, fullscreen):
-    return light_values(load, fullscreen) and not load.incomplete
 
 
 def watching_or_playing(load, fullscreen):
@@ -441,7 +438,7 @@ class AttemptCheckpoint:
         self.model = model
         self.present_since = None
         self.worker_started = False
-        self.incomplete_since = None
+        self.heavy_since = None
 
     def __call__(self, minimum=None, *, own_job=None, vram_baseline=None, refresh=False):
         runner = self.runner
@@ -467,13 +464,13 @@ class AttemptCheckpoint:
         if self.mode == PRESENT_LIGHT:
             fits = model_fits(self.model, presence.load)
             light = light_load(presence.load, presence.fullscreen)
-            if light or not fits or not light_values(presence.load, presence.fullscreen):
-                self.incomplete_since = None
+            if light or not fits:
+                self.heavy_since = None
             else:
                 now = time.monotonic()
-                if self.incomplete_since is None:
-                    self.incomplete_since = now
-                light = now - self.incomplete_since < INCOMPLETE_GRACE_SECONDS
+                if self.heavy_since is None:
+                    self.heavy_since = now
+                light = now - self.heavy_since < LIGHT_LOSS_SECONDS
             if not light or not fits:
                 raise OwnerReturned("owner load is no longer light or the model no longer fits"
                                     + reading_summary(presence.load, presence.fullscreen))
