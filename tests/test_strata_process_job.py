@@ -79,26 +79,6 @@ class OwnedProcessJobTest(unittest.TestCase):
         finally:
             job.close()
 
-    def test_light_job_falls_back_to_per_process_lowering_when_the_limit_is_rejected(self):
-        job = OwnedProcessJob()
-        child = None
-        try:
-            with mock.patch.object(job._k, 'SetInformationJobObject', return_value=False) as limit:
-                with self.assertLogs('idle-local-ai-runner', 'WARNING') as messages, \
-                        mock.patch.object(job, '_light_priority', return_value=True) as lower:
-                    child = job.start([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(30)'],
-                                      light_priority=True, allow_priority_fallback=True)
-                    lower.assert_called_once_with(int(child._handle))
-                    lower.reset_mock()
-                    job.set_light_priority()
-                    lower.assert_called()
-                limit.assert_called_once()
-                self.assertIn('using per-process priority', messages.output[0])
-        finally:
-            job.close()
-            if child is not None:
-                child.wait(timeout=10)
-
     def test_light_job_blocks_process_creation_when_priority_limit_is_required(self):
         job = OwnedProcessJob()
         try:

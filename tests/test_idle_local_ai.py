@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from textwrap import indent
 from types import SimpleNamespace
+from unittest import mock
 from urllib.error import HTTPError
 
 import pytest
@@ -164,7 +165,7 @@ def test_present_light_defers_when_model_would_exceed_limits(queue, quiet_presen
 @pytest.mark.parametrize("idle", [0, 300], ids=["present-light", "away"])
 @pytest.mark.parametrize("when", ["admission", "checkpoint"])
 @pytest.mark.parametrize("failure", ["fullscreen", "video_decode", "gpu_3d", "incomplete-decode",
-                                     "incomplete-3d", "total_vram_gib", "used_vram_gib"])
+                                     "incomplete-3d", "total_vram_gib", "used_vram_gib", "trial_vram_credit_gib"])
 def test_unknown_signals_block_admission_and_interrupt_trials(
         queue, quiet_presence, local_models, idle, when, failure):
     desktop, presence = quiet_presence
@@ -262,6 +263,7 @@ def test_present_light_job_checks_contention_but_ignores_typing(
 @pytest.mark.skipif(os.name != "nt", reason="Windows load sampling")
 @pytest.mark.parametrize(("gpu_user", "status"), [
     ("trial", "PASS"), ("owner", "requeued"), ("other-job", "deferred"), ("shared", "requeued"),
+    ("shared-outside-away", "requeued"), ("shared-outside-present", "requeued"),
 ])
 def test_present_light_attributes_gpu_load_to_the_registered_job(
         queue, quiet_presence, local_models, monkeypatch, tmp_path, gpu_user, status):
@@ -273,23 +275,32 @@ def test_present_light_attributes_gpu_load_to_the_registered_job(
     members = {"Local\\LSS-Owned-existing": {other_server}}
     trial_job = "Local\\LSS-Owned-trial"
     active = None
-    reading = subject.InputReading(1, 300 if gpu_user == "shared" else 0)
+    starts_away = gpu_user in ("shared", "shared-outside-away")
+    shares_outside = gpu_user.startswith("shared-outside")
+    reading = subject.InputReading(1, 300 if starts_away else 0)
     sampled = []
 
     def counters(_window):
-        gpu = {browser: (0, 3 if gpu_user == "shared" else 3.5),
+        gpu = {browser: (0, 3),
                other_server: (90, 8 if gpu_user == "other-job" else 3)}
         adapter_usage = None
         if active is not None:
             gpu[worker] = (20, 1) if active == server else (0, 0)
-            gpu[active] = (95, 8)
+            gpu[active] = (95, 7)
         if gpu_user == "shared":
-            # 9 GiB outside the trial with only the browser's and another Job's rows visible.
+            # 9 GiB outside the trial, even though only the browser's 3 GiB row is visible.
             # Both trial processes report the same 6 GiB allocation once the model runs.
             del gpu[other_server]
             adapter_usage = 9 if active is None else 15
             if active is not None:
                 gpu[worker] = gpu[server] = (20, 6)
+        if shares_outside:
+            # The other Job reports 5 GiB of its own and shares 1 GiB with the trial
+            # after launch. The server reports 6 GiB of its own plus the shared GiB.
+            gpu[other_server] = (90, 5 if active is None else 6)
+            adapter_usage = 8 if active is None else 15
+            if active is not None:
+                gpu[worker], gpu[server] = (0, 0), (20, 7)
         if adapter_usage is None:
             adapter_usage = sum(vram for _, vram in gpu.values())
         sampled.append(active)
@@ -308,14 +319,10 @@ def test_present_light_attributes_gpu_load_to_the_registered_job(
 
     class TrialTree:
         name = storage_job = trial_job
-        priority_limited = True
 
         def start(self, *_args, **_kwargs):
             members[self.name] = {worker, server}
             return SimpleNamespace(wait=lambda **_: 0)
-
-        def set_light_priority(self):
-            pass
 
         def terminate(self):
             members.pop(self.name)
@@ -328,8 +335,8 @@ def test_present_light_attributes_gpu_load_to_the_registered_job(
 
     def wait_for_job(_child, checkpoint, *, timeout):
         nonlocal active, reading
-        active = server if gpu_user in ("trial", "shared") else owner_server
-        if gpu_user == "shared":
+        active = server if gpu_user != "owner" else owner_server
+        if starts_away:
             reading = subject.InputReading(2, 0)
         for _ in range(2):
             desktop.now += 1
@@ -351,7 +358,10 @@ def test_present_light_attributes_gpu_load_to_the_registered_job(
     monkeypatch.setattr(subject, "wait_for_job", wait_for_job)
     presence.read_load = pc_state.sample_load
     desktop.now += 1
-    queue.add(job("review", "llama.cpp") if gpu_user == "shared" else job())
+    if shares_outside:
+        queue.add(dict(job("review", "llama.cpp"), model=subject.LIGHT_MODEL))
+    else:
+        queue.add(job("review", "llama.cpp") if starts_away else job())
     trial, = queue.jobs()
     run = runner(queue, events=[], read_input=lambda: reading, presence=presence, model=model, check=passing_check)
     with pc_state.registered_job("Local\\LSS-Owned-existing"):
@@ -363,10 +373,10 @@ def test_present_light_attributes_gpu_load_to_the_registered_job(
         return
     record, = queue.records()
     assert record["status"] == ("PASS" if gpu_user == "trial" else "REQUEUED")
-    assert sampled == {"trial": [None, None, server, server, None], "owner": [None, None, owner_server],
-                       "shared": [None, None, server]}[gpu_user]
+    assert sampled == {"trial": [None, None, server, server, None], "owner": [None, None, owner_server]}.get(
+        gpu_user, [None, None, server])
     assert queue.jobs() == ([] if gpu_user == "trial" else [trial])
-    if gpu_user == "shared":
+    if starts_away:
         assert record["mode_seconds"] == {subject.AWAY: 1}
 
 
@@ -430,25 +440,18 @@ def test_present_light_does_not_reclaim_apps_on_admission_deferral(queue, quiet_
     assert event["event"] == "admission_deferred" and event["mode"] == subject.PRESENT_LIGHT
 
 
-def test_owned_job_requests_light_priority_before_an_away_worker_starts(tmp_path, monkeypatch):
+def test_owned_job_checks_presence_and_requests_light_priority_before_start(tmp_path, monkeypatch):
     observations = []
 
-    class Checkpoint:
-        mode = subject.AWAY
-
-        def __call__(self):
-            pass
+    def checkpoint():
+        observations.append("checkpoint")
 
     class Tree:
         name = storage_job = "fake-job"
-        priority_limited = True
 
         def start(self, *args, light_priority, **kwargs):
             observations.append(("start", light_priority))
             return SimpleNamespace(wait=lambda **_: 0)
-
-        def set_light_priority(self):
-            observations.append("light priority")
 
         def terminate(self):
             observations.append("terminate")
@@ -459,11 +462,8 @@ def test_owned_job_requests_light_priority_before_an_away_worker_starts(tmp_path
         def close(self):
             observations.append("close")
 
-    checkpoint = Checkpoint()
-
     def wait_for_job(child, poll, *, timeout):
         poll()
-        checkpoint.mode = subject.PRESENT_LIGHT
         poll()
         return 0
 
@@ -471,7 +471,7 @@ def test_owned_job_requests_light_priority_before_an_away_worker_starts(tmp_path
     monkeypatch.setattr(pc_state, "registered_job", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(subject, "wait_for_job", wait_for_job)
     assert subject.run_owned(["python"], tmp_path, checkpoint, timeout=5) == 0
-    assert observations == [("start", True), "light priority", "light priority", "terminate", "close"]
+    assert observations == ["checkpoint", ("start", True), "checkpoint", "checkpoint", "terminate", "close"]
 
 
 @pytest.mark.parametrize("cleanup", ["terminate", "close"])
@@ -481,7 +481,6 @@ def test_cleanup_failure_preserves_the_fullscreen_abort(queue, quiet_presence, m
 
     class Tree:
         name = storage_job = "fake-job"
-        priority_limited = True
 
         def start(self, *args, **kwargs):
             return SimpleNamespace(wait=lambda **_: 0)
@@ -1262,7 +1261,6 @@ def test_research_stop_requeues_only_before_the_worker_starts(queue, quiet_prese
 
     class TrialTree:
         name = storage_job = "research-job"
-        priority_limited = True
 
         def start(self, *args, **kwargs):
             calls.append("start")
@@ -1299,55 +1297,31 @@ def test_research_stop_requeues_only_before_the_worker_starts(queue, quiet_prese
     assert record["status"] == ("FAIL" if started else "REQUEUED")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects required")
 @pytest.mark.parametrize("initial_idle", [0, 300], ids=["present-light", "away"])
-def test_rejected_job_priority_blocks_present_start_and_away_transition(
+def test_rejected_job_priority_blocks_worker_creation(
         queue, quiet_presence, local_models, monkeypatch, initial_idle):
     _, presence = quiet_presence
-    reading = subject.InputReading(1, initial_idle)
-    calls = []
-
-    class TrialTree:
-        name = storage_job = "priority-job"
-        priority_limited = False
-
-        def start(self, *args, light_priority, allow_priority_fallback, **kwargs):
-            assert light_priority
-            if not allow_priority_fallback:
-                raise subject.JobPriorityError("Windows rejected the Job priority limit")
-            calls.append("start with fallback")
-            return SimpleNamespace(wait=lambda **_: 0)
-
-        def set_light_priority(self):
-            calls.append("per-process priority")
-
-        def terminate(self):
-            calls.append("terminate")
-
-        def members(self):
-            return []
-
-        def close(self):
-            pass
-
-    def wait_for_job(child, poll, *, timeout):
-        nonlocal reading
-        poll()
-        reading = subject.InputReading(2, 0)
-        poll()
-        pytest.fail("fallback worker continued when the owner returned")
-
+    tree = subject.OwnedProcessJob()
+    rejected = mock.Mock(return_value=False)
     monkeypatch.setattr(subject, "gpu_holder", nullcontext)
-    monkeypatch.setattr(subject, "OwnedProcessJob", TrialTree)
-    monkeypatch.setattr(subject, "wait_for_job", wait_for_job)
+    monkeypatch.setattr(subject, "OwnedProcessJob", lambda: tree)
+    monkeypatch.setattr(pc_state, "registered_job", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(tree._k, "SetInformationJobObject", rejected)
+    worker = mock.Mock(side_effect=AssertionError("worker created without the Job priority limit"))
+    monkeypatch.setattr(subprocess, "Popen", worker)
     queue.add(job("review", "llama.cpp"))
     trial, = queue.jobs()
-    run = runner(queue, events=[], read_input=lambda: reading, presence=presence, model=subject.generate)
-    assert run.run_job(trial) == "requeued"
-    assert calls == (["start with fallback", "per-process priority", "terminate"] if initial_idle else [])
+    run = runner(queue, events=[], idle=initial_idle, presence=presence, model=subject.generate)
+    try:
+        assert run.run_job(trial) == "requeued"
+    finally:
+        tree.close()
+    rejected.assert_called_once()
+    worker.assert_not_called()
     assert queue.jobs() == [trial]
     record, = queue.records()
-    assert record["reason"] == ("owner returned while using per-process priority" if initial_idle
-                                else "Windows rejected the Job priority limit")
+    assert record["reason"] == "Windows rejected the Job priority limit"
 
 
 # Built from parts so the public guard does not read the examples as real local paths.

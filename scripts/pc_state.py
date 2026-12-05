@@ -345,8 +345,8 @@ class Load(dict):
         self.total_memory_bytes = 0
         self.total_vram_gib = None
         self.adapter_vram_bytes = None
-        # Dedicated usage outside the current trial Job, on the busiest adapter.
         self.used_vram_gib = None
+        self.trial_vram_credit_gib = 0
         self.video_decode = None
         self.gpu_3d = None
 
@@ -363,8 +363,12 @@ def owner_load(data, *, own_pids=None, vram_baseline=None):
     if capacity is not None and math.isfinite(capacity) and capacity > 0:
         load.total_vram_gib = capacity / GIB
     load.adapter_vram_bytes = adapter_vram_usage(data.get("adapter_memory"))
-    load.used_vram_gib = dedicated_vram_used(load.adapter_vram_bytes, data.get("gpu_memory"),
-                                           own_pids, vram_baseline)
+    if load.adapter_vram_bytes is not None:
+        # Capacity has no counter name. Use the busiest adapter for headroom.
+        load.used_vram_gib = max(load.adapter_vram_bytes.values()) / GIB
+    if own_pids is not None:
+        load.trial_vram_credit_gib = trial_vram_credit(
+            load.adapter_vram_bytes, data.get("gpu_memory"), own_pids, vram_baseline)
 
     for resource, field, denominator in (
         ("cpu", "PercentProcessorTime", os.cpu_count() or 1),
@@ -472,32 +476,27 @@ def adapter_vram_usage(adapters):
     return used or None
 
 
-def dedicated_vram_used(adapters, processes, own_pids, baseline):
-    if adapters is None:
+def trial_vram_credit(adapters, processes, own_pids, baseline):
+    """Bound the model's already resident usage for the remaining allocation budget."""
+    if adapters is None or baseline is None or baseline.keys() != adapters.keys() or not processes:
         return None
-    used = adapters
-    if own_pids is not None:
-        if baseline is None or baseline.keys() != adapters.keys() or not processes:
+    largest = defaultdict(int)
+    for row in processes:
+        match = GPU_INSTANCE.fullmatch(row["Name"])
+        if not match:
             return None
-        largest = defaultdict(float)
-        for row in processes:
-            match = GPU_INSTANCE.fullmatch(row["Name"])
-            if not match:
-                return None
-            pid, adapter = match.groups()
-            if int(pid) not in own_pids:
-                continue
-            value = row.get("DedicatedUsage")
-            if adapter not in adapters or value is None or not math.isfinite(value) or value < 0:
-                return None
-            largest[adapter] = max(largest[adapter], value)
-        # A shared allocation can appear in multiple process rows. Credit at most
-        # one process's usage, and only up to the observed adapter increase.
-        used = {adapter: total - min(max(0, total - baseline[adapter]), largest[adapter])
-                for adapter, total in adapters.items()}
-    # The capacity reading does not identify the adapter by its counter name.
-    # Using the busiest adapter prevents overestimating CUDA headroom.
-    return max(used.values()) / GIB
+        pid, adapter = match.groups()
+        if int(pid) not in own_pids:
+            continue
+        value = row.get("DedicatedUsage")
+        if adapter not in adapters or value is None or not math.isfinite(value) or value < 0:
+            return None
+        largest[adapter] = max(largest[adapter], value)
+    # A shared allocation may appear in several process rows. Credit at most
+    # one trial process per adapter, bounded by the observed adapter increase.
+    peak_after_credit = max(used - min(max(0, used - baseline[adapter]), largest[adapter])
+                            for adapter, used in adapters.items())
+    return (max(adapters.values()) - peak_after_credit) / GIB
 
 
 def sample_load(timeout=RATE_WINDOW, *, own_job=None, vram_baseline=None):

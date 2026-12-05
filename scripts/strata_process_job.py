@@ -105,8 +105,6 @@ class OwnedProcessJob:
         k.IsProcessInJob.restype = wintypes.BOOL
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k.OpenProcess.restype = wintypes.HANDLE
-        k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        k.SetPriorityClass.restype = wintypes.BOOL
         k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         k.TerminateJobObject.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -129,7 +127,6 @@ class OwnedProcessJob:
             raise RuntimeError("Owned Job name collision")
         self._started = False
         self._kill_on_close = kill_on_close
-        self._priority_limited = False
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
         if not self._set_limits():
@@ -152,49 +149,22 @@ class OwnedProcessJob:
         if not self._handle:
             raise RuntimeError("Job is closed")
 
-    @property
-    def priority_limited(self):
-        return self._priority_limited
-
-    def set_light_priority(self):
-        """Lower the current members if Windows did not accept the Job priority limit."""
-        if self._priority_limited:
-            return
-        for pid in self.members():
-            handle = self._k.OpenProcess(0x0200 | 0x1000, False, pid)  # SET_INFORMATION | QUERY_LIMITED_INFORMATION
-            if handle:
-                try:
-                    contained = wintypes.BOOL()
-                    if self._k.IsProcessInJob(handle, self._handle, ctypes.byref(contained)) and contained.value:
-                        self._light_priority(handle)
-                finally:
-                    self._k.CloseHandle(handle)
-
-    def _light_priority(self, handle):
-        applied = self._k.SetPriorityClass(handle, dev_launch.CPU.priority)
-        self._lower_io_priority(handle)
-        return applied
-
     def _lower_io_priority(self, handle):
         if self._set_process_info is not None:
             io_low = wintypes.ULONG(1)  # IoPriorityLow, below the default IoPriorityNormal
             self._set_process_info(handle, 33, ctypes.byref(io_low), ctypes.sizeof(io_low))  # ProcessIoPriority
 
     def start(self, command, env=None, cwd=None, stdout=None, stderr=None, *, stdin=subprocess.DEVNULL,
-              light_priority=False, allow_priority_fallback=False):
+              light_priority=False):
         self._require_open()
         if self._started:
             raise RuntimeError("Job already started")
         self._started = True
-        if light_priority:
-            self._priority_limited = bool(self._set_limits(dev_launch.CPU.priority))
-            if not self._priority_limited:
-                error = ctypes.get_last_error()
-                logging.getLogger("idle-local-ai-runner").warning(
-                    "Windows rejected the Job priority limit (error %d); %s", error,
-                    "using per-process priority" if allow_priority_fallback else "worker start blocked")
-                if not allow_priority_fallback:
-                    raise JobPriorityError("Windows rejected the Job priority limit")
+        if light_priority and not self._set_limits(dev_launch.CPU.priority):
+            error = ctypes.get_last_error()
+            logging.getLogger("idle-local-ai-runner").warning(
+                "Windows rejected the Job priority limit (error %d); worker start blocked", error)
+            raise JobPriorityError("Windows rejected the Job priority limit")
         child_env = storage_job_environment(env, self.storage_job)
         devenv_vars.set_both(child_env, "OWNED_PROCESS_JOB", self.name)
         child = subprocess.Popen(command, env=child_env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
@@ -208,10 +178,7 @@ class OwnedProcessJob:
             if not contained.value:
                 raise RuntimeError("Started process is not contained in Job")
             if light_priority:
-                if self._priority_limited:
-                    self._lower_io_priority(int(child._handle))
-                elif not self._light_priority(int(child._handle)):
-                    raise JobPriorityError("Windows rejected the worker priority")
+                self._lower_io_priority(int(child._handle))
             status = self._nt.NtResumeProcess(int(child._handle))
             if status < 0:
                 raise OSError(f"NtResumeProcess failed: 0x{status & 0xffffffff:08x}")

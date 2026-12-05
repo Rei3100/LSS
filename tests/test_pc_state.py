@@ -146,24 +146,28 @@ def test_vram_use_keeps_other_development_jobs_and_deduplicates_shared_usage():
     }
     load = pc_state.owner_load(data)
     assert load.used_vram_gib == 17.5
-    def running(baseline=11.5):
-        return pc_state.owner_load(data, own_pids={101, 102},
-                                   vram_baseline=None if baseline is None else {"adapter": baseline * gib})
+    assert load.trial_vram_credit_gib == 0
 
-    assert running().used_vram_gib == 11.5
-    assert running(baseline=8).used_vram_gib == 11.5  # largest process bounds a larger delta
-    assert running(baseline=14).used_vram_gib == 14  # delta bounds the largest process
-    assert running(baseline=18).used_vram_gib == 17.5
-    assert running(baseline=None).used_vram_gib is None
+    def running(baseline=11.5):
+        return pc_state.owner_load(
+            data, own_pids={101, 102}, vram_baseline=None if baseline is None else {"adapter": baseline * gib})
+
+    assert running().used_vram_gib == 17.5
+    assert running().trial_vram_credit_gib == 6
+    assert running(baseline=8).trial_vram_credit_gib == 6  # largest process bounds a larger delta
+    assert running(baseline=14).trial_vram_credit_gib == 3.5  # delta bounds the largest process
+    assert running(baseline=18).trial_vram_credit_gib == 0
+    assert running(baseline=None).trial_vram_credit_gib is None
     del data["gpu_memory"][-1]["DedicatedUsage"]
-    assert running().used_vram_gib == 11.5  # the all-process adapter reading remains authoritative
+    assert running().trial_vram_credit_gib == 6  # usage outside the Job comes from the adapter
     del data["gpu_memory"][0]["DedicatedUsage"]
-    assert running().used_vram_gib is None
+    assert running().trial_vram_credit_gib is None
     data["gpu_memory"] = []
-    assert running().used_vram_gib is None
+    assert running().trial_vram_credit_gib is None
     del data["adapter_memory"][0]["DedicatedUsage"]
     assert pc_state.owner_load(data).used_vram_gib is None
     assert running().used_vram_gib is None
+    assert running().trial_vram_credit_gib is None
 
 
 def test_known_video_decode_activity_survives_a_missing_owner_counter():

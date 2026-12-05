@@ -309,7 +309,8 @@ def watching_or_playing(load, fullscreen):
 
 
 def known_vram(load):
-    return getattr(load, "total_vram_gib", None) is not None and load.used_vram_gib is not None
+    return (getattr(load, "total_vram_gib", None) is not None and load.used_vram_gib is not None
+            and load.trial_vram_credit_gib is not None)
 
 
 def choose_mode(input_seconds, idle_seconds, load, fullscreen, light_seconds):
@@ -368,7 +369,11 @@ def model_fits(model, load):
     if not (load["memory"] + ram_percent < pc_state.RESOURCES["memory"].threshold
             and owner_vram < owner_limit):
         return False
-    return load.total_vram_gib - load.used_vram_gib >= model.vram_gib + OWNER_VRAM_RESERVE_GIB
+    free_vram = load.total_vram_gib - load.used_vram_gib
+    # Already resident allocations can reduce the model's remaining demand, while
+    # the reserve must be physically free even when trial allocations are shared.
+    additional_model_vram = max(0, model.vram_gib - load.trial_vram_credit_gib)
+    return free_vram >= additional_model_vram + OWNER_VRAM_RESERVE_GIB
 
 
 def fitting_model(job, load, *, prefer_light):
@@ -399,7 +404,7 @@ class AttemptCheckpoint:
         self.present_since = None
         self.worker_started = False
 
-    def __call__(self, minimum=None, *, own_job=None, vram_baseline=None, refresh=False, priority_limited=True):
+    def __call__(self, minimum=None, *, own_job=None, vram_baseline=None, refresh=False):
         runner = self.runner
         if minimum is not None and self.mode != AWAY:
             raise OwnerReturned
@@ -425,8 +430,6 @@ class AttemptCheckpoint:
             if runner.apps is not None and runner.restore_reason is not None and time.monotonic() >= runner.next_restore:
                 runner.restore_apps(runner.restore_reason, reading)
         elif reading.tick != self.started.tick or reading.seconds < runner.idle_seconds:
-            if not priority_limited:
-                raise OwnerReturned("owner returned while using per-process priority")
             if presence.mode(reading.seconds, runner.idle_seconds) != PRESENT_LIGHT:
                 raise OwnerReturned
             _, model = fitting_model(self.job, presence.load, prefer_light=False)
@@ -498,19 +501,17 @@ def run_owned(command, work, checkpoint, *, timeout, env=None,
                         raise OwnerReturned("dedicated VRAM baseline unavailable")
             try:
                 child = job.start(command, cwd=work, env=environment, stdout=stdout, stderr=stderr,
-                                  light_priority=True, allow_priority_fallback=attempt is not None and attempt.mode == AWAY)
+                                  light_priority=True)
             except JobPriorityError as exc:
                 raise OwnerReturned(str(exc)) from exc
             if attempt is not None and model_worker:
                 attempt.worker_started = True
 
-            def check_priority():
+            def poll():
                 if attempt is not None:
-                    checkpoint(own_job=job if model_worker else None, vram_baseline=baseline,
-                               priority_limited=job.priority_limited)
+                    checkpoint(own_job=job if model_worker else None, vram_baseline=baseline)
                 else:
                     checkpoint()
-                job.set_light_priority()
 
             def drain():
                 # Drain the Job before the caller releases the GPU mutex or removes the copy.
@@ -525,7 +526,7 @@ def run_owned(command, work, checkpoint, *, timeout, env=None,
                     time.sleep(0.02)
 
             with cleanup_owned_job(drain):
-                return wait_for_job(child, check_priority, timeout=timeout)
+                return wait_for_job(child, poll, timeout=timeout)
 
 
 @contextmanager
