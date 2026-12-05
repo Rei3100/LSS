@@ -214,7 +214,7 @@ def test_model_fits_vram_limit_and_reserve(local_models, capacity, owner_vram, u
 
 
 @pytest.mark.parametrize("signal", [
-    "typing", "cpu", "fullscreen", "video_decode", "gpu_3d", "memory", "gpu-memory", "unknown",
+    "typing", "cpu", "fullscreen", "video_decode", "gpu_3d", "memory", "gpu-memory", "unknown", "brief-unknown",
 ])
 def test_present_light_job_checks_contention_but_ignores_typing(
         queue, quiet_presence, local_models, signal, capsys):
@@ -240,25 +240,30 @@ def test_present_light_job_checks_contention_but_ignores_typing(
             desktop.load[signal] = 60
         elif signal == "gpu-memory":
             desktop.load[signal] = desktop.load.used_vram_gib = 4.25
-        elif signal == "unknown":
+        elif signal in ("unknown", "brief-unknown"):
             desktop.load.incomplete.add("gpu")
+            checkpoint()
+            if signal == "unknown":
+                desktop.now += subject.INCOMPLETE_GRACE_SECONDS
         return draft(work, checkpoint)
 
     queue.add(job())
     trial, = queue.jobs()
     run = runner(queue, events=[], read_input=lambda: reading, presence=presence, model=model, check=passing_check)
-    status = "PASS" if signal == "typing" else "requeued"
+    passes = signal in ("typing", "brief-unknown")
+    status = "PASS" if passes else "requeued"
     assert run.run_job(trial) == status
     record, = queue.records()
+    seconds = 1 + (subject.INCOMPLETE_GRACE_SECONDS if signal == "unknown" else 0)
     assert record["mode"] == subject.PRESENT_LIGHT
-    assert record["mode_seconds"] == {subject.PRESENT_LIGHT: 1}
-    assert record["status"] == ("PASS" if signal == "typing" else "REQUEUED")
-    assert queue.jobs() == ([] if signal == "typing" else [trial])
+    assert record["mode_seconds"] == {subject.PRESENT_LIGHT: seconds}
+    assert record["status"] == ("PASS" if passes else "REQUEUED")
+    assert queue.jobs() == ([] if passes else [trial])
     row, = strata_ledger._rows(run.ledger)
     assert row["mode"] == record["mode"] and row["mode_seconds"] == record["mode_seconds"]
     subject.report(queue, run.ledger)
-    expected = int(signal != "typing")
-    assert f"present-light: 1 attempts started, {expected} requeued, 1.0 s run" in capsys.readouterr().out
+    expected = int(not passes)
+    assert f"present-light: 1 attempts started, {expected} requeued, {seconds:.1f} s run" in capsys.readouterr().out
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows load sampling")
