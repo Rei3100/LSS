@@ -369,3 +369,15 @@ def test_a_deferred_launch_waits_and_retries(monkeypatch):
 
     monkeypatch.setattr(strata_dev.time, "sleep", interrupted)
     assert strata_dev.call_until_started(["python", "gpu_run.py", "--", "x"]) == DEFERRED
+
+
+def test_qwen4_launch_uses_strata_format_and_per_layer_embeddings(tmp_path, monkeypatch):
+    monkeypatch.setattr(strata, 'ACTIVE_VARIANT', 'standard')
+    monkeypatch.setattr(strata, 'development_policy', lambda: {'launch_profiles': {'qwen4': {'context': '16k'}}})
+    args = strata.launch_args(tmp_path / 'Qwen4-35B-A3B-Compact.strata', 'qwen4')
+    assert args[args.index('--family') + 1] == 'qwen4-35b-a3b'
+    assert args[args.index('--model') + 1] == 'Compact'
+    assert args[args.index('--ple') + 1] == 'q4'
+    assert args[args.index('--context') + 1] == '16k'
+    assert [name for name, _digest, _size in strata.PROFILES['qwen4']['files']] == [
+        'Qwen4-35B-A3B-Compact.strata', 'Qwen4-35B-A3B-PLE-Q4.gguf']

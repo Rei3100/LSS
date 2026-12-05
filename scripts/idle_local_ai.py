@@ -191,8 +191,8 @@ def validate(job):
     research = job["engine"] in RESEARCH_ENGINES
     if research != (job["kind"] == "research"):
         raise ValueError("Research trials require dsh or strata-mcp, and those engines only run research")
-    if job["engine"] == "strata-mcp" and job["model"] not in ("general", "coder"):
-        raise ValueError("strata-mcp requires the general or coder profile")
+    if job["engine"] == "strata-mcp" and job["model"] not in STRATA_PROFILES:
+        raise ValueError("strata-mcp requires a Strata profile: " + ", ".join(STRATA_PROFILES))
     bundle = job.get("input")
     if not isinstance(bundle, dict) or not isinstance(bundle.get("prompt", ""), str):
         raise ValueError("A job needs an input object with a prompt or files")
@@ -229,6 +229,10 @@ def validate(job):
         if type(value) is not int or not 1 <= value <= maximum:
             raise ValueError(f"{key} must be a positive integer up to {maximum}")
     return {key: value for key, value in job.items() if key != "trial"}
+
+
+# Profiles served by Strata (scripts/strata_dev.py PROFILES); other model names run through llama.cpp.
+STRATA_PROFILES = ("general", "coder", "qwen4")
 
 
 class Queue:
@@ -1126,7 +1130,7 @@ def research_worker(work, job, receipt, metadata):
         f"Use the write tool to save {output} as UTF-8 JSON. {answer_format}"
     )
     receipt["prompt_bytes"] = len(task.encode("utf-8"))
-    backend = "strata" if job["model"] in ("general", "coder") else "llama.cpp"
+    backend = "strata" if job["model"] in STRATA_PROFILES else "llama.cpp"
     with model_session(dict(job, engine=backend)) as (engine, model, url, _, extra):
         receipt.update(engine=f"dsh@{dsh_local.VERSION}/{engine}", model=model,
                        run_started_at=datetime.now(timezone.utc).isoformat())
