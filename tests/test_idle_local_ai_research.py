@@ -389,6 +389,19 @@ def test_judge_reads_start_snapshot_and_fetch_receipt_from_separate_locations(tm
     assert calls == [judge.PYPI_AUDIO_SEPARATOR]
 
 
+@pytest.mark.parametrize('wrap', ['{}', '```json\n{}\n```', '```\n{}\n```\n', '  ```JSON\r\n{}\r\n```'])
+def test_judge_reads_an_answer_in_a_code_fence(tmp_path, monkeypatch, api, wrap):
+    replies, _ = api
+    replies[judge.PYPI_AUDIO_SEPARATOR] = {'info': {'version': '1.2.6'}}
+    copy = tmp_path / 'copy'
+    copy.mkdir()
+    answer = json.dumps({'answer': '1.2.5', 'sources': [PYPI]}, indent=2)
+    (copy / 'trial.json').write_text(wrap.format(answer), encoding='utf-8')
+    (tmp_path / 'receipt.json').write_text(json.dumps({'fetched_urls': [PYPI], 'latest_at_start': '1.2.5'}), encoding='utf-8')
+    monkeypatch.chdir(copy)
+    assert judge.research_check('pypi-audio-separator', 'trial.json') == 0
+
+
 @pytest.fixture
 def self_setup_answer():
     return {
