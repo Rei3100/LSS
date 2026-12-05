@@ -389,7 +389,8 @@ def test_judge_reads_start_snapshot_and_fetch_receipt_from_separate_locations(tm
     assert calls == [judge.PYPI_AUDIO_SEPARATOR]
 
 
-@pytest.mark.parametrize('wrap', ['{}', '```json\n{}\n```', '```\n{}\n```\n', '  ```JSON\r\n{}\r\n```'])
+@pytest.mark.parametrize('wrap', ['{}', '```json\n{}\n```', '```\n{}\n```\n', '  ```JSON\r\n{}\r\n```',
+                                  'Here is the answer.\n\n```json\n{}\n```', 'Answer: {} done.'])
 def test_judge_reads_an_answer_in_a_code_fence(tmp_path, monkeypatch, api, wrap):
     replies, _ = api
     replies[judge.PYPI_AUDIO_SEPARATOR] = {'info': {'version': '1.2.6'}}

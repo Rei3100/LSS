@@ -399,12 +399,25 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None, exact_ur
 
 
 # Models often wrap the JSON answer in a Markdown code fence although asked for JSON only.
-ANSWER_FENCE = re.compile(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n?```\s*", re.DOTALL | re.IGNORECASE)
+BLOCK = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL | re.IGNORECASE)
 
 
 def answer_json(text):
-    fenced = ANSWER_FENCE.fullmatch(text)
-    return json.loads(fenced[1] if fenced else text)
+    """The answer JSON, also when wrapped in a code fence or preceded by a sentence of the model's own."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    for block in reversed(BLOCK.findall(text)):
+        try:
+            return json.loads(block)
+        except ValueError:
+            continue
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("No JSON object in the answer")
+    value, _ = json.JSONDecoder().raw_decode(text[start:])
+    return value
 
 
 def research_check(kind, output):

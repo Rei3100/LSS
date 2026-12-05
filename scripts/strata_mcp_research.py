@@ -47,6 +47,12 @@ def free_server(work, *, tools=None, private_paths=()):
     return {"command": sys.executable, "args": ["-I", "-B", str(proxy), str(guard)]}
 
 
+# Every tool result stays in the conversation. Several fetches per round at 12000 characters for 16
+# rounds reached 145549 prompt tokens on an open research topic and overflowed the 131072-token context.
+# 10 rounds of 6000 characters keep even four fetches per round near 70000 tokens.
+MCP_LIMITS = {"max_rounds": 10, "max_result_chars": 6000}
+
+
 def mcp_config(base, port, work, servers):
     config = dict(base)
     for key in ("mcpServers", "api_key", "trusted_origins", "before_load"):
@@ -54,7 +60,7 @@ def mcp_config(base, port, work, servers):
     config.update(
         host="127.0.0.1", port=port, parallel=1, open_browser=False, log=str(work / "strata-engine.log"),
         mcp_servers=servers,
-        mcp={"max_rounds": 16, "max_result_chars": 12000},
+        mcp=dict(MCP_LIMITS),
     )
     return config
 
