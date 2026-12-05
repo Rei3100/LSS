@@ -54,6 +54,7 @@ Allocation from the idle trials (rounds 1 to 4, all on 2026-12-04 JST, with judg
 | function drafts, test drafts, multi-file changes, finding a fault from symptoms | Strata Coder (function drafts 3/3 over all rounds; passed the round-4 test draft, multi-file change and fault trial) | Ornith 9B for short test drafts; do the other jobs yourself |
 | review, summary, documentation draft | Strata general | Ornith 9B (passed review and summary in round 4, documentation 3/3 in earlier rounds); GPT-OSS 20B for review |
 | product evaluation | Strata Coder (Strata general returned malformed JSON on the revised trial) | Ornith 9B or GPT-OSS 20B (both passed the revised trial) |
+| operational tasks (read a README or docs page, latest version of a package or model, pinned installs into a given folder) | Strata through `scripts/local_agent.py` with explicit `--allow-read`, `--allow-cmd`, `--allow-web` or `--allow-write` | Do the task yourself if Strata is deferred or the result fails its check |
 
 Qwen 3.5 9B is no longer the light fallback: in round 4 its test draft stopped at the output limit, its review and evaluation failed the schema check, and its fault-trial answer was malformed JSON. In the symptom-only fault trial, Ornith hit the output limit, while Qwen and GPT-OSS returned malformed JSON. Keep requested outputs short where the task permits.
 

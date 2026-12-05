@@ -1,5 +1,41 @@
 [
   {
+    "id": "operational-readme",
+    "kind": "operational-task",
+    "engine": "strata",
+    "model": "general",
+    "input": {
+      "prompt": "Read README.md with the file tool. Return only JSON with these exact fields and no Markdown: display_name_file (the relative path to the file containing the display name), extraction_channels (the number of channels in the mix used for BGM extraction), and preserve (the two types of vocal content to preserve, in README order and lowercase).",
+      "files": ["README.md"]
+    },
+    "outputs": ["trial-results/operational-readme.json"],
+    "copy_files": [],
+    "check": {
+      "schema": {
+        "const": {"display_name_file": "product.json", "extraction_channels": 2, "preserve": ["singing", "choir"]}
+      }
+    },
+    "max_tokens": 1024
+  },
+  {
+    "id": "operational-state-doc",
+    "kind": "operational-task",
+    "engine": "strata",
+    "model": "general",
+    "input": {
+      "prompt": "Read docs/dev/DATA_LIFECYCLE.md with the file tool. Return only a JSON object with three fields and no Markdown: app_state (the variable that selects application state), development_state (the current variable that controls development records), and external_frontend_build (the variable for the external Cargo build output directory). Give just the variable name in each field.",
+      "files": ["docs/dev/DATA_LIFECYCLE.md"]
+    },
+    "outputs": ["trial-results/operational-state-doc.json"],
+    "copy_files": [],
+    "check": {
+      "schema": {
+        "const": {"app_state": "AN_STATE_DIR", "development_state": "DEVENV_DEV_STATE", "external_frontend_build": "CARGO_TARGET_DIR"}
+      }
+    },
+    "max_tokens": 1024
+  },
+  {
     "id": "version-tests",
     "kind": "test-draft",
     "engine": "strata",
