@@ -360,9 +360,18 @@ def research_verdict(kind, data, fetched_urls, *, latest_at_start=None, exact_ur
     return 1, f"Expected the HF model card license ({', '.join(accepted)})"
 
 
+# Models often wrap the JSON answer in a Markdown code fence although asked for JSON only.
+ANSWER_FENCE = re.compile(r"\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n?```\s*", re.DOTALL | re.IGNORECASE)
+
+
+def answer_json(text):
+    fenced = ANSWER_FENCE.fullmatch(text)
+    return json.loads(fenced[1] if fenced else text)
+
+
 def research_check(kind, output):
     try:
-        data = json.loads(Path(output).read_text(encoding="utf-8-sig"))
+        data = answer_json(Path(output).read_text(encoding="utf-8-sig"))
         receipt = json.loads(Path("../receipt.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         print("Unable to read the answer JSON or research receipt", file=sys.stderr)
