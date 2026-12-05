@@ -1346,7 +1346,7 @@ def test_closing_is_off_by_default_even_for_listed_apps(tmp_path, monkeypatch):
     assert closable == set()
 
 
-def test_maximized_window_with_a_title_bar_is_not_fullscreen():
+def test_maximized_window_is_not_fullscreen_with_or_without_a_title_bar():
     windows = object.__new__(away_apps.WindowsDesktop)
     windows.iconic = lambda _: False
     windows.monitor = lambda *_: 1
@@ -1363,12 +1363,9 @@ def test_maximized_window_with_a_title_bar_is_not_fullscreen():
 
     windows.monitor_info = monitor_info
     windows.cloak = frame
+    # A maximized app window, including a skinned music player without a title bar.
     windows.zoomed = lambda _: True
-    windows.style = lambda _, index: 0x15C70000 if index == away_apps.GWL_STYLE else 0
     assert windows.fullscreen(1) is False
-    # A borderless window covering the monitor (video player, game, browser full screen) still counts.
-    windows.style = lambda *_: 0x16000000
-    assert windows.fullscreen(1) is True
+    # A window sized to the monitor without maximizing (video player, game, browser full screen).
     windows.zoomed = lambda _: False
-    windows.style = lambda *_: 0x15C70000
     assert windows.fullscreen(1) is True
