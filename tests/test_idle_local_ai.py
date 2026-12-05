@@ -144,6 +144,13 @@ def test_present_light_prefers_ornith_only_where_allocated(local_models, monkeyp
     for trial in (job("function-draft"), dict(job(), max_tokens=4097), job("research", "strata-mcp"),
                   dict(job("function-draft", "llama.cpp"), model="gpt-oss-20b")):
         assert subject.fitting_model(trial, load, prefer_light=True) == (trial, None)
+    # A model comparison keeps its model: a fixed llama.cpp trial runs as named, a fixed Strata trial waits.
+    fixed = dict(job("review", "llama.cpp"), model_fixed=True)
+    assert subject.fitting_model(fixed, load, prefer_light=True) == (fixed, local_models["test-model"])
+    fixed = dict(job("review"), model_fixed=True)
+    assert subject.fitting_model(fixed, load, prefer_light=True) == (fixed, None)
+    with pytest.raises(ValueError, match="model_fixed"):
+        subject.validate(dict(job("review"), model_fixed="yes"))
     trial = job("review", "llama.cpp")
     monkeypatch.setattr(local_llm, "availability", lambda model: "missing" if model is budget else "ok")
     assert subject.fitting_model(trial, load, prefer_light=True) == (trial, local_models["test-model"])
