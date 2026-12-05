@@ -9,7 +9,7 @@ import threading
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import dsh_local
+from scripts import research_privacy
 
 
 BLOCK_FILE = "mcp-path-blocked"
@@ -47,7 +47,7 @@ def forward_requests(source, target, send, local_paths, blocked, *, tools=None, 
                                           or set(params) != {"name", "arguments"}
                                           or not isinstance(arguments, dict)):
                     reason = POLICY_BLOCK_REASON
-                elif dsh_local.has_local_path(arguments, local_paths):
+                elif research_privacy.has_local_path(arguments, local_paths):
                     blocked.touch()
                     reason = BLOCK_REASON
             elif tools is not None and method not in ("initialize", "notifications/initialized", "ping", "tools/list"):
