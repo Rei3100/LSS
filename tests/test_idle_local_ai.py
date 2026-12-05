@@ -1273,7 +1273,7 @@ def test_strata_mcp_research_runs_owned_and_judges_returned_sources(
         assert subject.json_read(guard)["command"] == ["node.exe", str(entry.resolve())]
         assert "MCP_DEEPSEEK_FETCH_URL" not in config_path.read_text(encoding="utf-8") + guard.read_text(encoding="utf-8")
         assert "mcpServers" not in config and "api_key" not in config
-        assert config["mcp"] == {"max_rounds": 16, "max_result_chars": 12000}
+        assert config["mcp"] == {"max_rounds": 10, "max_result_chars": 6000}
         assert not (config_path.parent / "research-workspace.json").exists()
         events.append("launch")
         return SimpleNamespace(poll=lambda: None)
