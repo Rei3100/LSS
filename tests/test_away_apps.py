@@ -611,6 +611,7 @@ def test_reclaim_protects_a_game_in_a_custom_folder_and_a_fullscreen_app(tmp_pat
     windows.mem_info = lambda *_: True
     windows.image = lambda pid, _, path, size: setattr(path, "value", desktop.candidates[pid - 1].exe) or True
     windows.iconic = lambda _: False
+    windows.zoomed = lambda _: False
     windows.monitor = lambda *_: 1
 
     def monitor_info(_, pointer):
@@ -1343,3 +1344,31 @@ def test_closing_is_off_by_default_even_for_listed_apps(tmp_path, monkeypatch):
     apps = away_apps.AwayApps(state, None, lambda *a, **k: None)
     _, closable, _ = apps.policy_settings()
     assert closable == set()
+
+
+def test_maximized_window_with_a_title_bar_is_not_fullscreen():
+    windows = object.__new__(away_apps.WindowsDesktop)
+    windows.iconic = lambda _: False
+    windows.monitor = lambda *_: 1
+
+    def monitor_info(_, pointer):
+        pointer._obj.monitor = away_apps.W.RECT(0, 0, 1707, 960)
+        return True
+
+    def frame(_, attribute, pointer, size):
+        # With an auto-hidden taskbar a maximized window covers the whole monitor.
+        rect = pointer._obj
+        rect.left, rect.top, rect.right, rect.bottom = 0, 0, 1707, 960
+        return 0
+
+    windows.monitor_info = monitor_info
+    windows.cloak = frame
+    windows.zoomed = lambda _: True
+    windows.style = lambda _, index: 0x15C70000 if index == away_apps.GWL_STYLE else 0
+    assert windows.fullscreen(1) is False
+    # A borderless window covering the monitor (video player, game, browser full screen) still counts.
+    windows.style = lambda *_: 0x16000000
+    assert windows.fullscreen(1) is True
+    windows.zoomed = lambda _: False
+    windows.style = lambda *_: 0x15C70000
+    assert windows.fullscreen(1) is True

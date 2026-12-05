@@ -26,6 +26,8 @@ RESTORE_FILE = "idle-local-ai-away-apps-restore.json"
 IO_SECONDS = 60
 CLOSE_SECONDS = 20
 RELAUNCH_SECONDS = 60
+GWL_STYLE = -16
+WS_CAPTION = 0x00C00000
 RELAUNCH_RETRY_SECONDS = (60, 300, 900, 3600)
 CLOSABLE_RULES = ("Never add browsers, editors with in-memory drafts, or games to the closable list. "
                   "Unsaved state cannot be detected reliably.")
@@ -560,6 +562,7 @@ class WindowsDesktop:
         self.enum_windows = api(user, "EnumWindows", W.BOOL, self.enum_callback, W.LPARAM)
         self.style = api(user, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
         self.iconic = api(user, "IsIconic", W.BOOL, W.HWND)
+        self.zoomed = api(user, "IsZoomed", W.BOOL, W.HWND)
         self.window_rect = api(user, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
         self.monitor = api(user, "MonitorFromWindow", W.HMONITOR, W.HWND, W.DWORD)
         self.foreground = api(user, "GetForegroundWindow", W.HWND)
@@ -689,6 +692,10 @@ class WindowsDesktop:
 
     def fullscreen(self, hwnd, *, unknown=False):
         if self.iconic(hwnd):
+            return False
+        # A maximized window with a title bar fills the whole monitor when the taskbar hides itself,
+        # but it is an ordinary window left in front, not video or a game.
+        if self.zoomed(hwnd) and self.style(hwnd, GWL_STYLE) & WS_CAPTION == WS_CAPTION:
             return False
         monitor = self.monitor(hwnd, 0)  # MONITOR_DEFAULTTONULL
         info = MonitorInfo(size=C.sizeof(MonitorInfo))
