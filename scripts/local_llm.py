@@ -449,6 +449,10 @@ def server_args(model: Model, port: int, path: Path, ctx: int | None, cpu: bool 
         args.append("--embeddings")
     else:
         args.append("--reranking")
+    if not cpu and "--n-cpu-moe" not in model.args:
+        # A fully offloaded model reads its file with ordinary reads, which Windows attributes to the
+        # trial's Job; mapped-file paging is unattributed and would count as the owner's disk load.
+        args += ["--load-mode", "none"]
     return args + list(model.args) + (["-ngl", "0", "--device", "none", "-t", "2", "-tb", "2", "--no-mmproj-offload"] if cpu else [])
 
 

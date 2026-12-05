@@ -767,6 +767,7 @@
     "tests/test_download_publication.py",
     "tests/test_local_agent.py",
     "tests/test_research_privacy.py",
+    "tests/test_local_llm_args.py",
     "tests/test_entrypoint.py",
     "tests/test_episode_discovery.py",
     "tests/test_episode_discovery_final_identity.py",
