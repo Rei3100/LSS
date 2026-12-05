@@ -1857,3 +1857,46 @@ def test_version_tests_judge_loads_dataclass_with_postponed_annotations(tmp_path
     valid = "case = Case('1.2.3', (1, 2, 3))\nself.assertEqual(version_tuple(case.text), case.expected)\n"
     result = run_version_tests_judge(tmp_path, {"valid": valid}, preamble)
     assert result.returncode == 0, result.stderr
+
+
+def test_waiting_reason_names_what_stops_the_runner(quiet_presence):
+    desktop, presence = quiet_presence
+    present, away = subject.InputReading(1, 0), subject.InputReading(1, 400)
+    assert subject.waiting_reason(present, presence, 300, False) == "queue empty"
+    assert subject.waiting_reason(present, None, 300, True) == "presence unavailable"
+    assert subject.waiting_reason(None, presence, 300, True) == "input unavailable"
+    assert subject.waiting_reason(present, presence, 300, True) == subject.PRESENT_LIGHT
+    assert subject.waiting_reason(away, presence, 300, True) == subject.AWAY
+    desktop.fullscreen = True
+    presence.observe(refresh=True)
+    assert subject.waiting_reason(away, presence, 300, True) == "away: full-screen window"
+    desktop.fullscreen = False
+    desktop.load.video_decode = subject.VIDEO_DECODE_PERCENT
+    presence.observe(refresh=True)
+    assert subject.waiting_reason(away, presence, 300, True) == "away: video decode"
+    desktop.load.video_decode = 0
+    desktop.load["cpu"] = 50
+    presence.observe(refresh=True)
+    assert subject.waiting_reason(present, presence, 300, True) == "present: owner load cpu"
+    desktop.load["cpu"] = 0
+    presence.observe(refresh=True)
+    assert subject.waiting_reason(present, presence, 300, True) == "present: waiting for sustained light load"
+
+
+def test_state_log_writes_changes_that_last(quiet_presence):
+    desktop, _ = quiet_presence
+    lines = []
+    log = subject.StateLog(SimpleNamespace(info=lambda fmt, *args: lines.append(fmt % args)))
+    log("queue empty")
+    desktop.now += log.HOLD_SECONDS
+    log("queue empty")
+    log("present: owner load cpu")
+    desktop.now += 1
+    log("queue empty")
+    desktop.now += log.HOLD_SECONDS
+    log("away")
+    desktop.now += log.HOLD_SECONDS
+    log("away", subject.InputReading(1, 400))
+    assert len(lines) == 2
+    assert lines[0].startswith("state 'queue empty'")
+    assert lines[1].startswith("state 'away' after") and "input idle 400 s" in lines[1]
