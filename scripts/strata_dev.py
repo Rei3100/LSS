@@ -64,7 +64,7 @@ PROFILES = {
                         ('Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf',
                          '316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113', 28800138432)]},
     # The general Qwen3.8-Flash-Next (not the Coder fine-tune) for development work that is not code: reading and
-    # summarising papers, guides, Evidence and logs, Japanese reports, design and diff review, dsh research jobs.
+    # summarising papers, guides, Evidence and logs, Japanese reports, design and diff review, and research jobs.
     # Shard 2 (the n-gram table) is byte-identical to the Coder's; install hard-links it instead of downloading.
     'general': {'family': 'qwen', 'quant': 'IQ2_XS', 'subdir': 'IQ2_XS/',
                 'repo': 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF',
@@ -261,9 +261,13 @@ def environment(home):
     return env
 
 
-def cli(home, *args, check=True):
+def cli_command(home, *args):
     terminal = home / 'terminal' / 'current'
-    return subprocess.run([str(terminal / 'python' / 'python.exe'), str(terminal / 'strata.py'), *args],
+    return [str(terminal / 'python' / 'python.exe'), str(terminal / 'strata.py'), *args]
+
+
+def cli(home, *args, check=True):
+    return subprocess.run(cli_command(home, *args),
                           env=environment(home), creationflags=FLAGS, check=check,
                           stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)
 
@@ -416,13 +420,17 @@ def request(route, body=None, *, timeout=600):
         return json.load(response)
 
 
+def profile_config_path(home, profile):
+    return state_root(home) / 'user-state' / 'Strata' / 'launch' / f'{profile_tag(profile)}.json'
+
+
 def prepared_profile(home, model, profile):
     """Only reuse the fixed, private launch we generated for these exact files."""
     tag = profile_tag(profile)
     wanted = launch_settings(profile)
     name = f'launch-{tag}'
     state = state_root(home)
-    source = state / 'user-state' / 'Strata' / 'launch' / f'{tag}.json'
+    source = profile_config_path(home, profile)
     try:
         saved = json.loads((state / 'profiles' / f'{name}.json').read_text(encoding='utf-8'))
         cfg = json.loads(source.read_text(encoding='utf-8'))
