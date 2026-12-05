@@ -81,7 +81,8 @@ POLL_SECONDS = 1
 # A running present-light trial is requeued when the owner's load stays over a limit, or a counter
 # stays missing, this long. Browser and desktop load jumps over a limit for a sample at a time, and a
 # process that starts during a sample has no counter yet. Full screen, video, 3D and a model that no
-# longer fits in memory still requeue it at once.
+# longer fits in memory still requeue it at once; a full-screen, video or 3D reading that is only
+# missing must also last this long, in both modes.
 LIGHT_LOSS_SECONDS = 3
 RETRY_SECONDS = 30
 RUNNER_LOG = "idle-local-ai-runner.log"
@@ -348,6 +349,15 @@ def reading_summary(load, fullscreen):
     return " (" + " ".join(parts) + ")"
 
 
+def watching_measured(load, fullscreen):
+    """Full screen, video or 3D actually measured, not merely a reading that is missing."""
+    return fullscreen is True or any(
+        signal not in getattr(load, "incomplete", ()) and (value := getattr(load, signal, None)) is not None
+        and not 0 <= value < threshold
+        for signal, threshold in (("video_decode", VIDEO_DECODE_PERCENT), ("gpu_3d", GPU_3D_PERCENT))
+    )
+
+
 def known_vram(load):
     return (getattr(load, "total_vram_gib", None) is not None and load.used_vram_gib is not None
             and load.trial_vram_credit_gib is not None)
@@ -501,6 +511,7 @@ class AttemptCheckpoint:
         self.present_since = None
         self.worker_started = False
         self.heavy_since = None
+        self.missing_since = None
 
     def __call__(self, minimum=None, *, own_job=None, vram_baseline=None, refresh=False):
         runner = self.runner
@@ -515,8 +526,18 @@ class AttemptCheckpoint:
             raise OwnerReturned("presence unavailable")
         presence.observe(own_job=own_job, vram_baseline=vram_baseline, refresh=refresh)
         if watching_or_playing(presence.load, presence.fullscreen):
-            raise OwnerReturned("fullscreen, video decode, or 3D activity or unavailable readings"
-                                + reading_summary(presence.load, presence.fullscreen))
+            # A measured full screen, video or 3D stops the trial at once. A reading that is only
+            # missing (an engine process of the trial itself starting mid-sample) must last.
+            now = time.monotonic()
+            if watching_measured(presence.load, presence.fullscreen):
+                self.missing_since = now - LIGHT_LOSS_SECONDS
+            elif self.missing_since is None:
+                self.missing_since = now
+            if now - self.missing_since >= LIGHT_LOSS_SECONDS:
+                raise OwnerReturned("fullscreen, video decode, or 3D activity or unavailable readings"
+                                    + reading_summary(presence.load, presence.fullscreen))
+        else:
+            self.missing_since = None
         if not known_vram(presence.load):
             raise OwnerReturned("dedicated VRAM reading unavailable")
         if minimum is not None:
