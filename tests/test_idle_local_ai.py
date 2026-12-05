@@ -190,6 +190,10 @@ def test_unknown_signals_block_admission_and_interrupt_trials(
     def model(work, checkpoint):
         assert when == "checkpoint", "worker started with an unknown signal"
         lose_reading()
+        if failure in ("fullscreen", "video_decode", "gpu_3d", "incomplete-decode", "incomplete-3d"):
+            # A missing full-screen, video or 3D reading is tolerated briefly, then interrupts.
+            checkpoint()
+            desktop.now += subject.LIGHT_LOSS_SECONDS
         checkpoint()
         pytest.fail("worker continued with an unknown signal")
 
