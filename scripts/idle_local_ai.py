@@ -9,7 +9,8 @@
 commands and list their checkout dependencies in copy_files. The judge gets a
 temporary checkout subset as its working directory and does not use a shell.
 A copy protects checkout files from ordinary edits; it is not an OS sandbox.
-Re-add a job with a new engine or model to measure it again. The first use of
+Re-add a job with a new engine or model to measure it again; set "model_fixed": true
+on a model comparison so present-light mode never substitutes Ornith for it. The first use of
 the queue adds the bundled non-research trials once. Research requires --add.
 Only passing patches enter the patch
 directory. The latest 200 attempts are saved in idle-local-ai-records.json
@@ -200,6 +201,8 @@ def validate(job):
         raise ValueError("Research trials require strata-mcp, and that engine only runs research")
     if job["engine"] == "strata-mcp" and job["model"] not in STRATA_PROFILES:
         raise ValueError("strata-mcp requires a Strata profile: " + ", ".join(STRATA_PROFILES))
+    if not isinstance(job.get("model_fixed", False), bool):
+        raise ValueError("model_fixed must be true or false")
     bundle = job.get("input")
     if not isinstance(bundle, dict) or not isinstance(bundle.get("prompt", ""), str):
         raise ValueError("A job needs an input object with a prompt or files")
@@ -414,7 +417,8 @@ def model_fits(model, load):
 def fitting_model(job, load, *, prefer_light):
     from scripts import local_llm
 
-    light_allowed = (prefer_light and job["kind"] in LIGHT_JOB_KINDS
+    # A model comparison names its model on purpose; a light substitute would spend the trial.
+    light_allowed = (prefer_light and job["kind"] in LIGHT_JOB_KINDS and not job.get("model_fixed")
                      and (job["kind"] != "test-draft" or job.get("max_tokens", 4096) <= 4096))
     if not light_allowed and job["engine"] != "llama.cpp":
         return job, None
