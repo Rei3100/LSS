@@ -77,7 +77,7 @@ def test_guard_proxy_forwards_public_calls_with_only_allowed_node_environment(tm
         "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': answer}), flush=True)\n",
         encoding="utf-8",
     )
-    private_path = r"C:\Synthetic\Private Workspace"
+    private_path = r"C:\Synthetic\Private+ Workspace+ Archive"
     pattern = dsh_local.local_path_pattern(private_path)
     guard = tmp_path / "mcp-guard.json"
     guard.write_text(json.dumps({
@@ -97,6 +97,8 @@ def test_guard_proxy_forwards_public_calls_with_only_allowed_node_environment(tm
         quote(private_path.replace("\\", "/"), safe=""),
         quote(private_path, safe=""),
         quote_plus(quote_plus(private_path)),
+        quote(private_path, safe="+"),
+        quote(private_path, safe="+").replace("+", "%2B", 1),
     ]
     for call_id, encoded in enumerate(encoded_paths, start=6):
         requests.append({"id": call_id, "method": "tools/call", "params": {

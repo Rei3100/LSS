@@ -83,11 +83,11 @@ def blocked_reason(work):
 
 def redact_reply(text, local_paths):
     try:
-        # Normalize JSON escapes before checking keys and values.
-        text = json.dumps(json.loads(text), ensure_ascii=False)
+        value = json.loads(text)
     except ValueError:
-        pass
-    return dsh_local.redact_research(text, local_paths)
+        return dsh_local.redact_research(text, local_paths)
+    # Redact inside each string so token-level redaction preserves JSON syntax.
+    return json.dumps(dsh_local.redact_research(value, local_paths, redact_keys=True), ensure_ascii=False)
 
 
 @contextmanager

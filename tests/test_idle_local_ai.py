@@ -1035,23 +1035,32 @@ def test_strata_mcp_owner_return_preserves_the_proxy_block(queue):
     assert not queue.jobs() and not list(queue.patches.glob("*.patch"))
 
 
-@pytest.mark.parametrize("encoding", ["plain", "json", "plus", "slash", "backslash", "double"])
+@pytest.mark.parametrize("encoding", ["plain", "json", "plus", "slash", "backslash", "double",
+                                      "literal-plus", "mixed-plus"])
 def test_strata_mcp_redacts_final_answer_before_generating_patch(queue, monkeypatch, worker_model, encoding):
     from scripts import idle_local_ai_checks as judge
 
-    queue_dir = queue.path.parent / "Private Workspace"
+    queue_dir = queue.path.parent / "Private+ Workspace+ Archive"
     queue_dir.mkdir()
     queue = subject.Queue(queue_dir)
-    username = "Private Operator"
+    username = "Private+ Operator+"
     monkeypatch.setenv("USERNAME", username)
     url = "https://arxiv.org/abs/2309.02612"
     trace = [
         {"event": "call", "id": "1", "name": "free__web_fetch", "arguments": {"url": url}},
         {"event": "result", "id": "1", "ok": True, "text": f"URL: {url}\nStatus: 200\n\npage"},
     ]
-    spelling = quote_plus(username) if encoding in {"plus", "slash", "backslash", "double"} else username
-    if encoding == "double":
-        spelling = quote_plus(spelling)
+    def encode(value):
+        if encoding in {"plus", "slash", "backslash"}:
+            return quote_plus(value, safe="/\\")
+        if encoding == "double":
+            return quote_plus(quote_plus(value))
+        if encoding in {"literal-plus", "mixed-plus"}:
+            encoded = quote(value, safe="+")
+            return encoded.replace("+", "%2B", 1) if encoding == "mixed-plus" else encoded
+        return value
+
+    spelling = encode(username)
     prefix = "https://example.org/?q="
     suffix = "&topic=C%2B%2B+audio"
     redacted_query = f"{prefix}[redacted]{suffix}"
@@ -1062,18 +1071,14 @@ def test_strata_mcp_redacts_final_answer_before_generating_patch(queue, monkeypa
     def session(job, *, mcp_work):
         def complete(*args, **kwargs):
             path = {
-                "plain": str(mcp_work),
-                "json": str(mcp_work),
-                "plus": quote_plus(str(mcp_work), safe="/\\"),
                 "slash": quote(mcp_work.as_posix(), safe=""),
                 "backslash": quote(mcp_work.as_posix().replace("/", "\\"), safe=""),
-                "double": quote_plus(quote_plus(str(mcp_work), safe=""), safe=""),
-            }[encoding]
-            private_fragments.append(path)
+            }.get(encoding, encode(str(mcp_work)))
+            private_fragments.extend((path, str(mcp_work)))
             text = json.dumps({"answer": "2309.02612", "sources": [url], spelling: f"{prefix}{path}{suffix}",
                                "operator": f"{prefix}{spelling}{suffix}"})
             if encoding == "json":
-                escaped = r"\u0050rivate Operator"
+                escaped = r"\u0050rivate+ Operator+"
                 text = text.replace(username, escaped)
                 private_fragments.append(escaped)
             return SimpleNamespace(text=text,
@@ -1097,7 +1102,8 @@ def test_strata_mcp_redacts_final_answer_before_generating_patch(queue, monkeypa
     assert json.loads(record["raw_output"]) == expected
     assert saved.read_bytes() == record["patch"].encode()
     assert expected["[redacted]"] in record["patch"]
-    for stored in (record["raw_output"], record["patch"], queue.history.read_text(encoding="utf-8")):
+    for stored in (record["raw_output"], record["patch"], saved.read_text(encoding="utf-8"),
+                   queue.history.read_text(encoding="utf-8")):
         assert all(private not in stored for private in private_fragments)
 
 
