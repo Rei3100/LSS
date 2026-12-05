@@ -196,12 +196,37 @@ def test_failed_smoke_rejects_same_tag_and_hash_but_new_candidates_proceed(tmp_p
     ops.gate_passes = False
     assert run(tmp_path, ops)[0]['status'] == 'reverted'
     history = up.read_json(tmp_path / 'rejected.json')
-    assert history['candidates'] == [{'tag': ops.tag, 'sha256': {'engine': ENGINE_HASH, 'control': CONTROL_HASH}}]
+    assert history['candidates'] == [{
+        'tag': ops.tag, 'sha256': {'engine': ENGINE_HASH, 'control': CONTROL_HASH},
+        'updater_sha256': up.UPDATER_SHA256,
+    }]
     ops.gate_passes = True
     ops.calls.clear()
     assert run(tmp_path, ops)[0]['status'] == 'rejected-candidate'
     assert ops.calls == ['check']
     ops.tag = 'v0.2.24'
+    assert run(tmp_path, ops)[0]['status'] == 'applied'
+
+
+@pytest.mark.parametrize('legacy', [True, False])
+def test_rejected_candidate_gets_one_attempt_per_updater_revision(tmp_path, monkeypatch, legacy):
+    ops = FakeOps()
+    ops.gate_passes = False
+    old_hash = '00' * 32
+    old_rejection = {'tag': ops.tag, 'sha256': {'engine': ENGINE_HASH, 'control': CONTROL_HASH}}
+    if not legacy:
+        old_rejection['updater_sha256'] = old_hash
+    up.write_state(tmp_path / 'rejected.json', {'candidates': [old_rejection]})
+    assert run(tmp_path, ops)[0]['status'] == 'reverted'
+    ops.calls.clear()
+    assert run(tmp_path, ops)[0]['status'] == 'rejected-candidate'
+    assert ops.calls == ['check']
+    assert up.read_json(tmp_path / 'rejected.json')['candidates'][0] == old_rejection
+    if not legacy:
+        monkeypatch.setattr(up, 'UPDATER_SHA256', old_hash)
+        assert run(tmp_path, ops)[0]['status'] == 'rejected-candidate'
+    monkeypatch.setattr(up, 'UPDATER_SHA256', '11' * 32)
+    ops.gate_passes = True
     assert run(tmp_path, ops)[0]['status'] == 'applied'
 
 
@@ -316,6 +341,77 @@ def test_smoke_checks_strict_schema_and_exact_identifier(payload, identifier, pa
     form = bodies[0]['response_format']
     assert form['type'] == 'json_schema' and form['json_schema']['strict'] is True
     assert form['json_schema']['schema']['additionalProperties'] is False
+
+
+@pytest.fixture
+def smoke_ops(tmp_path, monkeypatch):
+    ops = up.Ops.__new__(up.Ops)
+    ops.home, ops.model = tmp_path, tmp_path / 'coder.gguf'
+    ops.dev = SimpleNamespace(PORT=18766, URL='http://127.0.0.1:18766',
+                              prepared_profile=lambda *_: 'launch-coder',
+                              require_model_files=lambda *_: None)
+    ops.admit_smoke = lambda: None
+    probe = SimpleNamespace(bind=lambda address: None)
+    monkeypatch.setattr(up.socket, 'socket', lambda: nullcontext(probe))
+    return ops
+
+
+@pytest.mark.parametrize('startup', [
+    {'ok': True, 'state': 'ready'},
+    {'ok': False, 'state': 'starting', 'phase': 'verifying_generation', 'error': 'startup_wait_expired'},
+    {'ok': True, 'state': 'ready', 'engine_fallback': {'from': '0.1.73', 'to': '0.1.56'}},
+])
+def test_gate_waits_for_managed_readiness_before_using_the_api(tmp_path, monkeypatch, smoke_ops, startup):
+    steps = []
+
+    def native(action, args, *, runtime, check=True):
+        assert runtime == tmp_path / 'smoke-runtime'
+        if action == 'smoke-stop':
+            steps.append('stop')
+            return {'ok': True}
+        assert action == 'cli' and not check
+        assert args == ['runtime', 'start', '--profile', 'launch-coder', '--wait', '1200', '--output', 'json']
+        steps.append('managed-start')
+        return SimpleNamespace(stdout=json.dumps(startup), returncode=0 if startup['ok'] else 8)
+
+    def api_smoke(request):
+        steps.append('api')
+        return {'passed': True}
+
+    smoke_ops.native = native
+    smoke_ops.dev.request = object()
+    monkeypatch.setattr(up, 'api_smoke', api_smoke)
+    if not startup['ok'] or startup.get('engine_fallback'):
+        reason = 'verifying_generation, startup_wait_expired' if not startup['ok'] else 'fell back'
+        with pytest.raises(RuntimeError, match=reason):
+            smoke_ops.gate(tmp_path)
+        assert steps == ['managed-start', 'stop']
+        assert not (tmp_path / 'smoke.json').exists()
+    else:
+        assert smoke_ops.gate(tmp_path) == {'passed': True}
+        assert steps == ['managed-start', 'api', 'stop']
+        assert up.read_json(tmp_path / 'smoke.json')['passed']
+
+
+@pytest.mark.parametrize('serving', [True, False])
+def test_smoke_launch_requires_a_serving_loopback_address(tmp_path, smoke_ops, serving):
+    smoke_ops.dev.prepared_profile = lambda *_: None
+    smoke_ops.dev.launch_args = lambda *_: ['launch', '--no-tui']
+    launch = {'ok': True, 'profile': 'launch-coder'}
+    launch.update(urls=[smoke_ops.dev.URL] if serving else [], serving=serving)
+
+    def native(action, args, *, runtime, check):
+        assert action == 'cli' and not check
+        assert args == ['launch', '--no-tui', '--output', 'json']
+        assert runtime == tmp_path
+        return SimpleNamespace(stdout=json.dumps(launch), returncode=0)
+
+    smoke_ops.native = native
+    if serving:
+        smoke_ops.start_smoke(tmp_path)
+    else:
+        with pytest.raises(RuntimeError, match='no ready instance reported'):
+            smoke_ops.start_smoke(tmp_path)
 
 
 def test_runner_defer_and_no_windows(tmp_path, monkeypatch):
