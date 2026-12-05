@@ -73,6 +73,17 @@ PROFILES = {
                            '92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7', 39225954592),
                           ('Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf',
                            '316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113', 28800138432)]},
+    # Qwen4-35B-A3B in Strata's own format: the Compact weights on the card, the per-layer embeddings (PLE Q4) in
+    # RAM. `strata launch` fetches the q4_lite engine for this shape by itself. Measured 2026-12-05: load 15 s,
+    # 15.5 of 16.3 GB VRAM while serving, 91 tok/s generation at 16k/int8 with MTP off (no MTP sidecar installed).
+    'qwen4': {'family': 'qwen4-35b-a3b', 'quant': 'Compact',
+              'repo': 'strata-engine/Qwen4-35B-A3B-Strata',
+              'revision': 'e41f3637798568c4e0f7844bf14c217bbbe0f69e', 'free_gb': 16,
+              'launch_extra': ['--ple', 'q4'],
+              'files': [('Qwen4-35B-A3B-Compact.strata',
+                         '57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829', 11489329152),
+                        ('Qwen4-35B-A3B-PLE-Q4.gguf',
+                         '2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60', 11520226288)]},
 }
 FLASH_NEXT = ('coder', 'general')   # the measured hardware-max residency (8 GiB resident, rest streamed) applies to both
 ENGINE_NAME = Path(urllib.parse.urlsplit(PIN['engine_archive']).path).name if PIN['engine_archive'] else None
@@ -396,6 +407,7 @@ def launch_args(model, profile='coder'):
     args = ['launch', '--family', selected['family'], '--model', selected['quant'], '--model-path', str(model),
             '--context', launch_settings(profile)['context'], '--kv', launch_settings(profile)['kv'], '--parallel', '1', '--vision', 'off',
             '--access', 'local', '--port', str(PORT), '--tune', 'skip', '--yes', '--no-tui', '--mtp', launch_settings(profile)['mtp']]
+    args += selected.get('launch_extra', [])
     for key, value in variant_args().items():
         args += ['--set', f'{key[2:]}={value}']
     for key, value in profile_engine_args(profile).items():
