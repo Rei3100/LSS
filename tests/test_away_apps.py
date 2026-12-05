@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import away_apps, idle_local_ai, local_llm, strata_ledger, strata_process_job
+from scripts import away_apps, idle_local_ai, local_llm, pc_state, strata_ledger, strata_process_job
 
 
 class Desktop:
@@ -837,8 +837,12 @@ def make_runner(tmp_path, desktop, model, read_input):
     idle_local_ai.json_write(queue.path, [])
     queue.add({"id": "draft", "kind": "test-draft", "engine": "llama.cpp", "model": "fake",
                "input": {"prompt": "fake"}, "outputs": ["test.txt"], "check": {"schema": {}}})
+    load = pc_state.Load()
+    load.video_decode = load.gpu_3d = load.used_vram_gib = 0
+    load.total_vram_gib = 16
+    presence = idle_local_ai.PresenceMonitor(lambda: False, lambda: load)
     runner = idle_local_ai.Runner(queue, tmp_path / "ledger.jsonl", model=model, read_input=read_input,
-                                  lease=Lease(), admit=lambda: None)
+                                  lease=Lease(), admit=lambda: None, presence=presence)
     runner.apps = desktop.controller(runner.log)
     return runner
 
@@ -1215,6 +1219,7 @@ def test_once_monitors_late_exit_and_reports_pending_restores(
     controller.save([entry])
     desktop.sleep(601)
     runner.apps = None
+    runner.presence = None
 
     def sleep(seconds):
         desktop.sleep(seconds)
@@ -1231,6 +1236,8 @@ def test_once_monitors_late_exit_and_reports_pending_restores(
     monkeypatch.setattr(idle_local_ai, "Lock", lambda _: nullcontext())
     monkeypatch.setattr(idle_local_ai.time, "monotonic", desktop.clock)
     monkeypatch.setattr(idle_local_ai.time, "sleep", sleep)
+    monkeypatch.setattr(idle_local_ai.pc_state, "sample_load", lambda: {})
+    desktop.foreground_fullscreen = lambda: None
     monkeypatch.setattr(away_apps, "WindowsDesktop", open_desktop)
     monkeypatch.setattr(away_apps, "AwayApps", lambda *args: controller)
 

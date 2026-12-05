@@ -101,7 +101,10 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
         ],
         "engines": [
             {"Name": f"pid_{pid}_adapter_eng_{engine}", "UtilizationPercentage": value}
-            for pid, engine, value in [(103, 0, 95), (104, 0, 40), (105, 0, 5), (104, 1, 20)]
+            for pid, engine, value in [
+                (103, "0_engtype_3D", 95), (104, "0_engtype_3D", 40), (105, "0_engtype_3D", 5),
+                (104, "1_engtype_VideoDecode", 20), (103, "1_engtype_VideoDecode", 99),
+            ]
         ],
         "gpu_memory": [
             {"Name": f"pid_{pid}_adapter", "DedicatedUsage": ram, "SharedUsage": 0}
@@ -111,9 +114,13 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
         "system": [{"TotalVisibleMemorySize": 16 * gib // 1024}],
         "disks": [{"Name": "_Total", "DiskReadBytesPersec": reads, "DiskWriteBytesPersec": 0}],
     }
-    assert pc_state.owner_load(data) == {
+    load = pc_state.owner_load(data)
+    assert load == {
         "gpu": 45, "gpu-memory": 3, "cpu": 25, "memory": 18.75, "disk": 32,
     }
+    assert (load.gpu_3d, load.video_decode, load.total_memory_bytes) == (45, 20, 16 * gib)
+    data["engines"][3]["UtilizationPercentage"] = None
+    assert pc_state.owner_load(data).video_decode is None
     data["gpu_memory"][1]["DedicatedUsage"] = None
     assert pc_state.owner_load(data)["gpu-memory"] == 1
     assert "gpu-memory" in pc_state.owner_load(data).incomplete
@@ -122,7 +129,57 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
     data["disks"][0]["DiskReadBytesPersec"] = 0
     assert pc_state.owner_load(data) == dict.fromkeys(pc_state.RESOURCES, 0)
     data["engines"] = None
-    assert pc_state.owner_load(data)["gpu"] is None
+    load = pc_state.owner_load(data)
+    assert load["gpu"] is load.gpu_3d is load.video_decode is None
+
+
+def test_vram_use_keeps_other_development_jobs_and_deduplicates_shared_usage():
+    gib = pc_state.GIB
+    data = {
+        "development": {101, 102, 103},
+        "processes": [{"IDProcess": pid} for pid in (101, 102, 103, 104)],
+        "gpu_memory": [{"Name": f"pid_{pid}_adapter", "DedicatedUsage": usage * gib}
+                       for pid, usage in ((101, 6), (102, 6), (103, 8), (104, 3.5))],
+        # The trial's two processes share their 6 GiB allocation.
+        "adapter_memory": [{"Name": "adapter", "DedicatedUsage": 17.5 * gib}],
+        "system": [{"TotalDedicatedVideoMemory": 20 * gib}],
+    }
+    load = pc_state.owner_load(data)
+    assert load.used_vram_gib == 17.5
+    assert load.trial_vram_credit_gib == 0
+
+    def running(baseline=11.5):
+        return pc_state.owner_load(
+            data, own_pids={101, 102}, vram_baseline=None if baseline is None else {"adapter": baseline * gib})
+
+    assert running().used_vram_gib == 17.5
+    assert running().trial_vram_credit_gib == 6
+    assert running(baseline=8).trial_vram_credit_gib == 6  # largest process bounds a larger delta
+    assert running(baseline=14).trial_vram_credit_gib == 3.5  # delta bounds the largest process
+    assert running(baseline=18).trial_vram_credit_gib == 0
+    assert running(baseline=None).trial_vram_credit_gib is None
+    del data["gpu_memory"][-1]["DedicatedUsage"]
+    assert running().trial_vram_credit_gib == 6  # usage outside the Job comes from the adapter
+    del data["gpu_memory"][0]["DedicatedUsage"]
+    assert running().trial_vram_credit_gib is None
+    data["gpu_memory"] = []
+    assert running().trial_vram_credit_gib is None
+    del data["adapter_memory"][0]["DedicatedUsage"]
+    assert pc_state.owner_load(data).used_vram_gib is None
+    assert running().used_vram_gib is None
+    assert running().trial_vram_credit_gib is None
+
+
+def test_known_video_decode_activity_survives_a_missing_owner_counter():
+    load = pc_state.owner_load({
+        "processes": [{"IDProcess": 101}, {"IDProcess": 102}],
+        "engines": [
+            {"Name": "pid_101_adapter_eng_0_engtype_VideoDecode", "UtilizationPercentage": 25},
+            {"Name": "pid_102_adapter_eng_0_engtype_VideoDecode"},
+        ],
+    })
+    assert load.video_decode == 25
+    assert "video_decode" in load.incomplete
 
 
 def test_wait_returns_on_first_clear_sample(monkeypatch, clock, capsys):

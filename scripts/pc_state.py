@@ -117,6 +117,41 @@ def total_memory_kib():
     return None
 
 
+def total_cuda_vram_bytes():
+    """Read the CUDA adapter's dedicated capacity from the Windows display mappings."""
+    import winreg
+
+    machine = winreg.HKEY_LOCAL_MACHINE
+    prefix = "\\registry\\machine\\"
+    capacities = set()
+    try:
+        with winreg.OpenKey(machine, r"HARDWARE\DEVICEMAP\VIDEO") as devices:
+            _, mappings, _ = winreg.QueryInfoKey(devices)
+            for index in range(mappings):
+                _, path, _ = winreg.EnumValue(devices, index)
+                if not isinstance(path, str) or not path.casefold().startswith(prefix):
+                    continue
+                try:
+                    adapter = winreg.OpenKey(machine, path[len(prefix):])
+                except FileNotFoundError:
+                    continue
+                with adapter:
+                    try:
+                        pci_id, _ = winreg.QueryValueEx(adapter, "MatchingDeviceId")
+                    except FileNotFoundError:
+                        continue  # Virtual displays can lack a PCI ID.
+                    if not isinstance(pci_id, str) or not pci_id.casefold().startswith(r"pci\ven_10de&"):
+                        continue
+                    capacity, kind = winreg.QueryValueEx(adapter, "HardwareInformation.qwMemorySize")
+                    if kind != winreg.REG_QWORD or capacity <= 0:
+                        return None
+                    capacities.add(capacity)
+    except OSError:
+        return None
+    # Multiple display mappings for an adapter can report the same capacity.
+    return capacities.pop() if len(capacities) == 1 else None
+
+
 def read_counters(window):
     pdh = ctypes.WinDLL("pdh")
     query = ctypes.c_void_p()
@@ -145,7 +180,8 @@ def read_counters(window):
         data = {group: instance_rows(values) for group, values in fields.items()}
         data["processes"] = [row for row in data.get("processes", [])
                              if "IDProcess" in row]
-        data["system"] = [{"TotalVisibleMemorySize": total_memory_kib()}]
+        data["system"] = [{"TotalVisibleMemorySize": total_memory_kib(),
+                           "TotalDedicatedVideoMemory": total_cuda_vram_bytes()}]
         data["development_disk"] = storage_rates(before, after, elapsed)
         return data
     finally:
@@ -306,19 +342,37 @@ class Load(dict):
     def __init__(self):
         super().__init__(dict.fromkeys(RESOURCES))
         self.incomplete = set()
+        self.total_memory_bytes = 0
+        self.total_vram_gib = None
+        self.adapter_vram_bytes = None
+        self.used_vram_gib = None
+        self.trial_vram_credit_gib = 0
+        self.video_decode = None
+        self.gpu_3d = None
 
 
-def owner_load(data):
+def owner_load(data, *, own_pids=None, vram_baseline=None):
     """Aggregate known owner counters and retain incomplete lower bounds."""
     load = Load()
     processes = data.get("processes") or []
     excluded = data.get("development", {0, 4, os.getpid()})
     owner = {row["IDProcess"]: row for row in processes if row["IDProcess"] not in excluded}
     system = (data.get("system") or [{}])[0]
+    load.total_memory_bytes = (system.get("TotalVisibleMemorySize") or 0) * 1024
+    capacity = system.get("TotalDedicatedVideoMemory")
+    if capacity is not None and math.isfinite(capacity) and capacity > 0:
+        load.total_vram_gib = capacity / GIB
+    load.adapter_vram_bytes = adapter_vram_usage(data.get("adapter_memory"))
+    if load.adapter_vram_bytes is not None:
+        # Capacity has no counter name. Use the busiest adapter for headroom.
+        load.used_vram_gib = max(load.adapter_vram_bytes.values()) / GIB
+    if own_pids is not None:
+        load.trial_vram_credit_gib = trial_vram_credit(
+            load.adapter_vram_bytes, data.get("gpu_memory"), own_pids, vram_baseline)
 
     for resource, field, denominator in (
         ("cpu", "PercentProcessorTime", os.cpu_count() or 1),
-        ("memory", "WorkingSetPrivate", (system.get("TotalVisibleMemorySize") or 0) * 1024 / 100),
+        ("memory", "WorkingSetPrivate", load.total_memory_bytes / 100),
     ):
         values = [row[field] for row in owner.values() if row.get(field) is not None]
         if denominator and processes and (values or not owner):
@@ -335,6 +389,15 @@ def owner_load(data):
                                                   adapters=data.get("adapter_memory"))
             if incomplete:
                 load.incomplete.add(resource)
+    engines = data.get("engines")
+    if processes and engines:
+        for attribute, suffix in (("video_decode", "_engtype_videodecode"), ("gpu_3d", "_engtype_3d")):
+            rows = [row for row in engines if row["Name"].lower().endswith(suffix)]
+            value, incomplete = gpu_load(rows, owner, memory=False, excluded=excluded)
+            if incomplete:
+                load.incomplete.add(attribute)
+            if not incomplete or value:
+                setattr(load, attribute, value)
     return load
 
 
@@ -350,7 +413,7 @@ def disk_load(disks, development_rates):
     return (sum(values) / 1024**2 if values else None), len(values) != 2
 
 
-def gpu_load(instances, owner, *, memory, adapters=None):
+def gpu_load(instances, owner, *, memory, adapters=None, excluded=None):
     """Owner GPU engine peak (%) or dedicated memory (GiB) on the busiest adapter.
 
     Per-process dedicated memory includes allocations shared between processes, so the sum can count
@@ -369,9 +432,17 @@ def gpu_load(instances, owner, *, memory, adapters=None):
     for row in instances:
         match = GPU_INSTANCE.fullmatch(row["Name"])
         if not match:
+            if excluded is not None:
+                incomplete = True
             continue
+        pid = int(match[1])
         value = row.get(field)
-        if int(match[1]) not in owner:
+        if value is not None and (not math.isfinite(value) or value < 0):
+            value = None
+        # For media checks, a PID absent from the process sample could have
+        # started between the two counters. Count it unless it is excluded.
+        is_owner = pid in owner if excluded is None else pid not in excluded
+        if not is_owner:
             if memory and value is None:
                 unreadable.add(match[2])
             elif memory:
@@ -395,14 +466,51 @@ def gpu_load(instances, owner, *, memory, adapters=None):
     return (peak / GIB if memory else min(100, peak)), incomplete
 
 
-def sample_load(timeout=RATE_WINDOW):
+def adapter_vram_usage(adapters):
+    used = {}
+    for row in adapters or ():
+        name, value = row["Name"], row.get("DedicatedUsage")
+        if name in used or value is None or not math.isfinite(value) or value < 0:
+            return None
+        used[name] = value
+    return used or None
+
+
+def trial_vram_credit(adapters, processes, own_pids, baseline):
+    """Bound the model's already resident usage for the remaining allocation budget."""
+    if adapters is None or baseline is None or baseline.keys() != adapters.keys() or not processes:
+        return None
+    largest = defaultdict(int)
+    for row in processes:
+        match = GPU_INSTANCE.fullmatch(row["Name"])
+        if not match:
+            return None
+        pid, adapter = match.groups()
+        if int(pid) not in own_pids:
+            continue
+        value = row.get("DedicatedUsage")
+        if adapter not in adapters or value is None or not math.isfinite(value) or value < 0:
+            return None
+        largest[adapter] = max(largest[adapter], value)
+    # A shared allocation may appear in several process rows. Credit at most
+    # one trial process per adapter, bounded by the observed adapter increase.
+    peak_after_credit = max(used - min(max(0, used - baseline[adapter]), largest[adapter])
+                            for adapter, used in adapters.items())
+    return (max(adapters.values()) - peak_after_credit) / GIB
+
+
+def sample_load(timeout=RATE_WINDOW, *, own_job=None, vram_baseline=None):
     if os.name != "nt":
         return dict.fromkeys(RESOURCES)
     try:
         data = read_counters(min(RATE_WINDOW, timeout))
         data["development"] = development_pids(data.get("processes", ()))
-        return owner_load(data)
-    except (OSError, ValueError):
+        own_pids = None
+        if own_job is not None:
+            own_pids = set(own_job.members())
+            data["development"].update(own_pids)
+        return owner_load(data, own_pids=own_pids, vram_baseline=vram_baseline)
+    except (OSError, ValueError, RuntimeError):
         return dict.fromkeys(RESOURCES)
 
 

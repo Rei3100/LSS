@@ -137,6 +137,7 @@ class Model:
     request: dict = field(default_factory=dict)
     notes: str = ""
     sha256: str | None = None
+    vram_gib: float | None = None
 
 
 def parse_registry(data: dict) -> dict[str, Model]:
@@ -164,6 +165,9 @@ def parse_registry(data: dict) -> dict[str, Model]:
         ram = row.get("ram_gb")
         if not isinstance(ram, (int, float)) or isinstance(ram, bool) or ram <= 0:
             bad("ram_gb must be a positive number")
+        vram = row.get("vram_gib")
+        if vram is not None and (type(vram) not in (int, float) or not 0 < vram < float("inf")):
+            bad("vram_gib must be a positive finite number")
         ctx = row.get("ctx", 16384)
         if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx < 256:
             bad("ctx must be an integer >= 256")
@@ -181,7 +185,7 @@ def parse_registry(data: dict) -> dict[str, Model]:
         if not any(p.startswith(f"{name}:") for p in problems):
             models[name] = Model(name, Path(os.path.expandvars(path)) if path is not None else None,
                                  size, kind, ctx, tuple(args), float(ram),
-                                 request, str(row.get("notes", "")), sha)
+                                 request, str(row.get("notes", "")), sha, vram)
     if problems:
         raise RegistryError("; ".join(problems))
     return models
