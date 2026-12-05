@@ -560,6 +560,7 @@ class WindowsDesktop:
         self.enum_windows = api(user, "EnumWindows", W.BOOL, self.enum_callback, W.LPARAM)
         self.style = api(user, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
         self.iconic = api(user, "IsIconic", W.BOOL, W.HWND)
+        self.zoomed = api(user, "IsZoomed", W.BOOL, W.HWND)
         self.window_rect = api(user, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
         self.monitor = api(user, "MonitorFromWindow", W.HMONITOR, W.HWND, W.DWORD)
         self.foreground = api(user, "GetForegroundWindow", W.HWND)
@@ -689,6 +690,12 @@ class WindowsDesktop:
 
     def fullscreen(self, hwnd, *, unknown=False):
         if self.iconic(hwnd):
+            return False
+        # A maximized window fills the whole monitor when the taskbar hides itself, with or without a
+        # title bar (a music player with its own skin has none). It is an ordinary window left in front;
+        # full-screen video and games size a window to the monitor without maximizing it, and video in a
+        # maximized window is still caught by the video-decode reading.
+        if self.zoomed(hwnd):
             return False
         monitor = self.monitor(hwnd, 0)  # MONITOR_DEFAULTTONULL
         info = MonitorInfo(size=C.sizeof(MonitorInfo))
