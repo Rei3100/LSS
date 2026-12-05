@@ -80,7 +80,8 @@ RUNNER_LOG = "idle-local-ai-runner.log"
 AWAY = "away"
 PRESENT_LIGHT = "present-light"
 VIDEO_DECODE_PERCENT = 1.0
-GPU_3D_PERCENT = 5.0
+# Chat and browser windows draw with 3D at about 5 to 10 percent; a game uses far more.
+GPU_3D_PERCENT = 15.0
 OWNER_VRAM_RESERVE_GIB = 2
 LIGHT_MODEL = "ornith-1.0-9b"
 LIGHT_JOB_KINDS = frozenset({"test-draft", "review", "summary", "doc-draft", "product-evaluation"})
