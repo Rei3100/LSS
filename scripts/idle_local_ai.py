@@ -10,7 +10,9 @@ commands and list their checkout dependencies in copy_files. The judge gets a
 temporary checkout subset as its working directory and does not use a shell.
 A copy protects checkout files from ordinary edits; it is not an OS sandbox.
 Re-add a job with a new engine or model to measure it again; set "model_fixed": true
-on a model comparison so present-light mode never substitutes Ornith for it. The first use of
+on a model comparison so present-light mode never substitutes Ornith for it.
+When the queue runs low the runner adds open research topics from the backlog
+(scripts/research_backlog.py); passing answers are stored and propose the next topics. The first use of
 the queue adds the bundled non-research trials once. Research requires --add.
 Only passing patches enter the patch
 directory. The latest 200 attempts are saved in idle-local-ai-records.json
@@ -64,7 +66,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
 from scripts import away_apps, dev_launch, devenv_vars, gpu_run, local_agent, pc_state, product_checks
-from scripts import strata_ledger, strata_mcp_research
+from scripts import research_backlog, strata_ledger, strata_mcp_research
 from scripts.idle_local_ai_checks import JUDGE_UNKNOWN, LATEST_VERSION_APIS, latest_version
 from scripts.dev_quiet_mode import GPUDeferred, require_gpu_allowed
 from scripts.gpu_lease import WindowsMutexLease
@@ -206,6 +208,9 @@ def validate(job):
         raise ValueError("strata-mcp requires a Strata profile: " + ", ".join(STRATA_PROFILES))
     if not isinstance(job.get("model_fixed", False), bool):
         raise ValueError("model_fixed must be true or false")
+    if "topic" in job and (job["kind"] != "research" or not research_backlog.acceptable(job["topic"])
+                           or type(job.get("depth", 0)) is not int or job.get("depth", 0) < 0):
+        raise ValueError("An open research topic needs a research job, public text and a depth of 0 or more")
     bundle = job.get("input")
     if not isinstance(bundle, dict) or not isinstance(bundle.get("prompt", ""), str):
         raise ValueError("A job needs an input object with a prompt or files")
@@ -1066,8 +1071,21 @@ class Runner:
             local_paths = research_privacy.local_path_pattern(work, ROOT)
             record["reason"] = research_privacy.redact_research(record["reason"], local_paths)
             record["judge"] = research_privacy.redact_research(record["judge"], local_paths)
+        if record["status"] == "PASS" and job["kind"] == "research" and job.get("topic"):
+            self._keep_open_research(job, record)
         self.queue.save_record(record)
         return self._finish_record(record)
+
+    def _keep_open_research(self, job, record):
+        from scripts.idle_local_ai_checks import answer_json
+
+        try:
+            answer = answer_json(record.get("raw_output") or "")
+            added = research_backlog.accept(self.queue.path.parent, job, record, answer)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            self.log("open_research_not_kept", trial=job["trial"], reason=type(exc).__name__)
+        else:
+            self.log("open_research_kept", trial=job["trial"], follow_ups=added)
 
     def _finish_record(self, record):
         trial, status = record["trial"], record["status"]
@@ -1482,6 +1500,11 @@ def runner_session(queue, ledger, idle_seconds, once, logger):
                         except (OSError, ValueError):
                             logger.exception("Away-app setup unavailable")
                 runner.poll_owner(observe_presence=False)
+                try:
+                    if added := research_backlog.refill(queue, ledger.parent):
+                        logger.info("queued %d open research topics from the backlog", added)
+                except (OSError, ValueError, KeyError):
+                    logger.exception("Could not refill the queue from the research backlog")
                 jobs = queue.jobs() if runner.presence is not None else []
                 waiting_for_presence = False
                 for job in jobs:

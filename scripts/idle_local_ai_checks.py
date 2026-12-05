@@ -296,11 +296,49 @@ def self_setup_verdict(data, fetched, *, exact_urls=False):
     return 0, "Claude will review the research content after this automated check."
 
 
+OPEN_FINDINGS = (2, 8)
+OPEN_FOLLOW_UPS = 5
+
+
+def open_verdict(data, fetched, *, exact_urls):
+    """Form check for open research: every finding cites a page read in this run."""
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if not isinstance(data, dict) or not text(data.get("summary")):
+        return 1, "summary must be a nonempty string"
+    findings = data.get("findings")
+    low, high = OPEN_FINDINGS
+    if not isinstance(findings, list) or not low <= len(findings) <= high:
+        return 1, f"findings must contain {low} to {high} items"
+    cited = set()
+    for index, item in enumerate(findings, 1):
+        if not isinstance(item, dict) or not text(item.get("claim")):
+            return 1, f"finding {index} needs a nonempty claim"
+        sources = item.get("sources")
+        if not isinstance(sources, list) or not sources or not all(text(value) for value in sources):
+            return 1, f"finding {index} sources must be a nonempty list of URL strings"
+        verified = verified_source_keys(sources, fetched, exact_urls)
+        if not verified:
+            return 1, f"finding {index} must cite a URL read by a research tool in this run"
+        cited.update(verified)
+    if len({" ".join(item["claim"].casefold().split()) for item in findings}) != len(findings):
+        return 1, "findings must have distinct claims"
+    if len(cited) < 2:
+        return 1, "Expected at least two distinct cited URLs read in this run"
+    follow_ups = data.get("follow_up_topics", [])
+    if not isinstance(follow_ups, list) or len(follow_ups) > OPEN_FOLLOW_UPS or not all(text(t) for t in follow_ups):
+        return 1, f"follow_up_topics must be a list of at most {OPEN_FOLLOW_UPS} nonempty strings"
+    return 0, "PASS by form; Claude reviews the findings."
+
+
 def research_verdict(kind, data, fetched_urls, *, latest_at_start=None, exact_urls=False):
     fetched = ({value for value in fetched_urls if isinstance(value, str)} if exact_urls
                else {url_key(value) for value in fetched_urls} - {None})
     if kind == "self-setup":
         return self_setup_verdict(data, fetched, exact_urls=exact_urls)
+    if kind == "open":
+        return open_verdict(data, fetched, exact_urls=exact_urls)
 
     if not isinstance(data, dict) or not isinstance(data.get("answer"), str) or not data["answer"].strip():
         return 1, "Answer must be a nonempty string"
