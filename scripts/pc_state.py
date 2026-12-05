@@ -391,9 +391,13 @@ def owner_load(data, *, own_pids=None, vram_baseline=None):
                 load.incomplete.add(resource)
     engines = data.get("engines")
     if processes and engines:
+        # The desktop compositor draws every window, so its 3D work repeats what the apps already show.
+        compositor = {row["IDProcess"] for row in processes if str(row.get("Name", "")).lower() == "dwm"}
         for attribute, suffix in (("video_decode", "_engtype_videodecode"), ("gpu_3d", "_engtype_3d")):
             rows = [row for row in engines if row["Name"].lower().endswith(suffix)]
-            value, incomplete = gpu_load(rows, owner, memory=False, excluded=excluded)
+            skip = excluded | compositor if attribute == "gpu_3d" else excluded
+            value, incomplete = gpu_load(rows, {pid: row for pid, row in owner.items() if pid not in skip},
+                                         memory=False, excluded=skip)
             if incomplete:
                 load.incomplete.add(attribute)
             if not incomplete or value:

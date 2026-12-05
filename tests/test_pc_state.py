@@ -119,6 +119,12 @@ def test_counter_aggregation_excludes_development_and_descendants(monkeypatch):
         "gpu": 45, "gpu-memory": 3, "cpu": 25, "memory": 18.75, "disk": 32,
     }
     assert (load.gpu_3d, load.video_decode, load.total_memory_bytes) == (45, 20, 16 * gib)
+    # The desktop compositor's 3D work repeats the apps' own drawing and is not counted as 3D activity.
+    data["processes"].append(process(106, 4, "dwm", 0, 0, 0))
+    data["engines"].append({"Name": "pid_106_adapter_eng_0_engtype_3D", "UtilizationPercentage": 30})
+    assert pc_state.owner_load(data).gpu_3d == 45
+    data["processes"].pop()
+    data["engines"].pop()
     data["engines"][3]["UtilizationPercentage"] = None
     assert pc_state.owner_load(data).video_decode is None
     data["gpu_memory"][1]["DedicatedUsage"] = None
