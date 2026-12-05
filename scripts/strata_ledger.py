@@ -116,7 +116,7 @@ def reopen(kind, reason, *, ledger=LEDGER):
 def verdict(kind, *, ledger=LEDGER):
     window = []
     for row in _rows(ledger):
-        if row.get('kind') != kind or row.get('source') == 'idle-local-ai':
+        if row.get('kind') != kind or row.get('source') in ('idle-local-ai', 'local-agent'):
             continue
         if 'reopen' in row:
             window = []
@@ -150,7 +150,7 @@ def main(argv=None):
     if args.command == 'reopen':
         reopen(args.kind, args.reason)
         return 0
-    kinds = sorted({r['kind'] for r in _rows(LEDGER) if r.get('source') != 'idle-local-ai'})
+    kinds = sorted({r['kind'] for r in _rows(LEDGER) if r.get('source') not in ('idle-local-ai', 'local-agent')})
     for kind in kinds or ['code', 'test']:
         print(json.dumps(verdict(kind), ensure_ascii=False))
     return 0

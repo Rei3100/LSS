@@ -3,7 +3,6 @@ from collections import Counter
 from contextlib import contextmanager
 import json
 from pathlib import Path
-import re
 import shutil
 import socket
 import subprocess
@@ -18,14 +17,14 @@ from scripts.idle_local_ai_checks import url_key
 SEARCH_TOOLS = {"free__web_search", "free__advanced_search", "free__multi_search"}
 PAGE_TOOLS = {"free__web_fetch"}
 REQUIRED_TOOLS = {"free__web_search", "free__web_fetch"}
-FETCH_HEADER = re.compile(r"URL: ([^\r\n]+)\r?\nStatus: 2[0-9]{2}(?:\r?\n|\Z)")
+FETCH_HEADER = mcp_guard_proxy.FETCH_HEADER
 
 
 class StartupError(RuntimeError):
     pass
 
 
-def research_config(base, port, work):
+def free_server(work, *, tools=None, private_paths=()):
     node = shutil.which("node")
     if node is None:
         raise StartupError("Node.js executable 'node' was not found on PATH")
@@ -38,41 +37,54 @@ def research_config(base, port, work):
         raise StartupError(f"Standalone dsh-free-search MCP entry point is missing: {entry}")
 
     proxy = Path(mcp_guard_proxy.__file__).resolve()
-    local_paths = dsh_local.local_path_pattern(work, proxy.parents[1])
+    local_paths = dsh_local.local_path_pattern(work, proxy.parents[1], *private_paths)
     guard = work / "mcp-guard.json"
-    guard.write_text(json.dumps({"command": [node, str(entry)], "path_pattern": local_paths.pattern,
-                                 "path_flags": local_paths.flags}), encoding="utf-8")
+    settings = {"command": [node, str(entry)], "path_pattern": local_paths.pattern,
+                "path_flags": local_paths.flags}
+    if tools is not None:
+        settings["tools"] = sorted(tools)
+    guard.write_text(json.dumps(settings), encoding="utf-8")
+    return {"command": sys.executable, "args": ["-I", "-B", str(proxy), str(guard)]}
 
-    # Strata 0.1.73 advertises every tool from the server's tools/list; it has no tool allow-list.
+
+def mcp_config(base, port, work, servers):
     config = dict(base)
     for key in ("mcpServers", "api_key", "trusted_origins", "before_load"):
         config.pop(key, None)
     config.update(
         host="127.0.0.1", port=port, parallel=1, open_browser=False, log=str(work / "strata-engine.log"),
-        mcp_servers={"free": {"command": sys.executable, "args": ["-I", "-B", str(proxy), str(guard)]}},
+        mcp_servers=servers,
         mcp={"max_rounds": 16, "max_result_chars": 12000},
     )
     return config
 
 
-def free_ready(status):
+def research_config(base, port, work):
+    return mcp_config(base, port, work, {"free": free_server(work)})
+
+
+def server_ready(status, name, required):
     servers = status.get("servers") if isinstance(status, dict) else None
     if not isinstance(servers, list):
         servers = []
-    free = next((server for server in servers
-                 if isinstance(server, dict) and server.get("name") == "free"), None)
-    if free is None:
-        raise StartupError("Strata MCP status did not list the free server")
-    if free.get("status") in ("idle", "starting"):
+    server = next((server for server in servers
+                   if isinstance(server, dict) and server.get("name") == name), None)
+    if server is None:
+        raise StartupError(f"Strata MCP status did not list the {name} server")
+    if server.get("status") in ("idle", "starting"):
         return False
-    if free.get("status") != "ready" or free.get("error"):
-        raise StartupError("Strata MCP free server failed to become ready")
-    tools = free.get("tools")
-    if not isinstance(tools, list) or not REQUIRED_TOOLS <= {
+    if server.get("status") != "ready" or server.get("error"):
+        raise StartupError(f"Strata MCP {name} server failed to become ready")
+    tools = server.get("tools")
+    if not isinstance(tools, list) or not set(required) <= {
         tool.get("name") for tool in tools if isinstance(tool, dict) and isinstance(tool.get("name"), str)
     }:
-        raise StartupError("Strata MCP free server did not register free__web_search and free__web_fetch")
+        raise StartupError(f"Strata MCP {name} server did not register {' and '.join(required)}")
     return True
+
+
+def free_ready(status):
+    return server_ready(status, "free", ("free__web_search", "free__web_fetch"))
 
 
 def blocked_reason(work):
@@ -91,7 +103,7 @@ def redact_reply(text, local_paths):
 
 
 @contextmanager
-def serving(work, profile):
+def serving(work, profile, *, configure=research_config, ready=free_ready):
     import strata_queue
 
     runtime = strata_queue.runtime
@@ -106,7 +118,7 @@ def serving(work, profile):
     source = runtime.profile_config_path(home, profile)
     base = json.loads(source.read_text(encoding="utf-8-sig"))
     config = work / "strata-mcp.json"
-    config.write_text(json.dumps(research_config(base, runtime.PORT, work)), encoding="utf-8")
+    config.write_text(json.dumps(configure(base, runtime.PORT, work)), encoding="utf-8")
     # The terminal launcher does not forward --mcp-config, and that flag only adds
     # servers. The run config carries both the server list and loop settings.
     env = runtime.environment(home)
@@ -135,12 +147,12 @@ def serving(work, profile):
             status = runtime.request("/mcp", timeout=2)
         except (URLError, TimeoutError, ValueError) as exc:
             raise StartupError("Strata MCP status request failed") from exc
-        if not free_ready(status):
+        if not ready(status):
             time.sleep(2)
             continue
         yield runtime.URL + "/v1"
         return
-    raise StartupError("Strata and its free MCP server were not ready within 1200 seconds")
+    raise StartupError("Strata and its MCP servers were not ready within 1200 seconds")
 
 
 def research_trace(events, local_paths=None):

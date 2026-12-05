@@ -50,7 +50,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
-from scripts import away_apps, dev_launch, devenv_vars, gpu_run, pc_state, product_checks, strata_ledger, strata_mcp_research
+from scripts import away_apps, dev_launch, devenv_vars, gpu_run, local_agent, pc_state, product_checks
+from scripts import strata_ledger, strata_mcp_research
 from scripts.idle_local_ai_checks import JUDGE_UNKNOWN, LATEST_VERSION_APIS, latest_version
 from scripts.dev_quiet_mode import GPUDeferred, require_gpu_allowed
 from scripts.gpu_lease import WindowsMutexLease
@@ -59,7 +60,7 @@ from scripts.strata_process_job import OwnedProcessJob
 
 KINDS = (
     "test-draft", "function-draft", "multi-file-change", "bug-localisation",
-    "review", "summary", "doc-draft", "product-evaluation", "research",
+    "review", "summary", "doc-draft", "product-evaluation", "research", local_agent.KIND,
 )
 SEEDS = Path(__file__).with_name("idle_local_ai_jobs.json")
 RESEARCH_ENGINES = ("dsh", "strata-mcp")
@@ -194,6 +195,11 @@ def validate(job):
             raise ValueError("check.argv must be a nonempty list of argument strings")
     elif not isinstance(check["schema"], dict) or len(outputs) != 1:
         raise ValueError("A schema check needs a JSON schema and one output file")
+    if job["kind"] == local_agent.KIND:
+        if (job["engine"] != "strata" or job["model"] not in ("general", "coder")
+                or not files or job.get("copy_files") or "schema" not in check
+                or set(files) & set(outputs)):
+            raise ValueError("Operational trials need Strata, local input files, and a separate schema-judged output")
     if research:
         from scripts import dsh_local
 
@@ -700,6 +706,9 @@ class Runner:
         }
         if "error_body" in receipt:
             record["error_body"] = receipt["error_body"]
+        if job["kind"] == local_agent.KIND:
+            for key in ("tool_calls", "fetched_urls", "read_sources"):
+                record[key] = receipt.get(key)
         if job["kind"] == "research":
             record["run_started_at"] = receipt.get("run_started_at")
             if "latest_at_start" in receipt:
@@ -760,14 +769,14 @@ def copy_inputs(job, work, root):
     bundle = job["input"]
     inputs = bundle.get("files", [])
     copied = set(inputs) | set(job.get("copy_files", []))
-    research = job["kind"] == "research"
-    for name in sorted(copied if research else copied | set(job["outputs"])):
+    tool_inputs = job["kind"] in ("research", local_agent.KIND)
+    for name in sorted(copied if tool_inputs else copied | set(job["outputs"])):
         path = source_file(root, name)
         if name in copied or path.exists():
             target = copy / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
-    if research:
+    if tool_inputs:
         return []
     contexts = [{"file": name, "text": (copy / name).read_text(encoding="utf-8")} for name in inputs]
     return [
@@ -827,7 +836,7 @@ def research_context(model):
 
 
 @contextmanager
-def model_session(job, *, mcp_work=None):
+def model_session(job, *, mcp_work=None, mcp_session=None):
     if job["engine"] in ("strata", "strata-mcp"):
         import strata_dev
         import strata_queue
@@ -856,7 +865,12 @@ def model_session(job, *, mcp_work=None):
         require_gpu_allowed()
         picked = strata_dev.PROFILES[profile]
         model = f"{picked['repo']}@{picked['revision']} ({picked['quant']}, {variant})"
-        serving = strata_mcp_research.serving(mcp_work, profile) if mcp_work is not None else strata_queue.serving("strata")
+        if mcp_session is not None:
+            serving = mcp_session()
+        elif mcp_work is not None:
+            serving = strata_mcp_research.serving(mcp_work, profile)
+        else:
+            serving = strata_queue.serving("strata")
         with serving as url:
             yield (f"{job['engine']}@{strata_dev.PIN['engine']}", model, url, strata_queue.complete, strata_queue.DEFAULTS)
     else:
@@ -948,6 +962,22 @@ def model_worker(work):
         if job["engine"] == "dsh":
             require_gpu_allowed()
             return research_worker(work, job, receipt, metadata)
+        if job["kind"] == local_agent.KIND:
+            copy_inputs(job, work, ROOT)
+            inputs = local_agent.local_agent_tools.policy(read=[work / "copy"])
+            result = local_agent.run_task(work, job["input"]["prompt"], inputs, job["model"],
+                                          max_tokens=job.get("max_tokens", 2048))
+            answer = result.pop("answer")
+            receipt.update(result, raw_output=answer)
+            json_write(metadata, receipt)
+            if result["reason"] is not None:
+                return 2
+            if set(result["read_sources"]) != {f"read:0/{name}" for name in job["input"]["files"]}:
+                receipt["reason"] = "The model did not read each assigned source"
+                json_write(metadata, receipt)
+                return 2
+            write_candidate(work, job["outputs"], json.dumps({"files": {job["outputs"][0]: answer}}))
+            return 0
         mcp = job["engine"] == "strata-mcp"
         messages = copy_inputs(job, work, ROOT)
         if mcp:

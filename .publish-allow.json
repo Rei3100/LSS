@@ -461,6 +461,8 @@
     "scripts/local_ai_queue.py",
     "scripts/local_ai_replay_r2.py",
     "scripts/local_ai_storage.py",
+    "scripts/local_agent.py",
+    "scripts/local_agent_tools.py",
     "scripts/mcp_guard_proxy.py",
     "scripts/name_bgm_assets.py",
     "scripts/prepare_analysis_resample.py",
@@ -764,6 +766,7 @@
     "tests/test_disk_cleanup.py",
     "tests/test_download_publication.py",
     "tests/test_dsh_local.py",
+    "tests/test_local_agent.py",
     "tests/test_entrypoint.py",
     "tests/test_episode_discovery.py",
     "tests/test_episode_discovery_final_identity.py",
@@ -1230,7 +1233,7 @@
       "reason": "Unmodified project-owned source from c9ff191, reviewed as a bug localisation trial input."
     },
     "tests/idle_local_ai_inputs/ledger-ingest-function/scripts/strata_ledger.py": {
-      "blob_oid": "166cf0413a058b7e732ed7a8e20345e6fbb94207",
+      "blob_oid": "6927cc06452059dc6d945c9a325574844b653251",
       "reason": "Project-owned scripts/strata_ledger.py with the ingest implementation removed for a function draft trial."
     },
     "tests/idle_local_ai_inputs/native-usage-function/scripts/codex_pacing.py": {
